@@ -1,4 +1,5 @@
 import { average, maximum, trackRules } from './shared.js';
+import { DEFAULT_IMPORT_RULES } from './types.js';
 import type { ActivityLap } from './types.js';
 
 type TrackRules = ReturnType<typeof trackRules>;
@@ -142,8 +143,14 @@ export function measureTrack(segments: readonly TrackPoint[][], rules: TrackRule
   };
 }
 
-export function kilometreSplits(edges: readonly Edge[], distance: number | null): ActivityLap[] | null {
-  if (distance === null) return null;
+export function kilometreSplits(
+  edges: readonly Edge[],
+  distance: number | null,
+  maxSplits: number = DEFAULT_IMPORT_RULES.maxKilometreSplits,
+): ActivityLap[] | null {
+  // Bound the loop below: a few points alternating across the globe would otherwise
+  // allocate millions of laps (each edge can be ~20,000 km).
+  if (distance === null || !Number.isFinite(distance) || distance / 1000 > maxSplits) return null;
   const laps: ActivityLap[] = [];
   const kilometre = 1000;
   const epsilon = 1e-8;

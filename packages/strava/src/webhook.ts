@@ -1,5 +1,5 @@
 import type { ActivityResult, StravaClient } from "./api.ts";
-import { StravaError } from "./errors.ts";
+import { StravaError, StravaHttpError } from "./errors.ts";
 import { constantTimeEqual, isInteger, isRecord, nonEmptyString, singleQueryValue, stravaId } from "./internal.ts";
 
 export function validateWebhookChallenge(
@@ -32,6 +32,10 @@ export interface ActivityWebhookEvent extends BaseEvent {
   privacyChangedTo: boolean | null;
 }
 
+/**
+ * Unverified deauthorization hint. Webhook POSTs are unsigned and the subscription and athlete IDs
+ * are guessable, so never purge on this alone: call `confirmDeauthorization` first.
+ */
 export interface AthleteDeauthorizationEvent extends BaseEvent {
   objectType: "athlete";
   aspectType: "delete" | "update";
@@ -93,4 +97,51 @@ export async function refetchWebhookActivity(
     throw new StravaError("owner_mismatch");
   }
   return result;
+}
+
+/**
+ * Confirm a deauthorization hint upstream before purging tokens and data.
+ * `connection.accessToken` must be a currently valid token (run `refreshStoredTokens` first; a refresh that
+ * fails with HTTP 400/401 is itself evidence of revocation). Returns true only when Strava rejects the token
+ * with 401; returns false when the connection still works, so a spoofed event is ignored.
+ */
+export async function confirmDeauthorization(
+  event: AthleteDeauthorizationEvent,
+  client: Pick<StravaClient, "getAuthenticatedAthleteId">,
+  connection: { athleteId: string; accessToken: string },
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (event.objectType !== "athlete" || connection.athleteId !== event.ownerId) {
+    throw new StravaError("owner_mismatch");
+  }
+  let athleteId: string;
+  try {
+    athleteId = await client.getAuthenticatedAthleteId(connection.accessToken, signal);
+  } catch (error) {
+    if (error instanceof StravaHttpError && error.status === 401) return true;
+    throw error;
+  }
+  if (athleteId !== connection.athleteId) throw new StravaError("owner_mismatch");
+  return false;
+}
+
+/**
+ * Confirm an activity delete (or privacy-loss) hint upstream before deleting local rows.
+ * Returns true when Strava answers 404 for the owner's token (deleted, or no longer visible under the
+ * granted scope, which also requires deletion); false when the activity is still readable by its owner.
+ * Other errors (401, 429, 5xx) propagate so the job can be retried.
+ */
+export async function confirmActivityDeletion(
+  event: ActivityWebhookEvent,
+  client: Pick<StravaClient, "getActivity">,
+  connection: { athleteId: string; accessToken: string },
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    await refetchWebhookActivity(event, client, connection, signal);
+    return false;
+  } catch (error) {
+    if (error instanceof StravaHttpError && error.status === 404) return true;
+    throw error;
+  }
 }

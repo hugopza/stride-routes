@@ -1,4 +1,4 @@
-import { contentHash, dateContext, numeric, parseDate, sportFromText, trackRules } from './shared.js';
+import { assertInputSize, contentHash, dateContext, numeric, parseDate, sportFromText, trackRules } from './shared.js';
 import { kilometreSplits, measureTrack } from './track.js';
 import type { TrackPoint } from './track.js';
 import type { NormalizedActivityInput, TrackImportOptions } from './types.js';
@@ -12,6 +12,7 @@ function sportFromTrackName(name: string | undefined) {
 }
 
 export function parseGpx(xml: string, options: TrackImportOptions = {}): NormalizedActivityInput {
+  assertInputSize(xml, options);
   const root = readXml(xml, 'gpx', ['http://www.topografix.com/GPX/1/1']);
   const version = root.attributes.get('version');
   if (version && version !== '1.1') throw new Error('Expected GPX version 1.1');
@@ -47,7 +48,7 @@ export function parseGpx(xml: string, options: TrackImportOptions = {}): Normali
     startTime: start === null ? null : new Date(start).toISOString(),
     timezone,
     sportType: sports.size > 1 ? 'other' : [...sports][0] ?? options.sportType ?? 'run',
-    laps: kilometreSplits(splitEdges, metrics.distanceM),
+    laps: kilometreSplits(splitEdges, metrics.distanceM, rules.maxKilometreSplits),
     rpe: null,
     notes: null,
   };

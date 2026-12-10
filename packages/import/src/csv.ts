@@ -1,4 +1,4 @@
-import { contentHash, dateContext, numeric, parseDate } from './shared.js';
+import { contentHash, dateContext, inputLimit, numeric, parseDate } from './shared.js';
 import type { ImportOptions, NormalizedActivityInput } from './types.js';
 
 const REQUIRED = ['date', 'distance_km', 'duration'] as const;
@@ -107,6 +107,9 @@ export function parseCsv(csv: string, options: ImportOptions = {}): CsvImportRes
   const { timezone, formatter } = dateContext(options);
   const activities: NormalizedActivityInput[] = [];
   const errors: CsvRowError[] = [];
+  if (typeof csv !== 'string' || csv.length > inputLimit(options)) {
+    return { activities, errors: [{ row: 1, field: null, message: 'CSV file is too large' }] };
+  }
   const contents = csv.replace(/^\uFEFF/, '');
   const firstLine = contents.split(/\r\n|\n|\r/).find(line => line.trim());
   const [header, ...records] = readRecords(contents, firstLine?.includes(';') ? ';' : ',');

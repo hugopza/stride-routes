@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  createStravaClient, parseWebhookEvent, refetchWebhookActivity, validateWebhookChallenge, webhookIdempotencyKey,
+  confirmActivityDeletion, confirmDeauthorization, createStravaClient, parseWebhookEvent, refetchWebhookActivity, validateWebhookChallenge, webhookIdempotencyKey,
 } from "../src/index.ts";
 import type { StravaFetch } from "../src/index.ts";
 import { accessToken, activityJson } from "./fixtures.ts";
@@ -110,5 +110,54 @@ describe("webhook hints", () => {
     await expect(refetchWebhookActivity(event, client, { athleteId: "101", accessToken }))
       .rejects.toMatchObject({ code: "owner_mismatch" });
     expect(fetch).toHaveBeenCalledOnce();
+  });
+});
+
+describe("webhook hint confirmation (review regression)", () => {
+  const connection = { athleteId: "101", accessToken };
+  const deauth = () => {
+    const event = parseWebhookEvent({
+      ...eventJson, object_type: "athlete", object_id: 101, aspect_type: "update", updates: { authorized: "false" },
+    }, subscriptionId);
+    if (event.objectType !== "athlete") throw new Error("Expected an athlete event");
+    return event;
+  };
+  const deletion = () => {
+    const event = parseWebhookEvent({ ...eventJson, aspect_type: "delete" }, subscriptionId);
+    if (event.objectType !== "activity") throw new Error("Expected an activity event");
+    return event;
+  };
+
+  it("ignores a spoofed deauthorization while the token still works", async () => {
+    const fetch = vi.fn<StravaFetch>().mockResolvedValue(Response.json({ id: 101 }));
+    await expect(confirmDeauthorization(deauth(), createStravaClient({ fetch }), connection)).resolves.toBe(false);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("confirms a deauthorization only when Strava rejects the token with 401", async () => {
+    const revoked = vi.fn<StravaFetch>().mockResolvedValue(new Response(null, { status: 401 }));
+    await expect(confirmDeauthorization(deauth(), createStravaClient({ fetch: revoked }), connection)).resolves.toBe(true);
+    const outage = vi.fn<StravaFetch>().mockResolvedValue(new Response(null, { status: 403 }));
+    await expect(confirmDeauthorization(deauth(), createStravaClient({ fetch: outage }), connection))
+      .rejects.toMatchObject({ code: "http", status: 403 });
+  });
+
+  it("refuses to confirm a deauthorization against another connection or athlete", async () => {
+    const other = vi.fn<StravaFetch>().mockResolvedValue(Response.json({ id: 102 }));
+    const client = createStravaClient({ fetch: other });
+    await expect(confirmDeauthorization(deauth(), client, { athleteId: "102", accessToken }))
+      .rejects.toMatchObject({ code: "owner_mismatch" });
+    expect(other).not.toHaveBeenCalled();
+    await expect(confirmDeauthorization(deauth(), client, connection)).rejects.toMatchObject({ code: "owner_mismatch" });
+  });
+
+  it("does not delete on a spoofed activity delete and confirms a real 404", async () => {
+    const exists = vi.fn<StravaFetch>().mockResolvedValue(Response.json(activityJson));
+    await expect(confirmActivityDeletion(deletion(), createStravaClient({ fetch: exists }), connection)).resolves.toBe(false);
+    const gone = vi.fn<StravaFetch>().mockResolvedValue(new Response(null, { status: 404 }));
+    await expect(confirmActivityDeletion(deletion(), createStravaClient({ fetch: gone }), connection)).resolves.toBe(true);
+    const unauthorized = vi.fn<StravaFetch>().mockResolvedValue(new Response(null, { status: 401 }));
+    await expect(confirmActivityDeletion(deletion(), createStravaClient({ fetch: unauthorized }), connection))
+      .rejects.toMatchObject({ status: 401 });
   });
 });

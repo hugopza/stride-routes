@@ -1,10 +1,11 @@
-import { average, contentHash, dateContext, maximum, numeric, parseDate, sportFromText, trackRules } from './shared.js';
+import { assertInputSize, average, contentHash, dateContext, maximum, numeric, parseDate, sportFromText, trackRules } from './shared.js';
 import { measureTrack, sumKnown } from './track.js';
 import type { TrackPoint } from './track.js';
 import type { ActivityLap, NormalizedActivityInput, TrackImportOptions } from './types.js';
 import { child, children, readXml, value } from './xml.js';
 
 export function parseTcx(xml: string, options: TrackImportOptions = {}): NormalizedActivityInput[] {
+  assertInputSize(xml, options);
   const root = readXml(xml, 'TrainingCenterDatabase', ['http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2']);
   const activities = children(child(root, 'Activities'), 'Activity');
   if (!activities.length) throw new Error('TCX contains no activities');

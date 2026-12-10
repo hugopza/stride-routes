@@ -32,14 +32,28 @@ export function trackRules(options: TrackImportOptions) {
     movingSpeedThresholdMps = DEFAULT_IMPORT_RULES.movingSpeedThresholdMps,
     elevationSmoothingWindow = DEFAULT_IMPORT_RULES.elevationSmoothingWindow,
     elevationThresholdM = DEFAULT_IMPORT_RULES.elevationThresholdM,
+    maxKilometreSplits = DEFAULT_IMPORT_RULES.maxKilometreSplits,
   } = options.rules ?? {};
   if (!Number.isFinite(movingSpeedThresholdMps) || movingSpeedThresholdMps < 0 ||
       !Number.isFinite(elevationThresholdM) || elevationThresholdM < 0 ||
       !Number.isSafeInteger(elevationSmoothingWindow) || elevationSmoothingWindow < 1 ||
-      elevationSmoothingWindow % 2 !== 1) {
-    throw new RangeError('Track thresholds must be nonnegative and the smoothing window must be a positive odd integer');
+      elevationSmoothingWindow % 2 !== 1 ||
+      !Number.isSafeInteger(maxKilometreSplits) || maxKilometreSplits < 1) {
+    throw new RangeError('Track thresholds must be nonnegative, the smoothing window a positive odd integer and the split limit a positive integer');
   }
-  return { movingSpeedThresholdMps, elevationSmoothingWindow, elevationThresholdM };
+  return { movingSpeedThresholdMps, elevationSmoothingWindow, elevationThresholdM, maxKilometreSplits };
+}
+
+export function inputLimit(options: ImportOptions): number {
+  const limit = options.maxInputChars ?? DEFAULT_IMPORT_RULES.maxInputChars;
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('maxInputChars must be a positive integer');
+  return limit;
+}
+
+/** Throws before parsing so oversized uploads never reach the XML tree builder. */
+export function assertInputSize(content: string, options: ImportOptions): void {
+  if (typeof content !== 'string') throw new TypeError('Import content must be a string');
+  if (content.length > inputLimit(options)) throw new RangeError('Import file is too large');
 }
 
 export function dateContext(options: ImportOptions) {

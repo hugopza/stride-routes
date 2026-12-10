@@ -156,3 +156,46 @@ describe('deduplication', () => {
     expect(matches).toEqual([{ incoming, existing: close, reason: 'time-distance-sport' }]);
   });
 });
+
+describe('resource bounds (review regression)', () => {
+  const wrap = (points: string) =>
+    `<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>${points}</trkseg></trk></gpx>`;
+
+  it('does not allocate millions of km splits for points alternating across the globe', () => {
+    let points = '';
+    for (let index = 0; index < 2000; index++) {
+      const seconds = String(index % 60).padStart(2, '0');
+      const minutes = String(Math.floor(index / 60) % 60).padStart(2, '0');
+      points += `<trkpt lat="0" lon="${index % 2 ? 179.9 : 0}"><time>2026-01-01T0${Math.floor(index / 3600)}:${minutes}:${seconds}Z</time></trkpt>`;
+    }
+    const started = Date.now();
+    const activity = parseGpx(wrap(points));
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(activity.distanceM).toBeGreaterThan(1e9);
+    expect(activity.laps).toBeNull();
+  });
+
+  it('keeps splits at the configured limit and rejects invalid limits', () => {
+    expect(parseGpx(segmentedGpx, { rules: { maxKilometreSplits: 2 } }).laps).toHaveLength(2);
+    expect(parseGpx(segmentedGpx, { rules: { maxKilometreSplits: 1 } }).laps).toBeNull();
+    expect(() => parseGpx(segmentedGpx, { rules: { maxKilometreSplits: 0 } })).toThrow(RangeError);
+  });
+
+  it('rejects oversized inputs before parsing', () => {
+    expect(() => parseGpx(segmentedGpx, { maxInputChars: 100 })).toThrow('too large');
+    expect(() => parseTcx(activityTcx, { maxInputChars: 100 })).toThrow('too large');
+    expect(parseCsv(manualCsv, { maxInputChars: 10 })).toEqual({
+      activities: [], errors: [{ row: 1, field: null, message: 'CSV file is too large' }],
+    });
+  });
+
+  it('rejects external entities and entity-expansion payloads', () => {
+    const xxe = '<?xml version="1.0"?><!DOCTYPE gpx [<!ENTITY x SYSTEM "file:///etc/passwd">]>' +
+      '<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><name>&x;</name></trk></gpx>';
+    const laughs = '<?xml version="1.0"?><!DOCTYPE gpx [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">]>' +
+      '<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><name>&b;</name></trk></gpx>';
+    expect(() => parseGpx(xxe)).toThrow('Unsupported XML document type');
+    expect(() => parseGpx(laughs)).toThrow('Unsupported XML document type');
+    expect(() => parseGpx(wrap('<trkpt lat="1" lon="1"><name>&x;</name></trkpt>'))).toThrow('Malformed XML');
+  });
+});
