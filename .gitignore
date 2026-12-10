@@ -50,3 +50,13 @@ private/
 .env*.local
 web/.env*
 !web/.env.example
+
+# Internal working docs — kept locally, never on GitHub (owner decision)
+CLAUDE.md
+AGENTS.md
+web/AGENTS.md
+web/CLAUDE.md
+docs/
+research/
+packages/*/RULES.md
+supabase/.temp/
