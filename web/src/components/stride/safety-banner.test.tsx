@@ -2,18 +2,30 @@ import { describe, expect, it } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrideProvider } from "./stride-provider";
-import { SafetyBanner } from "./safety-banner";
+import { RedFlagNotice, SafetyProposalCard, SafetyStatusChip } from "./safety-banner";
 import { CheckinCard } from "./checkin-card";
 import { DEMO_KEY } from "@/lib/repo/demo";
 import type { DemoDB } from "@/lib/demo/seed";
+import { DECISIONS_PREFIX, type SafetyDecision } from "@/lib/safety-consent";
 
 const stored = () => JSON.parse(localStorage.getItem(DEMO_KEY) ?? "null") as DemoDB;
+const activePlan = () => stored().planVersions.filter((v) => v.revertedAt == null).at(-1)!;
+const futureSessions = (kinds: string[]) => {
+  const plan = activePlan();
+  return plan.items.filter((i) => i.date >= plan.core!.startDate && kinds.includes(i.kind ?? ""));
+};
+const decisions = () => {
+  const key = Object.keys(localStorage).find((k) => k.startsWith(DECISIONS_PREFIX));
+  return JSON.parse((key && localStorage.getItem(key)) ?? "[]") as SafetyDecision[];
+};
 
 async function setup() {
   const user = userEvent.setup();
   render(
     <StrideProvider>
-      <SafetyBanner />
+      <SafetyStatusChip />
+      <RedFlagNotice />
+      <SafetyProposalCard />
       <CheckinCard />
     </StrideProvider>,
   );
@@ -21,45 +33,79 @@ async function setup() {
   return user;
 }
 
-describe("SafetyBanner (core evaluateRecovery)", () => {
-  it("is hidden when there is no restriction", async () => {
+async function report(user: ReturnType<typeof userEvent.setup>, option: RegExp | string, symptom?: string) {
+  await user.click(screen.getAllByRole("button", { name: /Alguna cosa no va bé/ })[0]);
+  await user.click(await screen.findByRole("button", { name: option }));
+  if (symptom) await user.click(await screen.findByRole("button", { name: symptom }));
+  await user.keyboard("{Escape}");
+}
+
+describe("safety consent (proposal card, red-flag exception)", () => {
+  it("shows nothing when there is no restriction", async () => {
     await setup();
+    expect(screen.queryByTestId("safety-proposal")).not.toBeInTheDocument();
     expect(screen.queryByTestId("safety-hold")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("safety-caution")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("safety-chip")).not.toBeInTheDocument();
   });
 
-  it("red flag → hold with stop, professional evaluation, 112 and a clearance attestation", async () => {
+  it("pain → a proposal; the plan is NOT changed until the user accepts", async () => {
     const user = await setup();
-    await user.click(screen.getByRole("button", { name: "Símptomes d'alerta" }));
-    await user.click(await screen.findByRole("button", { name: "Dolor al pit" }));
+    const runsBefore = futureSessions(["run"]).length;
+    expect(runsBefore).toBeGreaterThan(0);
+    await report(user, /Tinc dolor o una molèstia/);
+    const card = await screen.findByTestId("safety-proposal");
+    expect(within(card).getByText(/Et proposem/)).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Mantén el pla" })).toBeInTheDocument();
+    expect(futureSessions(["run"]).length).toBe(runsBefore);
+
+    await user.click(within(card).getByRole("button", { name: "Accepta el canvi" }));
+    await waitFor(() => expect(screen.queryByTestId("safety-proposal")).not.toBeInTheDocument());
+    expect(futureSessions(["run"])).toEqual([]);
+    expect(decisions().at(-1)?.decision).toBe("accepted");
+    expect(await screen.findByTestId("safety-chip")).toHaveTextContent("Pla adaptat");
+  });
+
+  it("pain → 'Mantén el pla' keeps the sessions and records the choice", async () => {
+    const user = await setup();
+    const runsBefore = futureSessions(["run"]).length;
+    await report(user, /Tinc dolor o una molèstia/);
+    const card = await screen.findByTestId("safety-proposal");
+    await user.click(within(card).getByRole("button", { name: "Mantén el pla" }));
+    await waitFor(() => expect(screen.queryByTestId("safety-proposal")).not.toBeInTheDocument());
+    expect(futureSessions(["run"]).length).toBe(runsBefore);
+    expect(decisions().at(-1)?.decision).toBe("kept");
+    expect(decisions().at(-1)?.cause).toBe("pain");
+  });
+
+  it("illness accepted → hold, with a symptom-free attestation in the status sheet", async () => {
+    const user = await setup();
+    await report(user, /Estic malalt\/a/, "Febre");
+    const card = await screen.findByTestId("safety-proposal");
+    await user.click(within(card).getByRole("button", { name: "Accepta el canvi" }));
+    const chip = await screen.findByTestId("safety-chip");
+    expect(chip).toHaveTextContent("Aturat");
+    expect(futureSessions(["run", "strength"])).toEqual([]);
+    await user.click(chip);
+    expect(await screen.findByRole("button", { name: /sense símptomes/ })).toBeInTheDocument();
+  });
+
+  it("red flag → automatic hold, no 'keep' option, info once, chip until clearance", async () => {
+    const user = await setup();
+    await report(user, "Símptomes d'alerta", "Dolor al pit");
     const hold = await screen.findByTestId("safety-hold");
     expect(within(hold).getByText("Entrenament aturat per seguretat")).toBeInTheDocument();
     expect(within(hold).getByText("Busca una valoració d'un professional sanitari.")).toBeInTheDocument();
     expect(within(hold).getByTestId("emergency-112")).toHaveAttribute("href", "tel:112");
-    // the active plan is suspended
-    const plan = stored().planVersions.filter((v) => v.revertedAt == null).at(-1)!;
-    expect(plan.items.filter((i) => i.date >= plan.core!.startDate && (i.kind === "run" || i.kind === "strength"))).toEqual([]);
-    // attestation clears it
-    await user.click(within(hold).getByRole("button", { name: /m'ha donat l'alta/ }));
-    await user.click(await screen.findByRole("button", { name: "Confirmar" }));
+    expect(screen.queryByRole("button", { name: "Mantén el pla" })).not.toBeInTheDocument();
+    expect(futureSessions(["run", "strength"])).toEqual([]);
+
+    await user.click(within(hold).getByRole("button", { name: "Entesos" }));
     await waitFor(() => expect(screen.queryByTestId("safety-hold")).not.toBeInTheDocument());
+    const chip = screen.getByTestId("safety-chip");
+    await user.click(chip);
+    await user.click(await screen.findByRole("button", { name: /m'ha donat l'alta/ }));
+    await user.click(await screen.findByRole("button", { name: "Confirmar" }));
+    await waitFor(() => expect(screen.queryByTestId("safety-chip")?.textContent ?? "").not.toMatch(/Aturat/));
     expect(stored().checkins.some((c) => c.medicalClearance)).toBe(true);
-  });
-
-  it("illness → hold with a symptom-free attestation button", async () => {
-    const user = await setup();
-    await user.click(screen.getByRole("button", { name: "Malalt/a" }));
-    await user.click(await screen.findByRole("button", { name: "Febre" }));
-    const hold = await screen.findByTestId("safety-hold");
-    expect(within(hold).getByText("Exercici en pausa per malaltia")).toBeInTheDocument();
-    expect(within(hold).getByRole("button", { name: /sense símptomes/ })).toBeInTheDocument();
-  });
-
-  it("pain → running suspended (caution) with a walking re-check", async () => {
-    const user = await setup();
-    await user.click(screen.getByRole("button", { name: "Dolor" }));
-    const caution = await screen.findByTestId("safety-caution");
-    expect(within(caution).getByText("Córrer en pausa per dolor")).toBeInTheDocument();
-    expect(within(caution).getByRole("button", { name: /Camino sense dolor/ })).toBeInTheDocument();
   });
 });

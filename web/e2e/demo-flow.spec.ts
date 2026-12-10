@@ -1,19 +1,40 @@
 import { expect, test } from "@playwright/test";
 
 test.describe("demo mode (synthetic runner, no credentials)", () => {
-  test("home shows countdown and check-in saves with one tap, then the plan is shown", async ({ page }) => {
+  test("home: week strip + today's session, check-in saves with one tap and collapses to a chip", async ({ page }) => {
     await page.goto("/");
     await expect(page.getByTestId("countdown")).toContainText(/Falten \d+ dies/);
     await expect(page.getByText("Mode demo")).toBeVisible();
+    await expect(page.getByTestId("week-strip")).toBeVisible();
     await page.getByRole("button", { name: "Bé", exact: true }).click();
-    await expect(page.getByText("Check-in d'avui fet")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Dolor" })).toBeVisible();
+    await expect(page.getByTestId("checkin-chip")).toContainText("et trobes bé");
+    await expect(page.getByRole("button", { name: "Alguna cosa no va bé?" })).toBeVisible();
     await expect(page.getByTestId("safety-hold")).toHaveCount(0);
+    await expect(page.getByTestId("safety-proposal")).toHaveCount(0);
+    await page.goto("/rendiment");
     await expect(page.getByTestId("prediction-card")).toBeVisible();
     await page.goto("/pla");
     await expect(page.getByRole("heading", { name: "Pla de 14 dies" })).toBeVisible();
     await expect(page.locator("[data-kind='run']").first()).toBeVisible();
-    await expect(page.getByText(/core-0\.2\.0/)).toBeVisible();
+    await expect(page.getByText(/Pla actualitzat/)).toBeVisible();
+    await expect(page.getByText(/core-0\.2\.0/)).toHaveCount(0);
+    await page.goto("/configuracio");
+    await page.getByText("Informació tècnica").click();
+    await expect(page.getByTestId("tech-info")).toContainText(/core-0\.2\.0/);
+  });
+
+  test("home: tapping another day in the week strip shows that day's session", async ({ page }) => {
+    await page.goto("/");
+    const days = page.locator("[data-testid^='strip-day-']");
+    await expect(days).toHaveCount(7);
+    const todayId = await page.locator("[data-testid^='strip-day-'][aria-pressed='true']").getAttribute("data-testid");
+    expect(todayId).toBeTruthy();
+    await page.getByRole("button", { name: "Setmana següent" }).click();
+    await days.first().click();
+    await expect(days.first()).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("today-session")).toHaveCount(0);
+    await page.getByRole("button", { name: "Tornar a avui" }).click();
+    await expect(page.getByTestId(todayId!)).toHaveAttribute("aria-pressed", "true");
   });
 
   test("plan: 'no puc' shows a validated preview, applies and can be undone", async ({ page }) => {
@@ -27,49 +48,92 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
     await expect(page.getByTestId("preview-changes")).toContainText("Retirada");
     await expect(page.getByTestId("preview-issues")).toHaveCount(0);
     await page.getByRole("button", { name: "Aplicar canvi" }).click();
-    await expect(page.getByText("Pla actualitzat")).toBeVisible();
+    await expect(page.getByText("Pla actualitzat", { exact: true })).toBeVisible();
     await expect(page.locator(`[data-item='${itemId}']`)).toHaveCount(0);
     await page.getByRole("button", { name: "Desfer" }).first().click();
     await expect(page.getByText("Canvi desfet")).toBeVisible();
     await expect(page.locator(`[data-item='${itemId}']`)).toHaveCount(1);
   });
 
-  test("illness check-in puts the plan on a safety hold", async ({ page }) => {
+  test("plan: month view with day cells that open the session sheet", async ({ page }) => {
+    await page.goto("/pla");
+    await page.getByTestId("view-month").click();
+    await expect(page.getByTestId("month-view")).toBeVisible();
+    const title = await page.getByTestId("month-title").textContent();
+    const firstPlanned = page.locator("[data-testid^='month-day-']:not([disabled])").first();
+    await firstPlanned.click();
+    await expect(page.getByTestId("session-sheet")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Mes següent" }).click();
+    await expect(page.getByTestId("month-title")).not.toHaveText(title ?? "");
+    await page.getByTestId("view-week").click();
+    await expect(page.locator("[data-kind='run']").first()).toBeVisible();
+  });
+
+  test("illness: proposal → accept puts the plan on a safety hold (no banners elsewhere)", async ({ page }) => {
     await page.goto("/");
-    await page.getByRole("button", { name: "Malalt/a" }).click();
+    await page.getByRole("button", { name: "Alguna cosa no va bé?" }).click();
+    await page.getByRole("button", { name: "Estic malalt/a" }).click();
     await page.getByRole("button", { name: "Febre" }).click();
-    const hold = page.getByTestId("safety-hold");
-    await expect(hold).toContainText("Exercici en pausa per malaltia");
-    await expect(page.getByTestId("emergency-112")).toBeVisible();
+    await page.keyboard.press("Escape");
+    const card = page.getByTestId("safety-proposal");
+    await expect(card).toContainText("Et proposem");
+    await card.getByRole("button", { name: "Accepta el canvi" }).click();
+    await expect(card).toHaveCount(0);
+    await expect(page.getByTestId("safety-chip")).toContainText("Aturat");
+    await page.goto("/rendiment");
     await expect(page.getByTestId("prediction-on-hold")).toBeVisible();
     await page.goto("/pla");
-    await expect(page.getByTestId("safety-hold")).toBeVisible();
+    await expect(page.getByTestId("safety-proposal")).toHaveCount(0);
     await expect(page.locator("[data-kind='run']")).toHaveCount(0);
     await expect(page.locator("[data-kind='strength']")).toHaveCount(0);
   });
 
-  test("red-flag symptom suspends everything until an attested clearance", async ({ page }) => {
+  test("red-flag symptom suspends everything (no 'keep' option) until an attested clearance", async ({ page }) => {
     await page.goto("/");
+    await page.getByRole("button", { name: "Alguna cosa no va bé?" }).click();
     await page.getByRole("button", { name: "Símptomes d'alerta" }).click();
     await page.getByRole("button", { name: "Dolor al pit" }).click();
+    await page.keyboard.press("Escape");
     const hold = page.getByTestId("safety-hold");
     await expect(hold).toContainText("Entrenament aturat per seguretat");
     await expect(hold).toContainText("112");
+    await expect(page.getByRole("button", { name: "Mantén el pla" })).toHaveCount(0);
+    await hold.getByRole("button", { name: "Entesos" }).click();
+    await expect(hold).toHaveCount(0);
     await page.goto("/pla");
     await expect(page.locator("[data-kind='run']")).toHaveCount(0);
+    await page.getByTestId("safety-chip").click();
     await page.getByRole("button", { name: /m'ha donat l'alta/ }).click();
     await page.getByRole("button", { name: "Confirmar" }).click();
-    await expect(page.getByTestId("safety-hold")).toHaveCount(0);
+    await expect(page.getByTestId("safety-chip").filter({ hasText: "Aturat" })).toHaveCount(0);
     await expect(page.locator("[data-kind='run']").first()).toBeVisible();
   });
 
-  test("pain check-in suspends running", async ({ page }) => {
+  test("pain: proposal → 'Mantén el pla' keeps running sessions with a discreet tag", async ({ page }) => {
     await page.goto("/");
-    await page.getByRole("button", { name: "Dolor" }).click();
-    await expect(page.getByTestId("safety-caution")).toContainText("Córrer en pausa per dolor");
+    await page.getByRole("button", { name: "Alguna cosa no va bé?" }).click();
+    await page.getByRole("button", { name: "Tinc dolor o una molèstia" }).click();
+    await page.keyboard.press("Escape");
+    const card = page.getByTestId("safety-proposal");
+    await expect(card).toContainText("Et proposem");
+    await card.getByRole("button", { name: "Mantén el pla" }).click();
+    await expect(card).toHaveCount(0);
     await page.goto("/pla");
-    await expect(page.getByTestId("safety-caution")).toBeVisible();
+    await expect(page.locator("[data-kind='run']").first()).toBeVisible();
+    await expect(page.getByTestId("session-tag").first()).toContainText("Mantinguda");
+  });
+
+  test("pain: proposal → accept suspends running and tags affected days", async ({ page }) => {
+    await page.goto("/");
+    await page.getByRole("button", { name: "Alguna cosa no va bé?" }).click();
+    await page.getByRole("button", { name: "Tinc dolor o una molèstia" }).click();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("safety-proposal").getByRole("button", { name: "Accepta el canvi" }).click();
+    await expect(page.getByTestId("safety-chip")).toBeVisible();
+    await page.goto("/pla");
     await expect(page.locator("[data-kind='run']")).toHaveCount(0);
+    await expect(page.getByTestId("session-tag").first()).toContainText("molèstia");
   });
 
   test("performance: coverage per metric and no 0 for missing volume", async ({ page }) => {

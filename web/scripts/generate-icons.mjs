@@ -1,5 +1,5 @@
 // Generates Stride's original PWA icons (SVG + PNG) with zero dependencies.
-// Design: ink rounded square with three forward-slanted rising bars (stride / progress).
+// Design: black rounded square with three forward-slanted rising bars (stride / progress).
 // Usage: node scripts/generate-icons.mjs
 import { deflateSync } from "node:zlib";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -10,8 +10,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "public", "icons");
 mkdirSync(outDir, { recursive: true });
 
-const INK = [20, 28, 46]; // #141C2E
-const ACCENT = [190, 242, 100]; // #BEF264
+const INK = [17, 17, 17]; // #111111
+const ACCENT = [255, 255, 255]; // #FFFFFF (monochrome)
 
 // Bars in a 512 grid: [x, topY], width 60, bottom 380, slant 44.
 const BARS = [

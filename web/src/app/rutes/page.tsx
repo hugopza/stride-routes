@@ -3,7 +3,7 @@
 import { Suspense, useState } from "react";
 import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
-import { Download, LocateFixed, MapPin } from "lucide-react";
+import { Download, Flag, Loader2, LocateFixed, MapPin, Mountain, SlidersHorizontal, Sparkles } from "lucide-react";
 import {
   GPX_MIME_TYPE,
   ROUTE_PROFILES,
@@ -22,7 +22,6 @@ import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { isDemoMode } from "@/lib/config";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { LoadingState, PageTitle } from "@/components/stride/states";
@@ -30,7 +29,7 @@ import { formatDuration, formatKm, parseDuration } from "@/lib/format";
 
 const RouteMap = dynamic(() => import("@/components/stride/route-map").then((m) => m.RouteMap), {
   ssr: false,
-  loading: () => <div className="h-72 w-full animate-pulse rounded-xl bg-muted" />,
+  loading: () => <div className="h-[48vh] min-h-80 w-full animate-pulse bg-surface-2" />,
 });
 
 interface ApiResult {
@@ -45,10 +44,10 @@ interface ApiError {
 
 const SURFACE_ORDER: SurfaceClass[] = ["paved", "compacted", "unpaved", "other", "unknown"];
 const SURFACE_COLOR: Record<SurfaceClass, string> = {
-  paved: "bg-slate-500",
-  compacted: "bg-amber-500",
-  unpaved: "bg-lime-700",
-  other: "bg-violet-400",
+  paved: "bg-foreground",
+  compacted: "bg-foreground/60",
+  unpaved: "bg-foreground/35",
+  other: "bg-foreground/20",
   unknown: "bg-muted-foreground/30",
 };
 
@@ -66,7 +65,7 @@ function Segmented<T extends string>({
   return (
     <fieldset>
       <legend className="mb-1.5 text-sm font-medium">{label}</legend>
-      <div className="grid gap-1 rounded-xl bg-muted p-1" style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0,1fr))` }}>
+      <div className="grid gap-1 rounded-xl bg-surface-2 p-1" style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0,1fr))` }}>
         {options.map((o) => (
           <button
             key={o.value}
@@ -75,7 +74,7 @@ function Segmented<T extends string>({
             onClick={() => onChange(o.value)}
             className={cn(
               "min-h-10 rounded-lg px-1 text-xs font-medium transition",
-              value === o.value ? "bg-background shadow-sm" : "text-muted-foreground",
+              value === o.value ? "bg-card font-semibold shadow-sm ring-1 ring-border" : "text-muted-foreground",
             )}
           >
             {o.label}
@@ -224,161 +223,146 @@ function RoutesInner() {
     <div className="space-y-3">
       <p className="text-sm text-muted-foreground">{t.routes.intro}</p>
       {isDemoMode && (
-        <p className="rounded-lg bg-accent p-3 text-sm text-accent-foreground" role="note">
+        <p className="rounded-2xl bg-accent/90 p-3 text-xs leading-relaxed text-accent-foreground" role="note">
           <strong>{t.routes.demoLabel}.</strong> {t.routes.demoNote}
         </p>
       )}
 
-      <Card>
-        <CardContent className="space-y-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="rt-profile">{t.routes.profile}</Label>
-            <select
-              id="rt-profile"
-              className="h-11 w-full rounded-lg border border-input bg-background px-2 text-sm"
-              value={profile}
-              onChange={(e) => setProfile(e.target.value as RouteProfile)}
+      {/* Full-bleed map with floating controls */}
+      <div className="-mx-4">
+        <RouteMap
+          start={start}
+          end={end}
+          routes={(result?.routes ?? []).map((r) => ({ id: r.id, geometry: r.geometry }))}
+          selectedId={selectedId}
+          onPick={(p) => (picking === "start" ? setStart(p) : setEnd(p))}
+          className="h-[48vh] min-h-80 rounded-none border-x-0"
+        >
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-start justify-between gap-2 p-3" role="group" aria-label={t.routes.mapControls}>
+            <div className="pointer-events-auto flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                aria-pressed={picking === "start"}
+                onClick={() => setPicking("start")}
+                className={cn(
+                  "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-xs font-bold shadow-lg backdrop-blur-md transition",
+                  picking === "start" ? "bg-foreground text-background" : "bg-card/90 text-foreground",
+                )}
+              >
+                <MapPin className="size-4" aria-hidden /> {t.routes.pickStart}
+              </button>
+              {shape === "point_to_point" && (
+                <button
+                  type="button"
+                  aria-pressed={picking === "end"}
+                  onClick={() => setPicking("end")}
+                  className={cn(
+                    "inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 text-xs font-bold shadow-lg backdrop-blur-md transition",
+                    picking === "end" ? "bg-foreground text-background" : "bg-card/90 text-foreground",
+                  )}
+                >
+                  <Flag className="size-4" aria-hidden /> {t.routes.pickEnd}
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={requestMyLocation}
+              disabled={locating}
+              aria-label={locating ? t.routes.locating : t.routes.useLocation}
+              title={t.routes.useLocation}
+              className="pointer-events-auto flex size-11 shrink-0 items-center justify-center rounded-full bg-card/90 text-foreground shadow-lg backdrop-blur-md disabled:opacity-60"
             >
-              {ROUTE_PROFILES.map((p) => (
-                <option key={p} value={p}>{t.routes.profiles[p]}</option>
-              ))}
-            </select>
+              <LocateFixed className={cn("size-5", locating && "animate-pulse")} aria-hidden />
+            </button>
           </div>
-
-          <Segmented
-            label={t.routes.target}
-            value={mode}
-            onChange={setMode}
-            options={[
-              { value: "distance", label: t.routes.byDistance },
-              { value: "duration", label: t.routes.byDuration },
-            ]}
-          />
-          {mode === "distance" ? (
-            <div className="space-y-1.5">
-              <Label htmlFor="rt-dist">{t.routes.distanceKm}</Label>
-              <Input id="rt-dist" inputMode="decimal" className="h-11" value={distanceKm} onChange={(e) => setDistanceKm(e.target.value)} />
-              {fromSession && <p className="text-xs text-muted-foreground">{t.routes.fromSession}</p>}
-            </div>
-          ) : (
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="rt-dur">{t.routes.duration}</Label>
-                <Input id="rt-dur" inputMode="numeric" className="h-11" value={duration} onChange={(e) => setDuration(e.target.value)} />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="rt-pace">{t.routes.pace}</Label>
-                <Input id="rt-pace" inputMode="numeric" className="h-11" value={pace} onChange={(e) => setPace(e.target.value)} />
-              </div>
-            </div>
-          )}
-
-          <Segmented
-            label={t.routes.shape}
-            value={shape}
-            onChange={(v) => {
-              setShape(v);
-              if (v !== "point_to_point") {
-                setEnd(null);
-                setPicking("start");
-              }
-            }}
-            options={(["loop", "out_and_back", "point_to_point"] as const).map((v) => ({ value: v, label: t.routes.shapes[v] }))}
-          />
-          <Segmented
-            label={t.routes.elevation}
-            value={elevation}
-            onChange={setElevation}
-            options={(["flat", "any", "hilly"] as const).map((v) => ({ value: v, label: t.routes.elevations[v] }))}
-          />
-          <Segmented
-            label={t.routes.alternatives}
-            value={String(alternatives) as "1" | "2" | "3"}
-            onChange={(v) => setAlternatives(Number(v))}
-            options={(["1", "2", "3"] as const).map((v) => ({ value: v, label: v }))}
-          />
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardContent className="space-y-3">
-          <div className="flex flex-wrap gap-2">
-            <Button type="button" variant={picking === "start" ? "default" : "outline"} size="lg" onClick={() => setPicking("start")}>
-              <MapPin aria-hidden /> {t.routes.pickStart}
-            </Button>
-            {shape === "point_to_point" && (
-              <Button type="button" variant={picking === "end" ? "default" : "outline"} size="lg" onClick={() => setPicking("end")}>
-                <MapPin aria-hidden /> {t.routes.pickEnd}
-              </Button>
-            )}
-            <Button type="button" variant="outline" size="lg" onClick={requestMyLocation} disabled={locating}>
-              <LocateFixed aria-hidden /> {locating ? t.routes.locating : t.routes.useLocation}
+          <div className="pointer-events-none absolute inset-x-0 bottom-6 z-10 flex justify-center px-4">
+            <Button
+              type="button"
+              size="lg"
+              className="pointer-events-auto h-12 rounded-full px-6 text-base shadow-xl"
+              disabled={busy}
+              onClick={() => void generate()}
+              data-testid="generate-routes"
+            >
+              {busy ? <Loader2 className="animate-spin" aria-hidden /> : <Sparkles aria-hidden />}
+              {busy ? t.routes.generating : t.routes.generate}
             </Button>
           </div>
-          <p className="text-xs text-muted-foreground">
-            {picking === "start" ? t.routes.tapStart : t.routes.tapEnd} · {t.routes.privacy}
-          </p>
-          <RouteMap
-            start={start}
-            end={end}
-            routes={(result?.routes ?? []).map((r) => ({ id: r.id, geometry: r.geometry }))}
-            selectedId={selectedId}
-            onPick={(p) => (picking === "start" ? setStart(p) : setEnd(p))}
-          />
-          <Button type="button" size="lg" className="h-12 w-full" disabled={busy} onClick={() => void generate()} data-testid="generate-routes">
-            {busy ? t.routes.generating : t.routes.generate}
-          </Button>
-          {error && (
-            <p role="alert" className="rounded-lg border border-destructive/30 p-3 text-sm text-destructive">
-              {error}
-            </p>
-          )}
-        </CardContent>
-      </Card>
+        </RouteMap>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {picking === "start" ? t.routes.tapStart : t.routes.tapEnd} · {t.routes.privacy}
+      </p>
+      {error && (
+        <p role="alert" className="rounded-2xl border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
+          {error}
+        </p>
+      )}
 
-      {busy && <LoadingState label={t.routes.generating} />}
+      {busy && (
+        <div className="flex gap-3 overflow-hidden" role="status" aria-label={t.routes.generating}>
+          {[0, 1].map((i) => (
+            <div key={i} className="h-56 w-[84%] shrink-0 animate-pulse rounded-[1.5rem] bg-surface-2" />
+          ))}
+        </div>
+      )}
 
       {result && !busy && (
-        <section aria-label={t.routes.results} className="space-y-3" data-testid="route-results">
-          <h2 className="text-lg font-semibold">{t.routes.results}</h2>
+        <section aria-label={t.routes.results} className="space-y-2" data-testid="route-results">
+          <div className="flex items-baseline justify-between">
+            <h2 className="text-lg font-bold tracking-tight">{t.routes.results}</h2>
+            {result.routes.length > 1 && <p className="text-xs text-muted-foreground">{t.routes.swipeHint}</p>}
+          </div>
           {result.notes.length > 0 && <p className="text-xs text-muted-foreground">{result.notes.join(" ")}</p>}
-          {result.routes.map((r) => (
-            <Card key={r.id} className={cn(r.id === selectedId && "ring-2 ring-primary")} data-testid="route-card">
-              <CardHeader className="flex flex-row items-center justify-between">
-                <CardTitle>
-                  #{r.rank} · {t.routes.profiles[r.profile]}
-                </CardTitle>
-                {demo && (
-                  <span className="rounded-full bg-accent px-2 py-0.5 text-xs font-medium text-accent-foreground">{t.routes.demoLabel}</span>
+          <ul className="no-scrollbar -mx-4 flex snap-x snap-mandatory gap-3 overflow-x-auto scroll-smooth px-4 pb-2">
+            {result.routes.map((r) => (
+              <li
+                key={r.id}
+                className={cn(
+                  "w-[84%] shrink-0 snap-center overflow-hidden rounded-[1.5rem] border bg-card p-4 shadow-(--shadow-card) transition",
+                  r.id === selectedId ? "border-type-race/70 ring-2 ring-type-race/40" : "border-border",
                 )}
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <dl className="grid grid-cols-2 gap-2 text-sm tabular">
-                  <div>
-                    <dt className="text-xs text-muted-foreground">{t.routes.distance}</dt>
-                    <dd className="text-lg font-semibold" data-testid="route-distance">{formatKm(r.summary.distanceM, 2)}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-xs text-muted-foreground">{t.routes.deviation}</dt>
-                    <dd className="text-lg font-semibold">
-                      {r.summary.deviationPct == null ? "—" : `${r.summary.deviationPct > 0 ? "+" : ""}${r.summary.deviationPct.toFixed(1)} %`}
+                data-testid="route-card"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="flex items-center gap-2 text-sm font-bold">
+                    <span className="flex size-7 items-center justify-center rounded-full bg-type-race/15 text-xs text-type-race tabular">{r.rank}</span>
+                    {t.routes.profiles[r.profile]}
+                  </p>
+                  {demo && <span className="rounded-full bg-accent px-2 py-0.5 text-[10px] font-bold text-accent-foreground">{t.routes.demoLabel}</span>}
+                </div>
+                <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 tabular">
+                  <div className="col-span-2">
+                    <dt className="eyebrow">{t.routes.distance}</dt>
+                    <dd className="num-display text-[2.1rem]" data-testid="route-distance">
+                      {formatKm(r.summary.distanceM, 2)}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-xs text-muted-foreground">{t.routes.ascent}</dt>
-                    <dd>{r.summary.ascentM == null ? "—" : `${Math.round(r.summary.ascentM)} m`}</dd>
+                    <dt className="text-[10px] font-semibold text-muted-foreground uppercase">{t.routes.ascent}</dt>
+                    <dd className="flex items-center gap-1 font-bold">
+                      <Mountain className="size-3.5 text-muted-foreground" aria-hidden />
+                      {r.summary.ascentM == null ? "—" : `${Math.round(r.summary.ascentM)} m`}
+                    </dd>
                   </div>
                   <div>
-                    <dt className="text-xs text-muted-foreground">{t.routes.estimated}</dt>
-                    <dd>{formatDuration(r.summary.estimatedDurationS)}</dd>
+                    <dt className="text-[10px] font-semibold text-muted-foreground uppercase">{t.routes.estimated}</dt>
+                    <dd className="font-bold">{formatDuration(r.summary.estimatedDurationS)}</dd>
+                  </div>
+                  <div className="col-span-2">
+                    <dt className="text-[10px] font-semibold text-muted-foreground uppercase">{t.routes.deviation}</dt>
+                    <dd className="font-bold">
+                      {r.summary.deviationPct == null ? "—" : `${r.summary.deviationPct > 0 ? "+" : ""}${r.summary.deviationPct.toFixed(1)} %`}
+                    </dd>
                   </div>
                 </dl>
-                <div>
-                  <p className="mb-1 text-xs text-muted-foreground">{t.routes.surface}</p>
+                <div className="mt-3">
+                  <p className="mb-1 text-[10px] font-semibold text-muted-foreground uppercase">{t.routes.surface}</p>
                   <SurfaceBar route={r} />
                 </div>
                 {(r.summary.dataQuality.length > 0 || r.warnings.length > 0) && (
-                  <ul className="space-y-0.5 text-xs text-amber-800 dark:text-amber-300">
+                  <ul className="mt-2 space-y-0.5 text-xs text-amber-800 dark:text-amber-300">
                     {r.summary.dataQuality.map((f: DataQualityFlag) => (
                       <li key={f}>⚠ {t.routes.quality[f] ?? f}</li>
                     ))}
@@ -389,17 +373,17 @@ function RoutesInner() {
                       ))}
                   </ul>
                 )}
-                <div className="grid grid-cols-2 gap-2">
-                  <Button variant="outline" size="lg" onClick={() => setSelectedId(r.id)}>
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <Button variant="secondary" size="lg" onClick={() => setSelectedId(r.id)}>
                     {t.routes.select}
                   </Button>
                   <Button size="lg" onClick={() => downloadGpx(r, demo)} data-testid="download-gpx">
                     <Download aria-hidden /> {t.routes.gpx}
                   </Button>
                 </div>
-              </CardContent>
-            </Card>
-          ))}
+              </li>
+            ))}
+          </ul>
           <Button
             variant="ghost"
             className="w-full"
@@ -415,6 +399,78 @@ function RoutesInner() {
           {result.routes[0] && <p className="text-[11px] text-muted-foreground">{result.routes[0].attribution}</p>}
         </section>
       )}
+
+      <section className="surface space-y-4 rounded-[1.5rem] p-4" aria-labelledby="route-settings">
+        <h2 id="route-settings" className="flex items-center gap-2 text-base font-bold tracking-tight">
+          <SlidersHorizontal className="size-4 text-muted-foreground" aria-hidden /> {t.routes.settings}
+        </h2>
+        <div className="space-y-1.5">
+          <Label htmlFor="rt-profile">{t.routes.profile}</Label>
+          <select
+            id="rt-profile"
+            className="h-12 w-full rounded-xl border border-input bg-background px-2 text-sm"
+            value={profile}
+            onChange={(e) => setProfile(e.target.value as RouteProfile)}
+          >
+            {ROUTE_PROFILES.map((p) => (
+              <option key={p} value={p}>{t.routes.profiles[p]}</option>
+            ))}
+          </select>
+        </div>
+
+        <Segmented
+          label={t.routes.target}
+          value={mode}
+          onChange={setMode}
+          options={[
+            { value: "distance", label: t.routes.byDistance },
+            { value: "duration", label: t.routes.byDuration },
+          ]}
+        />
+        {mode === "distance" ? (
+          <div className="space-y-1.5">
+            <Label htmlFor="rt-dist">{t.routes.distanceKm}</Label>
+            <Input id="rt-dist" inputMode="decimal" className="h-12 rounded-xl" value={distanceKm} onChange={(e) => setDistanceKm(e.target.value)} />
+            {fromSession && <p className="text-xs text-muted-foreground">{t.routes.fromSession}</p>}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="rt-dur">{t.routes.duration}</Label>
+              <Input id="rt-dur" inputMode="numeric" className="h-12 rounded-xl" value={duration} onChange={(e) => setDuration(e.target.value)} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="rt-pace">{t.routes.pace}</Label>
+              <Input id="rt-pace" inputMode="numeric" className="h-12 rounded-xl" value={pace} onChange={(e) => setPace(e.target.value)} />
+            </div>
+          </div>
+        )}
+
+        <Segmented
+          label={t.routes.shape}
+          value={shape}
+          onChange={(v) => {
+            setShape(v);
+            if (v !== "point_to_point") {
+              setEnd(null);
+              setPicking("start");
+            }
+          }}
+          options={(["loop", "out_and_back", "point_to_point"] as const).map((v) => ({ value: v, label: t.routes.shapes[v] }))}
+        />
+        <Segmented
+          label={t.routes.elevation}
+          value={elevation}
+          onChange={setElevation}
+          options={(["flat", "any", "hilly"] as const).map((v) => ({ value: v, label: t.routes.elevations[v] }))}
+        />
+        <Segmented
+          label={t.routes.alternatives}
+          value={String(alternatives) as "1" | "2" | "3"}
+          onChange={(v) => setAlternatives(Number(v))}
+          options={(["1", "2", "3"] as const).map((v) => ({ value: v, label: v }))}
+        />
+      </section>
     </div>
   );
 }

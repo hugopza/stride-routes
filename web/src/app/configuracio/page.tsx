@@ -14,6 +14,7 @@ import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PageTitle, WithData } from "@/components/stride/states";
 import { engineFor, useStride, type StrideData } from "@/components/stride/stride-provider";
+import { splitByConsent } from "@/lib/safety-consent";
 import { rebuildPlan } from "@/lib/engine";
 import { clearPrivateCaches } from "@/lib/pwa/cache";
 import type { Availability, Preferences, Profile, Weekday } from "@/lib/types";
@@ -56,7 +57,8 @@ function Settings({ data }: { data: StrideData }) {
     await repo.savePreferences(prefs);
     // Re-plan so the calendar respects the new availability/preferences.
     // Past days are history: core keeps them verbatim; today/future are rebuilt.
-    const engine = engineFor({ ...data, availability, preferences: prefs });
+    // Same consent rule as the provider: unanswered or declined safety reports are not applied.
+    const engine = engineFor({ ...data, availability, preferences: prefs, checkins: splitByConsent(data.checkins, data.decisions).planCheckins });
     await repo.savePlanVersion(rebuildPlan(engine, data.plan, data.history, new Date().toISOString(), "Disponibilitat o preferències actualitzades").next);
     setTheme(prefs.theme);
     await reload();
@@ -202,6 +204,18 @@ function Settings({ data }: { data: StrideData }) {
           </Button>
         </CardContent>
       </Card>
+
+      <details className="rounded-2xl border border-border bg-card px-4 py-3 text-sm" data-testid="tech-info">
+        <summary className="cursor-pointer font-semibold">{t.settings.techInfo}</summary>
+        <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          <dt>{t.settings.techPlanVersion}</dt>
+          <dd className="tabular break-all">{data.plan ? data.plan.version : "—"}</dd>
+          <dt>{t.settings.techEngine}</dt>
+          <dd className="break-all">{data.plan?.engineVersion ?? "—"}</dd>
+          <dt>{t.settings.techPlanId}</dt>
+          <dd className="break-all">{data.plan?.id ?? "—"}</dd>
+        </dl>
+      </details>
 
       <Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
         <DialogContent>

@@ -2,77 +2,346 @@
 
 import { Suspense, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { toast } from "sonner";
-import Link from "next/link";
-import { Check, Map as MapIcon, Redo2, RotateCcw, Shuffle, X } from "lucide-react";
-import type { PlanChange } from "@stride/core";
+import { Check, ChevronLeft, ChevronRight, Flag, Moon, Redo2, RotateCcw, ShieldAlert, X } from "lucide-react";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { LoadingState, PageTitle, WithData, EmptyState } from "@/components/stride/states";
-import { SafetyBadge, SessionSummary, StatusBadge, TypeBadge, sessionTargets } from "@/components/stride/session";
-import { SafetyBanner } from "@/components/stride/safety-banner";
-import { useStride, type StrideData } from "@/components/stride/stride-provider";
-import { previewAdaptation, rebuildPlan, type Adaptation, type AdaptationPreview } from "@/lib/engine";
-import { toWebItem } from "@/lib/core-mapping";
-import { canApply, previewChecks, violationText } from "@/lib/plan-safety";
-import { diffDays, formatShortDate, weekStart, weekdayOf } from "@/lib/time";
+import {
+  PHASE_COLOR,
+  StatusIcon,
+  StructureBar,
+  TYPE_COLOR,
+  Tags,
+  TypeIcon,
+  buildSegments,
+  coreItemFor,
+  sessionTargets,
+  toneStyle,
+} from "@/components/stride/session";
+import { SessionHero } from "@/components/stride/session-hero";
+import { BottomSheet, SheetTitle } from "@/components/stride/bottom-sheet";
+import { AdaptationPreviewSheet, ChangeList, WD_SHORT, usePlanActions } from "@/components/stride/plan-actions";
+import type { StrideData } from "@/components/stride/stride-provider";
+import { rebuildPlan } from "@/lib/engine";
+import { tagsFor } from "@/lib/safety-consent";
+import { addDays, dateInTz, diffDays, formatShortDate, weekStart, weekdayOf } from "@/lib/time";
+import { formatKm } from "@/lib/format";
 import type { PlanItem } from "@/lib/types";
 
-const WD_SHORT = ["dl", "dt", "dc", "dj", "dv", "ds", "dg"];
+const WD_LONG_CA = ["dilluns", "dimarts", "dimecres", "dijous", "divendres", "dissabte", "diumenge"];
+const MONTHS = ["gener", "febrer", "març", "abril", "maig", "juny", "juliol", "agost", "setembre", "octubre", "novembre", "desembre"];
 
-/** One line per change: date · label: title — why (core reasons, Catalan). */
-function changeLine(c: PlanChange): string {
-  const title = (c.after ?? c.before)?.title ?? c.itemId;
-  return `${formatShortDate(c.date)} · ${t.plan.changeLabels[c.type]}: ${title} — ${c.why.map((r) => r.text).join(" ")}`;
+function DayRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onOpen: () => void }) {
+  if (item.type === "rest") return <RestRow item={item} data={data} onOpen={onOpen} />;
+  const core = coreItemFor(data.plan, item.id);
+  const segments = buildSegments(core);
+  const isToday = item.date === data.today;
+  const past = item.date < data.today;
+  const tags = tagsFor(data.decisions, item.date, item.id);
+  const locked = core?.locked === true;
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      data-testid={`plan-day-${item.date}`}
+      data-item={item.id}
+      data-kind={item.kind ?? item.type}
+      style={toneStyle(item.type)}
+      className={cn(
+        "relative flex min-h-16 w-full items-center gap-3 overflow-hidden rounded-2xl border bg-card py-2.5 pr-3 pl-4 text-left transition hover:bg-surface-2 active:scale-[0.99] focus-visible:ring-2 focus-visible:ring-ring",
+        isToday ? "border-foreground/40 shadow-(--shadow-card)" : "border-border",
+        (past || item.blockedBySafety) && "opacity-65",
+      )}
+    >
+      <span className="absolute inset-y-0 left-0 w-1.5 bg-(--tone)" aria-hidden />
+      <div className="w-10 shrink-0 text-center">
+        <div className={cn("text-[10px] font-bold uppercase", isToday ? "text-foreground" : "text-muted-foreground")}>{isToday ? t.plan.today : WD_SHORT[weekdayOf(item.date)]}</div>
+        <div className="num-display text-xl">{Number(item.date.slice(8, 10))}</div>
+      </div>
+      <TypeIcon type={item.type} size="sm" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <p className={cn("truncate text-sm leading-tight font-semibold", (item.status === "skipped" || item.blockedBySafety) && "line-through")}>{item.title}</p>
+        <p className="truncate text-xs tabular text-muted-foreground">
+          <span className="font-semibold text-(--tone)">{t.plan.type[item.type]}</span>
+          {sessionTargets(item) ? ` · ${sessionTargets(item)}` : ""}
+        </p>
+        {segments.length > 0 && <StructureBar segments={segments} size="sm" animate={false} className="max-w-[12rem]" />}
+        <Tags tags={tags} />
+        {item.blockedBySafety && <span className="sr-only" data-testid="blocked-by-safety">{t.plan.blocked}</span>}
+      </div>
+      <StatusIcon item={item} locked={locked} />
+    </button>
+  );
 }
 
-function ChangeList({ changes, testId }: { changes: PlanChange[]; testId?: string }) {
+function RestRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onOpen: () => void }) {
+  const isToday = item.date === data.today;
+  const tags = tagsFor(data.decisions, item.date, item.id);
   return (
-    <ul className="list-disc space-y-1 pl-5 text-sm" data-testid={testId}>
-      {changes.map((c) => (
-        <li key={`${c.type}:${c.itemId}`}>{changeLine(c)}</li>
-      ))}
-    </ul>
+    <button
+      type="button"
+      onClick={onOpen}
+      data-testid={`plan-day-${item.date}`}
+      data-item={item.id}
+      data-kind={item.kind ?? item.type}
+      className={cn(
+        "flex min-h-12 w-full items-center gap-3 rounded-2xl border border-dashed border-border px-4 py-2 text-left text-muted-foreground transition hover:bg-surface-2",
+        item.date < data.today && "opacity-65",
+      )}
+    >
+      <span className="w-10 shrink-0 text-center text-xs">
+        <span className={cn("font-bold uppercase", isToday && "text-foreground")}>{isToday ? t.plan.today : WD_SHORT[weekdayOf(item.date)]}</span>{" "}
+        <span className="font-semibold tabular text-foreground">{Number(item.date.slice(8, 10))}</span>
+      </span>
+      <Moon className="size-4" aria-hidden />
+      <span className="flex-1 text-sm font-medium">{item.title}</span>
+      <Tags tags={tags} />
+    </button>
+  );
+}
+
+function WeekView({ data, onOpen }: { data: StrideData; onOpen: (id: string) => void }) {
+  const items = data.plan?.items ?? [];
+  const weeks = new Map<string, PlanItem[]>();
+  for (const i of items) weeks.set(weekStart(i.date), [...(weeks.get(weekStart(i.date)) ?? []), i]);
+  return (
+    <div className="space-y-6">
+      {[...weeks.entries()].map(([ws, list]) => {
+        const phase = list[0].phase;
+        const km = list.filter((i) => i.targetDistanceM != null && i.type !== "race" && !i.blockedBySafety && i.status !== "skipped").reduce((s, i) => s + (i.targetDistanceM ?? 0), 0);
+        const sessions = list.filter((i) => i.type !== "rest").length;
+        return (
+          <section key={ws} aria-label={t.plan.weekOf(formatShortDate(ws))}>
+            <header
+              className="mb-2.5 flex items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5"
+              style={{ background: `linear-gradient(90deg, color-mix(in oklch, ${PHASE_COLOR[phase]} 22%, transparent), transparent)` }}
+            >
+              <div>
+                <p className="text-[11px] font-bold tracking-wider uppercase" style={{ color: PHASE_COLOR[phase] }}>
+                  {t.plan.phase[phase]}
+                </p>
+                <h2 className="text-sm font-semibold">{t.plan.weekOf(formatShortDate(ws))}</h2>
+              </div>
+              <div className="text-right text-xs text-muted-foreground tabular">
+                <p className="font-semibold text-foreground">{km > 0 ? t.plan.weekKm(formatKm(km)) : "—"}</p>
+                <p>{t.plan.sessionsCount(sessions)}</p>
+              </div>
+            </header>
+            <ul className="space-y-2">
+              {list.map((i) => (
+                <li key={i.id}>
+                  <DayRow item={i} data={data} onOpen={() => onOpen(i.id)} />
+                </li>
+              ))}
+            </ul>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+function MonthView({ data, onOpen }: { data: StrideData; onOpen: (id: string) => void }) {
+  const [offset, setOffset] = useState(0);
+  const [picked, setPicked] = useState<string | null>(null);
+  const items = data.plan?.items ?? [];
+  const base = new Date(`${data.today}T12:00:00Z`);
+  const first = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth() + offset, 1, 12));
+  const y = first.getUTCFullYear();
+  const m = first.getUTCMonth();
+  const firstIso = first.toISOString().slice(0, 10);
+  const daysInMonth = new Date(Date.UTC(y, m + 1, 0, 12)).getUTCDate();
+  const gridStart = weekStart(firstIso);
+  const lastIso = addDays(firstIso, daysInMonth - 1);
+  const weeks = Math.ceil((diffDays(gridStart, lastIso) + 1) / 7);
+  const activityDates = new Set(data.activities.map((a) => a.startLocal.slice(0, 10)));
+  const raceDate = data.race?.startLocal.slice(0, 10) ?? null;
+  const usedTypes = new Set(items.filter((i) => i.type !== "rest").map((i) => i.type));
+  const weekPhases = Array.from({ length: weeks }, (_, w) => {
+    const days = Array.from({ length: 7 }, (_, i) => addDays(gridStart, w * 7 + i));
+    return items.find((i) => days.includes(i.date))?.phase;
+  });
+
+  return (
+    <section aria-label={`${MONTHS[m]} ${y}`} data-testid="month-view" className="rounded-3xl border border-border bg-card p-3 shadow-(--shadow-card)">
+      <div className="mb-2 flex items-center justify-between pl-1">
+        <h2 className="text-base font-bold capitalize" data-testid="month-title">
+          {MONTHS[m]} {y}
+        </h2>
+        <div className="flex">
+          <Button variant="ghost" size="icon" aria-label={t.plan.prevMonth} onClick={() => setOffset(offset - 1)}>
+            <ChevronLeft aria-hidden />
+          </Button>
+          <Button variant="ghost" size="icon" aria-label={t.plan.nextMonth} onClick={() => setOffset(offset + 1)}>
+            <ChevronRight aria-hidden />
+          </Button>
+        </div>
+      </div>
+      <div className="grid grid-cols-7 border-b border-border pb-1.5 text-center text-[10px] font-semibold text-muted-foreground capitalize" aria-hidden>
+        {WD_SHORT.map((d) => (
+          <span key={d}>{d}</span>
+        ))}
+      </div>
+      <div>
+        {Array.from({ length: weeks }, (_, w) => {
+          const days = Array.from({ length: 7 }, (_, i) => addDays(gridStart, w * 7 + i));
+          const phase = weekPhases[w];
+          const showPhase = phase && phase !== weekPhases.slice(0, w).findLast(Boolean);
+          return (
+            <div key={w} className="border-b border-border/60 last:border-b-0">
+              {showPhase && (
+                <p className="flex items-center gap-1.5 pt-2 pl-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                  <span className="h-px w-3 bg-foreground/40" aria-hidden />
+                  {t.plan.phase[phase]}
+                </p>
+              )}
+              <ol className="grid grid-cols-7">
+                {days.map((d) => {
+                  const inMonth = d.slice(5, 7) === String(m + 1).padStart(2, "0");
+                  const dayItems = items.filter((i) => i.date === d);
+                  const sessions = dayItems.filter((i) => i.type !== "rest");
+                  const main = sessions[0] ?? dayItems[0];
+                  const isToday = d === data.today;
+                  const past = d < data.today;
+                  const isRace = d === raceDate || sessions.some((s) => s.type === "race");
+                  const done = dayItems.some((i) => i.status === "done");
+                  const missed = dayItems.some((i) => i.status === "missed");
+                  const blocked = main?.blockedBySafety === true;
+                  const tags = tagsFor(data.decisions, d);
+                  const label = [
+                    `${Number(d.slice(8, 10))} ${MONTHS[Number(d.slice(5, 7)) - 1]}`,
+                    phase ? t.plan.phase[phase] : "",
+                    sessions.map((s) => `${t.plan.type[s.type]}: ${s.title}`).join(", ") || (main ? t.plan.type.rest : dayItems.length === 0 ? t.plan.outsidePlanDay : ""),
+                    done ? t.plan.status.done : missed ? t.plan.status.missed : "",
+                    blocked ? t.plan.blocked : "",
+                    tags.map((x) => x.text).join(", "),
+                    activityDates.has(d) ? t.plan.activityLogged : "",
+                  ]
+                    .filter(Boolean)
+                    .join(", ");
+                  return (
+                    <li key={d} className="p-0.5">
+                      <button
+                        type="button"
+                        disabled={!main}
+                        onClick={() => {
+                          if (!main) return;
+                          setPicked(d);
+                          onOpen(main.id);
+                        }}
+                        aria-label={label}
+                        aria-current={isToday ? "date" : undefined}
+                        data-testid={`month-day-${d}`}
+                        className={cn(
+                          "relative flex aspect-square w-full flex-col items-start rounded-lg p-1 text-left transition",
+                          main && "hover:bg-surface-2 active:scale-95",
+                          picked === d && "ring-1 ring-foreground",
+                          !inMonth && "opacity-30",
+                          inMonth && past && "opacity-60",
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "flex size-5 items-center justify-center rounded-full text-[11px] leading-none font-semibold tabular",
+                            isToday && "bg-foreground text-background",
+                            missed && !isToday && "line-through decoration-1",
+                          )}
+                        >
+                          {Number(d.slice(8, 10))}
+                        </span>
+                        {/* top-right status: done / missed / safety / modified / race */}
+                        <span className="absolute top-1 right-1 flex items-center" aria-hidden>
+                          {blocked ? (
+                            <ShieldAlert className="size-3 text-destructive" />
+                          ) : done ? (
+                            <Check className="size-3" strokeWidth={3} />
+                          ) : missed ? (
+                            <X className="size-3 text-muted-foreground" strokeWidth={3} />
+                          ) : isRace ? (
+                            <Flag className="size-3" />
+                          ) : tags.length ? (
+                            <span className="size-1.5 rounded-full bg-foreground/60" />
+                          ) : null}
+                        </span>
+                        <span className="mt-auto flex w-full flex-col gap-0.5" aria-hidden>
+                          {sessions.slice(0, 2).map((s) =>
+                            s.type === "gym" ? (
+                              <span key={s.id} className={cn("flex h-1.5 items-center", s.blockedBySafety && "opacity-40")}>
+                                <span className="h-1.5 w-full rounded-full border border-foreground/40" />
+                              </span>
+                            ) : (
+                              <span
+                                key={s.id}
+                                className={cn("h-1.5 w-full rounded-full", s.blockedBySafety && "opacity-40", s.type === "race" && "h-2")}
+                                style={{ background: TYPE_COLOR[s.type] }}
+                              />
+                            ),
+                          )}
+                          {!sessions.length && activityDates.has(d) && <span className="mx-auto size-1.5 rounded-full bg-foreground/50" />}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          );
+        })}
+      </div>
+      <ul className="mt-3 flex flex-wrap gap-x-3 gap-y-1.5 border-t border-border pt-2.5 pl-1 text-[11px] text-muted-foreground" aria-label={t.plan.legend}>
+        {(["easy", "recovery", "long", "tempo", "intervals", "race"] as const)
+          .filter((k) => usedTypes.has(k) || k === "easy")
+          .map((k) => (
+            <li key={k} className="flex items-center gap-1">
+              <span className="h-1.5 w-3 rounded-full" style={{ background: TYPE_COLOR[k] }} aria-hidden />
+              {t.plan.type[k]}
+            </li>
+          ))}
+        <li className="flex items-center gap-1">
+          <span className="h-1.5 w-3 rounded-full border border-foreground/40" aria-hidden />
+          {t.plan.type.gym}
+        </li>
+        <li className="flex items-center gap-1">
+          <Check className="size-3 text-foreground" strokeWidth={3} aria-hidden />
+          {t.plan.status.done}
+        </li>
+        <li className="flex items-center gap-1">
+          <span className="size-1.5 rounded-full bg-foreground/60" aria-hidden />
+          {t.plan.legendModified}
+        </li>
+        <li className="flex items-center gap-1">
+          <span className="size-1.5 rounded-full bg-foreground/50" aria-hidden />
+          <span className="inline-block first-letter:uppercase">{t.plan.activityLogged}</span>
+        </li>
+      </ul>
+    </section>
   );
 }
 
 function PlanView({ data, initialDay }: { data: StrideData; initialDay: string | null }) {
-  const { repo, reload } = useStride();
   const items = data.plan?.items ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(
     () => items.find((i) => i.date === initialDay && i.type !== "rest")?.id ?? items.find((i) => i.date === initialDay)?.id ?? null,
   );
-  const [mode, setMode] = useState<"detail" | "change" | "move">("detail");
-  const [preview, setPreview] = useState<AdaptationPreview | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [view, setView] = useState<"week" | "month">("week");
+  const close = () => setSelectedId(null);
+  const actions = usePlanActions(data, close);
 
-  const recovery = data.engine.recovery;
-  const hold = recovery.hold.active;
+  const hold = data.engine.recovery.hold.active;
   const selected = items.find((i) => i.id === selectedId) ?? null;
   const raceDate = data.race?.startLocal.slice(0, 10) ?? null;
   const currentPhase = items.find((i) => i.date === data.today)?.phase ?? items[0]?.phase;
-
-  async function saveUpdate(make: () => ReturnType<typeof rebuildPlan>) {
-    setBusy(true);
-    try {
-      await repo.savePlanVersion(make().next);
-      await reload();
-      toast.success(t.plan.applied, { action: { label: t.app.undo, onClick: () => void undo() } });
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : t.app.error);
-    } finally {
-      setBusy(false);
-    }
-  }
 
   if (!data.plan || items.length === 0) {
     return (
       <EmptyState
         action={
-          <Button size="lg" disabled={busy} onClick={() => void saveUpdate(() => rebuildPlan(data.engine, data.plan, data.history, new Date().toISOString(), "Pla inicial"))}>
+          <Button
+            size="lg"
+            disabled={actions.busy}
+            onClick={() => void actions.saveUpdate(() => rebuildPlan(data.engine, data.plan, data.history, new Date().toISOString(), "Pla inicial"))}
+          >
             {t.plan.generate}
           </Button>
         }
@@ -82,89 +351,18 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
     );
   }
 
-  const close = () => {
-    setSelectedId(null);
-    setMode("detail");
-  };
-
-  async function undo() {
-    const v = await repo.undoPlanVersion(data.today);
-    await reload();
-    if (v) toast(t.plan.undone, { action: { label: t.plan.redo, onClick: () => void redo() } });
-  }
-
-  async function redo() {
-    const v = await repo.redoPlanVersion(data.today, data.engine.safetyKey);
-    await reload();
-    if (v) toast(t.plan.redone);
-  }
-
-  function propose(action: Adaptation) {
-    if (!data.plan) return;
-    const p = previewAdaptation(data.engine, data.plan, data.history, action, new Date().toISOString());
-    if (!p) {
-      toast.error(action.type === "soften" ? t.plan.softenUnavailable : t.app.error);
-      return;
-    }
-    setPreview(p);
-  }
-
-  async function apply() {
-    if (!preview) return;
-    const checks = previewChecks(preview.validation, preview.issues);
-    if (!canApply(checks, preview.diff.changes.length > 0)) {
-      toast.error(checks.blocking[0] ? violationText(checks.blocking[0]) : t.plan.noChanges);
-      return;
-    }
-    setBusy(true);
-    try {
-      await repo.savePlanVersion(preview.next);
-      setPreview(null);
-      close();
-      await reload();
-      toast.success(t.plan.applied, { action: { label: t.app.undo, onClick: () => void undo() } });
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : t.app.error);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function markDone(item: PlanItem) {
-    await repo.setPlanItemStatus(item.id, "done");
-    close();
-    await reload();
-    toast.success(t.plan.status.done, {
-      action: { label: t.app.undo, onClick: async () => { await repo.setPlanItemStatus(item.id, "planned"); await reload(); } },
-    });
-  }
-
-  // Group by ISO week.
-  const weeks = new Map<string, PlanItem[]>();
-  for (const i of items) weeks.set(weekStart(i.date), [...(weeks.get(weekStart(i.date)) ?? []), i]);
-
-  const isAvailable = (date: string) => data.availability.find((a) => a.weekday === weekdayOf(date))?.available ?? false;
-  const moveTargets = selected
-    ? [...new Set(items.filter((i) => i.date >= data.today && i.date !== selected.date && i.type !== "race" && !i.blockedBySafety).map((i) => i.date))].filter(isAvailable)
-    : [];
-  const actionable = (i: PlanItem) => i.type !== "rest" && i.type !== "race" && !i.blockedBySafety && !hold && i.status !== "done" && i.status !== "skipped";
-  const checks = preview ? previewChecks(preview.validation, preview.issues) : null;
-  const previewItems = preview
-    ? preview.diff.changes.flatMap((c) => (c.after ? [toWebItem(c.after)] : []))
-    : [];
-
   return (
     <>
       <PageTitle
         action={
           <div className="flex gap-1">
             {data.canUndo && (
-              <Button variant="outline" size="lg" onClick={() => void undo()} aria-label={t.app.undo}>
+              <Button variant="secondary" size="lg" onClick={() => void actions.undo()} aria-label={t.app.undo}>
                 <RotateCcw aria-hidden /> {t.app.undo}
               </Button>
             )}
             {data.canRedo && (
-              <Button variant="outline" size="lg" onClick={() => void redo()} aria-label={t.plan.redo}>
+              <Button variant="secondary" size="lg" onClick={() => void actions.redo()} aria-label={t.plan.redo}>
                 <Redo2 aria-hidden /> {t.plan.redo}
               </Button>
             )}
@@ -175,234 +373,82 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
       </PageTitle>
 
       <div className="mb-4 space-y-3">
-        <SafetyBanner />
         {hold && raceDate && (
-          <p className="text-sm text-muted-foreground" data-testid="race-suspended">
+          <p className="rounded-2xl bg-surface-2 p-3 text-sm text-muted-foreground" data-testid="race-suspended">
             {t.safety.raceSuspended}
           </p>
         )}
         {data.autoChange && (
-          <Card size="sm" className="bg-muted/50 ring-0" data-testid="auto-change">
-            <CardContent className="space-y-1">
-              <p className="font-medium">{t.plan.autoChangeTitle}</p>
-              <p className="text-sm text-muted-foreground">{data.autoChange.reason}</p>
-              <ChangeList changes={data.autoChange.diff.changes.slice(0, 6)} />
-            </CardContent>
-          </Card>
+          <div className="space-y-2 rounded-2xl border border-border bg-card p-3.5" data-testid="auto-change">
+            <p className="font-semibold">{t.plan.autoChangeTitle}</p>
+            <p className="text-sm text-muted-foreground">{data.autoChange.reason}</p>
+            <ChangeList changes={data.autoChange.diff.changes.slice(0, 6)} />
+          </div>
         )}
       </div>
 
       <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
         {currentPhase && (
-          <span className="rounded-full bg-primary px-3 py-1 font-medium text-primary-foreground">{t.plan.phase[currentPhase]}</span>
+          <span
+            className="rounded-full px-3 py-1 text-xs font-bold"
+            style={{ background: `color-mix(in oklch, ${PHASE_COLOR[currentPhase]} 20%, transparent)`, color: PHASE_COLOR[currentPhase] }}
+          >
+            {t.plan.phase[currentPhase]}
+          </span>
         )}
-        {raceDate && (
-          <span className="text-muted-foreground">{Math.max(0, Math.ceil(diffDays(data.today, raceDate) / 7))} setmanes per a la cursa</span>
-        )}
-        <span className="ml-auto text-xs text-muted-foreground">
-          {t.plan.version(data.plan.version)} · {data.plan.engineVersion}
+        {raceDate && <span className="text-xs font-medium text-muted-foreground">{t.plan.weeksToRace(Math.max(0, Math.ceil(diffDays(data.today, raceDate) / 7)))}</span>}
+        <span className="ml-auto text-[11px] text-muted-foreground">
+          {t.plan.updatedOn(WD_LONG_CA[weekdayOf(dateInTz(new Date(data.plan.createdAt)))], formatShortDate(dateInTz(new Date(data.plan.createdAt))))}
         </span>
       </div>
 
-      <div className="space-y-5">
-        {[...weeks.entries()].map(([ws, list]) => (
-          <section key={ws} aria-label={`Setmana del ${formatShortDate(ws)}`}>
-            <h2 className="mb-2 text-sm font-medium text-muted-foreground">
-              Setmana del {formatShortDate(ws)} · {t.plan.phase[list[0].phase]}
-            </h2>
-            <ul className="space-y-2">
-              {list.map((i) => (
-                <li key={i.id}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedId(i.id);
-                      setMode("detail");
-                    }}
-                    data-testid={`plan-day-${i.date}`}
-                    data-item={i.id}
-                    data-kind={i.kind ?? i.type}
-                    className={cn(
-                      "flex min-h-16 w-full items-center gap-3 rounded-xl border bg-card p-3 text-left transition hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring",
-                      i.date === data.today && "border-foreground",
-                      (i.date < data.today || i.blockedBySafety) && "opacity-70",
-                    )}
-                  >
-                    <div className="w-11 shrink-0 text-center">
-                      <div className="text-xs uppercase text-muted-foreground">{WD_SHORT[weekdayOf(i.date)]}</div>
-                      <div className="text-lg font-semibold tabular">{Number(i.date.slice(8, 10))}</div>
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <TypeBadge type={i.type} />
-                        <StatusBadge status={i.status} />
-                        <SafetyBadge item={i} />
-                      </div>
-                      <p className={cn("truncate font-medium", (i.status === "skipped" || i.blockedBySafety) && "line-through")}>{i.title}</p>
-                      {sessionTargets(i) && <p className="truncate text-xs tabular text-muted-foreground">{sessionTargets(i)}</p>}
-                    </div>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
+      <div role="group" aria-label={t.plan.view} className="mb-5 grid grid-cols-2 gap-1 rounded-2xl bg-surface-2 p-1">
+        {(["week", "month"] as const).map((v) => (
+          <button
+            key={v}
+            type="button"
+            aria-pressed={view === v}
+            onClick={() => setView(v)}
+            data-testid={`view-${v}`}
+            className={cn(
+              "min-h-10 rounded-xl text-sm font-semibold transition",
+              view === v ? "bg-card text-foreground shadow-sm ring-1 ring-border" : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {v === "week" ? t.plan.viewWeek : t.plan.viewMonth}
+          </button>
         ))}
       </div>
+
+      {view === "week" ? <WeekView data={data} onOpen={setSelectedId} /> : <MonthView data={data} onOpen={setSelectedId} />}
 
       <div className="mt-6 flex justify-center">
         <Button
           variant="ghost"
-          disabled={busy}
-          onClick={() => void saveUpdate(() => rebuildPlan(data.engine, data.plan, data.history, new Date().toISOString(), "Regenerat manualment"))}
+          disabled={actions.busy}
+          onClick={() => void actions.saveUpdate(() => rebuildPlan(data.engine, data.plan, data.history, new Date().toISOString(), "Regenerat manualment"))}
         >
           {t.plan.regenerate}
         </Button>
       </div>
 
       {/* Session detail */}
-      <Dialog open={selected != null && preview == null} onOpenChange={(o) => !o && close()}>
-        <DialogContent className="max-h-[85dvh] overflow-y-auto">
-          {selected && (
-            <>
-              <DialogHeader>
-                <DialogTitle>
-                  {formatShortDate(selected.date)} · {t.plan.phase[selected.phase]}
-                </DialogTitle>
-                <DialogDescription className="sr-only">{selected.title}</DialogDescription>
-              </DialogHeader>
-              <SessionSummary item={selected} />
-              <p className="text-sm">{selected.description}</p>
-              {selected.targetDistanceM != null && selected.type !== "gym" && selected.type !== "rest" && selected.type !== "race" && !selected.blockedBySafety && (
-                <Button
-                  variant="outline"
-                  size="lg"
-                  className="h-11"
-                  nativeButton={false}
-                  data-testid="generate-route-from-session"
-                  render={<Link href={`/rutes?distancia=${Math.round(selected.targetDistanceM)}&perfil=run_urban`} />}
-                >
-                  <MapIcon aria-hidden /> {t.routes.generateFromSession}
-                </Button>
-              )}
-              <Card size="sm" className="bg-muted/50 ring-0">
-                <CardContent>
-                  <p className="text-xs font-medium uppercase text-muted-foreground">{t.plan.why}</p>
-                  <p className="text-sm">{selected.reason}</p>
-                </CardContent>
-              </Card>
+      <BottomSheet open={selected != null && actions.preview == null} onOpenChange={(o) => !o && close()} testId="session-sheet">
+        {selected && (
+          <div className="pb-3">
+            <SheetTitle className="sr-only">{t.plan.sessionDetail(formatShortDate(selected.date), t.plan.phase[selected.phase])}</SheetTitle>
+            <SessionHero
+              item={selected}
+              data={data}
+              actions={actions}
+              bare
+              eyebrow={`${formatShortDate(selected.date)} · ${t.plan.phase[selected.phase]}`}
+            />
+          </div>
+        )}
+      </BottomSheet>
 
-              {actionable(selected) && mode === "detail" && selected.date < data.today && (
-                <Button size="lg" className="h-12" onClick={() => void markDone(selected)}>
-                  <Check aria-hidden /> {t.plan.markDone}
-                </Button>
-              )}
-              {actionable(selected) && mode === "detail" && selected.date >= data.today && (
-                <div className="grid grid-cols-3 gap-2">
-                  <Button size="lg" className="h-12" onClick={() => void markDone(selected)}>
-                    <Check aria-hidden /> {t.plan.markDone}
-                  </Button>
-                  <Button size="lg" variant="outline" className="h-12" onClick={() => setMode("change")}>
-                    <Shuffle aria-hidden /> {t.plan.change}
-                  </Button>
-                  <Button size="lg" variant="destructive" className="h-12" onClick={() => propose({ type: "cant_do", itemId: selected.id })}>
-                    <X aria-hidden /> {t.plan.cantDo}
-                  </Button>
-                </div>
-              )}
-              {mode === "change" && (
-                <div className="grid gap-2">
-                  {selected.kind === "run" && (
-                    <Button size="lg" variant="outline" className="h-12" onClick={() => propose({ type: "soften", itemId: selected.id })}>
-                      {t.plan.soften}
-                    </Button>
-                  )}
-                  <Button size="lg" variant="outline" className="h-12" onClick={() => setMode("move")}>
-                    {t.plan.move}
-                  </Button>
-                </div>
-              )}
-              {mode === "move" && (
-                <div>
-                  <p className="mb-2 text-sm text-muted-foreground">{t.plan.moveTo}</p>
-                  <div className="grid grid-cols-3 gap-2">
-                    {moveTargets.map((d) => (
-                      <Button
-                        key={d}
-                        variant="outline"
-                        className="h-14 flex-col gap-0"
-                        onClick={() => propose({ type: "move", itemId: selected.id, toDate: d })}
-                      >
-                        <span className="text-xs uppercase">{WD_SHORT[weekdayOf(d)]}</span>
-                        <span className="tabular">{formatShortDate(d)}</span>
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
-
-      {/* Adaptation preview: core replan/diff + validatePlan */}
-      <Dialog open={preview != null} onOpenChange={(o) => !o && setPreview(null)}>
-        <DialogContent className="max-h-[85dvh] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>{t.plan.preview}</DialogTitle>
-            <DialogDescription>{t.plan.previewIntro}</DialogDescription>
-          </DialogHeader>
-          {preview && checks && (
-            <>
-              {(checks.blocking.length > 0 || checks.blockedBySafety.length > 0) && (
-                <div role="alert" className="space-y-1 rounded-lg border border-destructive/30 p-3 text-sm text-destructive" data-testid="preview-issues">
-                  <p className="font-medium">{t.plan.issuesTitle}</p>
-                  <ul className="list-disc pl-5">
-                    {checks.blocking.map((v) => (
-                      <li key={`${v.ruleId}${v.date}${v.message}`}>{violationText(v)}</li>
-                    ))}
-                    {checks.blockedBySafety.map((id) => (
-                      <li key={id}>
-                        {id}: {t.plan.blocked}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {preview.diff.changes.length === 0 ? (
-                <p className="text-sm text-muted-foreground">{t.plan.noChanges}</p>
-              ) : (
-                <ChangeList changes={preview.diff.changes} testId="preview-changes" />
-              )}
-              {checks.warnings.length > 0 && (
-                <div className="space-y-1 rounded-lg border p-3 text-sm" data-testid="preview-warnings">
-                  <p className="font-medium">{t.plan.warningsTitle}</p>
-                  <ul className="list-disc pl-5 text-muted-foreground">
-                    {checks.warnings.map((v) => (
-                      <li key={`${v.ruleId}${v.date}${v.message}`}>{violationText(v)}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              <ul className="space-y-2">
-                {previewItems.map((i) => (
-                  <li key={i.id} className="rounded-lg border p-2">
-                    <p className="text-xs text-muted-foreground">{formatShortDate(i.date)}</p>
-                    <SessionSummary item={i} />
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-          <DialogFooter>
-            <Button variant="outline" size="lg" onClick={() => setPreview(null)}>
-              {t.app.cancel}
-            </Button>
-            <Button size="lg" onClick={() => void apply()} disabled={busy || !checks || !canApply(checks, (preview?.diff.changes.length ?? 0) > 0)}>
-              {t.plan.apply}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <AdaptationPreviewSheet actions={actions} />
     </>
   );
 }

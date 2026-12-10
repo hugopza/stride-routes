@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { Map as MlMap, Marker as MlMarker, GeoJSONSource } from "maplibre-gl";
 import type { LatLng } from "@stride/routing";
 import { t } from "@/i18n";
+import { cn } from "@/lib/utils";
 
 export const OPENFREEMAP_STYLE = "https://tiles.openfreemap.org/styles/liberty";
 const DEFAULT_CENTER: LatLng = { lat: 41.3881, lng: 2.1873 }; // public park (demo anchor)
@@ -20,6 +21,10 @@ interface Props {
   routes: MapRoute[];
   selectedId: string | null;
   onPick?: (p: LatLng) => void;
+  /** Extra classes for the map surface (e.g. full-bleed height). */
+  className?: string;
+  /** Overlay content rendered on top of the map (floating controls). */
+  children?: ReactNode;
 }
 
 function lineFeature(r: MapRoute, selected: boolean) {
@@ -35,7 +40,7 @@ function lineFeature(r: MapRoute, selected: boolean) {
  * Attribution: the style's own (OpenFreeMap / OpenMapTiles / OSM) plus
  * openrouteservice, always visible (non-compact control).
  */
-export function RouteMap({ start, end, routes, selectedId, onPick }: Props) {
+export function RouteMap({ start, end, routes, selectedId, onPick, className, children }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MlMap | null>(null);
   const markers = useRef<{ start?: MlMarker; end?: MlMarker }>({});
@@ -72,7 +77,7 @@ export function RouteMap({ start, end, routes, selectedId, onPick }: Props) {
             type: "line",
             source: "routes",
             filter: ["==", ["get", "selected"], 0],
-            paint: { "line-color": "#64748b", "line-width": 4, "line-opacity": 0.6 },
+            paint: { "line-color": "#8a8a8a", "line-width": 4, "line-opacity": 0.7 },
             layout: { "line-cap": "round", "line-join": "round" },
           });
           map.addLayer({
@@ -80,7 +85,7 @@ export function RouteMap({ start, end, routes, selectedId, onPick }: Props) {
             type: "line",
             source: "routes",
             filter: ["==", ["get", "selected"], 1],
-            paint: { "line-color": "#4d7c0f", "line-width": 6 },
+            paint: { "line-color": "#111111", "line-width": 6 },
             layout: { "line-cap": "round", "line-join": "round" },
           });
           setReady(true);
@@ -117,8 +122,8 @@ export function RouteMap({ start, end, routes, selectedId, onPick }: Props) {
     const ml = mlRef.current;
     if (!map || !ml || !ready) return;
     for (const [k, p, color] of [
-      ["start", start, "#15803d"],
-      ["end", end, "#b91c1c"],
+      ["start", start, "#111111"],
+      ["end", end, "#6b6b6b"],
     ] as const) {
       const existing = markers.current[k];
       if (!p) {
@@ -133,17 +138,20 @@ export function RouteMap({ start, end, routes, selectedId, onPick }: Props) {
 
   return (
     <div className="space-y-1">
-      <div
-        ref={container}
-        className="h-72 w-full overflow-hidden rounded-xl border bg-muted"
-        role="application"
-        aria-label="Mapa de rutes"
-        data-testid="route-map"
-      >
-        {failed && <p className="p-4 text-sm text-muted-foreground">{t.routes.mapUnavailable}</p>}
+      <div className="relative">
+        <div
+          ref={container}
+          className={cn("h-72 w-full overflow-hidden rounded-xl border bg-muted", className)}
+          role="application"
+          aria-label="Mapa de rutes"
+          data-testid="route-map"
+        >
+          {failed && <p className="p-4 text-sm text-muted-foreground">{t.routes.mapUnavailable}</p>}
+        </div>
+        {children}
       </div>
       {/* Always-visible attribution (also shown inside the map control). */}
-      <p className="text-[11px] text-muted-foreground" data-testid="map-attribution">
+      <p className="px-4 text-[11px] text-muted-foreground" data-testid="map-attribution">
         ©{" "}
         <a className="underline" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">
           OpenStreetMap contributors
