@@ -42,3 +42,11 @@ app-example
 # generated native folders
 /ios
 /android
+
+# Stride v2 — private, never commit
+stripe.md
+private/
+*.local.json
+.env*.local
+web/.env*
+!web/.env.example
