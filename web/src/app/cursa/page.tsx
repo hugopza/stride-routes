@@ -12,7 +12,7 @@ import { PageTitle, WithData } from "@/components/stride/states";
 import { useStride, type StrideData } from "@/components/stride/stride-provider";
 import { HALF_MARATHON_M, gpsAdjustedPace, splitTable } from "@/lib/engine";
 import { formatDuration, formatPace, parseDuration } from "@/lib/format";
-import { addDays } from "@/lib/time";
+import { addDays, isNonexistentLocalTime } from "@/lib/time";
 import type { Race } from "@/lib/types";
 
 const DISTANCES = [
@@ -43,6 +43,10 @@ function RaceCenter({ data }: { data: StrideData }) {
     e.preventDefault();
     if (!race.name.trim() || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(race.startLocal)) {
       toast.error(t.activities.invalid);
+      return;
+    }
+    if (isNonexistentLocalTime(race.startLocal, race.timezone)) {
+      toast.error(t.race.dstInvalid);
       return;
     }
     await repo.saveRace({ ...race, name: race.name.trim(), goalTimeSec: goalSec });

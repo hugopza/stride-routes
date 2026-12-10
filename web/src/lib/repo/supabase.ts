@@ -2,6 +2,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { AddActivityResult, NewCheckIn, StrideRepository } from "./types";
 import { STORAGE_PREFIX, type KeyValueStore } from "./storage";
 import { findDuplicate } from "../duplicates";
+import { composeUndo } from "../plan-history";
+import { isConnectivityError, isOnline, readCached, writeCached } from "../offline-cache";
 import { ENGINE_VERSION } from "../engine";
 import { demoAvailability, demoPreferences } from "../demo/seed";
 import type {
@@ -26,8 +28,6 @@ const num = (v: unknown): number | null => (v == null ? null : Number(v));
 const str = (v: unknown): string | null => (v == null ? null : String(v));
 const local16 = (v: unknown) => String(v).replace(" ", "T").slice(0, 16);
 
-export const CACHE_PLAN_KEY = `${STORAGE_PREFIX}cache:plan`;
-export const CACHE_SYNC_KEY = `${STORAGE_PREFIX}cache:lastSync`;
 
 function toActivity(r: Row): Activity {
   return {
@@ -102,6 +102,12 @@ function toPrediction(r: Row): PredictionSnapshot {
 export class SupabaseRepository implements StrideRepository {
   readonly mode = "supabase" as const;
 
+  /** Session established locally (no network). Used only to scope caches. */
+  async currentUserId(): Promise<string | null> {
+    const { data } = await this.sb.auth.getSession();
+    return data.session?.user.id ?? null;
+  }
+
   constructor(
     private readonly sb: SupabaseClient,
     private readonly cache: KeyValueStore,
@@ -118,8 +124,9 @@ export class SupabaseRepository implements StrideRepository {
     return res.data;
   }
 
-  private markSynced() {
-    this.cache.set(CACHE_SYNC_KEY, new Date().toISOString());
+  private async markSynced() {
+    const uid = await this.currentUserId();
+    if (uid) writeCached(this.cache, "lastSync", uid, new Date().toISOString());
   }
 
   async getProfile(): Promise<Profile | null> {
@@ -231,7 +238,7 @@ export class SupabaseRepository implements StrideRepository {
     const rows = this.check(
       await this.sb.from("activities").select("*").is("deleted_at", null).order("start_local", { ascending: false }).limit(500),
     ) as Row[];
-    this.markSynced();
+    await this.markSynced();
     return rows.map(toActivity);
   }
   async addActivity(input: NewActivityInput, opts?: { allowDuplicate?: boolean }): Promise<AddActivityResult> {
@@ -310,6 +317,7 @@ export class SupabaseRepository implements StrideRepository {
       reason: String(r.reason),
       engineVersion: String(r.engine_version),
       revertedAt: str(r.reverted_at),
+      basedOnId: str(r.parent_version_id),
       items: items.filter((i) => i.plan_version_id === r.id).map(toPlanItem),
     }));
   }
@@ -325,22 +333,30 @@ export class SupabaseRepository implements StrideRepository {
         await this.sb.from("plan_versions").select("*").eq("status", "active").order("version", { ascending: false }).limit(1),
       ) as Row[];
       const [plan = null] = await this.versionsWithItems(rows);
-      this.cache.set(CACHE_PLAN_KEY, JSON.stringify(plan));
-      this.markSynced();
+      const uid = await this.currentUserId();
+      if (uid) writeCached(this.cache, "plan", uid, JSON.stringify(plan));
+      await this.markSynced();
       return plan;
     } catch (e) {
-      const cached = this.cache.get(CACHE_PLAN_KEY);
-      if (cached) return JSON.parse(cached) as PlanVersion | null;
+      // Offline only, and only the plan cached for the locally signed-in user.
+      if (isConnectivityError(e, isOnline())) {
+        const cached = readCached(this.cache, "plan", await this.currentUserId());
+        if (cached) return JSON.parse(cached) as PlanVersion | null;
+      }
       throw e;
     }
   }
 
-  async savePlanVersion(items: PlanItem[], reason: string): Promise<PlanVersion> {
+  /**
+   * Insert a version (inactive) with its items, then activate it. If the item
+   * insert fails the new version is deleted and the previous one stays active.
+   * Not a DB transaction yet (TODO: move to an RPC with row locking).
+   */
+  private async insertVersion(items: PlanItem[], reason: string, parentId: string | null): Promise<string> {
     const user_id = await this.uid();
     const last = this.check(
-      await this.sb.from("plan_versions").select("id,version").order("version", { ascending: false }).limit(1),
+      await this.sb.from("plan_versions").select("version").order("version", { ascending: false }).limit(1),
     ) as Row[];
-    const active = this.check(await this.sb.from("plan_versions").select("id").eq("status", "active")) as Row[];
     const v = this.check(
       await this.sb
         .from("plan_versions")
@@ -349,51 +365,70 @@ export class SupabaseRepository implements StrideRepository {
           version: (Number(last[0]?.version) || 0) + 1,
           reason,
           engine_version: ENGINE_VERSION,
-          parent_version_id: (active[0]?.id as string | undefined) ?? null,
-          status: "active",
+          parent_version_id: parentId,
+          status: "superseded",
         })
-        .select("*")
+        .select("id")
         .single(),
     ) as Row;
-    if (active.length) {
-      this.check(await this.sb.from("plan_versions").update({ status: "superseded" }).in("id", active.map((a) => a.id as string)));
-    }
-    this.check(
-      await this.sb.from("plan_items").insert(
-        items.map((i) => ({
-          user_id,
-          plan_version_id: v.id,
-          client_key: i.id,
-          date: i.date,
-          type: i.type,
-          title: i.title,
-          target_distance_m: i.targetDistanceM,
-          target_duration_sec: i.targetDurationSec,
-          pace_min_sec_per_km: i.paceMinSecPerKm,
-          pace_max_sec_per_km: i.paceMaxSecPerKm,
-          description: i.description,
-          reason: i.reason,
-          phase: i.phase,
-          status: i.status,
-          is_key: i.key,
-        })),
-      ),
+    const vid = String(v.id);
+    const ins = await this.sb.from("plan_items").insert(
+      items.map((i) => ({
+        user_id,
+        plan_version_id: vid,
+        client_key: i.id,
+        date: i.date,
+        type: i.type,
+        title: i.title,
+        target_distance_m: i.targetDistanceM,
+        target_duration_sec: i.targetDurationSec,
+        pace_min_sec_per_km: i.paceMinSecPerKm,
+        pace_max_sec_per_km: i.paceMaxSecPerKm,
+        description: i.description,
+        reason: i.reason,
+        phase: i.phase,
+        status: i.status,
+        is_key: i.key,
+      })),
     );
+    if (ins.error) {
+      await this.sb.from("plan_versions").delete().eq("id", vid);
+      throw new Error(ins.error.message);
+    }
+    return vid;
+  }
+
+  private async activate(newId: string, previous: { id: string; status: "superseded" | "reverted" } | null) {
+    if (previous) {
+      this.check(
+        await this.sb
+          .from("plan_versions")
+          .update(previous.status === "reverted" ? { status: "reverted", reverted_at: new Date().toISOString() } : { status: "superseded" })
+          .eq("id", previous.id),
+      );
+    }
+    this.check(await this.sb.from("plan_versions").update({ status: "active" }).eq("id", newId));
+  }
+
+  async savePlanVersion(items: PlanItem[], reason: string): Promise<PlanVersion> {
+    const active = this.check(await this.sb.from("plan_versions").select("id").eq("status", "active").limit(1)) as Row[];
+    const prevId = (active[0]?.id as string | undefined) ?? null;
+    const vid = await this.insertVersion(items, reason, prevId);
+    await this.activate(vid, prevId ? { id: prevId, status: "superseded" } : null);
     const plan = await this.getActivePlan();
     if (!plan) throw new Error("plan-save-failed");
     return plan;
   }
 
-  async undoLastPlanVersion(): Promise<PlanVersion | null> {
-    const rows = this.check(
-      await this.sb.from("plan_versions").select("id,parent_version_id").eq("status", "active").limit(1),
-    ) as Row[];
-    const current = rows[0];
-    if (!current?.parent_version_id) return null;
-    this.check(
-      await this.sb.from("plan_versions").update({ status: "reverted", reverted_at: new Date().toISOString() }).eq("id", current.id as string),
+  async undoLastPlanVersion(today: string): Promise<PlanVersion | null> {
+    const current = await this.getActivePlan();
+    if (!current?.basedOnId) return null;
+    const [target] = await this.versionsWithItems(
+      this.check(await this.sb.from("plan_versions").select("*").eq("id", current.basedOnId)) as Row[],
     );
-    this.check(await this.sb.from("plan_versions").update({ status: "active" }).eq("id", current.parent_version_id as string));
+    if (!target) return null;
+    const vid = await this.insertVersion(composeUndo(current.items, target.items, today), `Desfer: ${current.reason}`, target.basedOnId);
+    await this.activate(vid, { id: current.id, status: "reverted" });
     return this.getActivePlan();
   }
 
@@ -422,7 +457,7 @@ export class SupabaseRepository implements StrideRepository {
   }
 
   async getLastSync(): Promise<string | null> {
-    return this.cache.get(CACHE_SYNC_KEY);
+    return readCached(this.cache, "lastSync", await this.currentUserId());
   }
 
   async exportAll(): Promise<ExportBundle> {

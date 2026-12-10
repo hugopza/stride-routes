@@ -1,12 +1,29 @@
-import { NextResponse } from "next/server";
+import { handleRoutesRequest } from "@/lib/routes/handler";
+import { RouteRateLimiter, rateLimitConfigFromEnv } from "@/lib/routes/rate-limit";
+import { isDemoMode } from "@/lib/config";
+import { getServerSupabase } from "@/lib/supabase/server";
 
-/**
- * Placeholder for the routes module. The generator lives in packages/routing
- * and will run here server-side (provider API key never reaches the client).
- */
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+// Module-level, per-instance limiter (see rate-limit.ts for the limitations).
+const limiter = new RouteRateLimiter(rateLimitConfigFromEnv(process.env));
+
+async function getUserId(): Promise<string | null> {
+  const sb = await getServerSupabase();
+  if (!sb) return null;
+  const { data } = await sb.auth.getUser();
+  return data.user?.id ?? null;
+}
+
+/** Generate routes server-side. Body: @stride/routing RouteRequest. */
+export async function POST(request: Request) {
+  return handleRoutesRequest(request, { env: process.env, demo: isDemoMode, limiter, getUserId });
+}
+
 export async function GET() {
-  return NextResponse.json(
-    { status: "not_implemented", message: "Route generation will be wired to @stride/routing." },
-    { status: 501, headers: { "Cache-Control": "no-store" } },
+  return Response.json(
+    { code: "method_not_allowed", message: "Fes servir POST." },
+    { status: 405, headers: { Allow: "POST", "Cache-Control": "no-store" } },
   );
 }

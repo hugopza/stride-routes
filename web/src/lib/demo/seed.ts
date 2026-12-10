@@ -210,6 +210,7 @@ export function seedDemo(today: ISODate, nowIso: string = new Date().toISOString
       reason: "Pla inicial (demo)",
       engineVersion: ENGINE_VERSION,
       revertedAt: null,
+      basedOnId: null,
       items,
     },
   ];

@@ -12,6 +12,7 @@ set check_function_bodies = off;
 -- ---------------------------------------------------------------------------
 -- Helpers
 -- ---------------------------------------------------------------------------
+
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql
@@ -272,6 +273,9 @@ create table public.plan_items (
   foreign key (plan_version_id, user_id) references public.plan_versions (id, user_id) on delete cascade,
   foreign key (workout_id, user_id) references public.workouts (id, user_id) on delete set null (workout_id)
 );
+-- At most one active plan version per user.
+create unique index plan_versions_one_active_per_user on public.plan_versions (user_id) where status = 'active';
+
 create index plan_items_version_date_idx on public.plan_items (plan_version_id, date);
 
 create table public.gym_sessions (
@@ -437,8 +441,17 @@ begin
     if t not in ('profiles', 'preferences') then
       execute format('create index if not exists %I on public.%I (user_id)', t || '_user_id_idx', t);
     end if;
-    -- anon never touches private data.
-    execute format('revoke all on public.%I from anon', t);
+    -- Explicit privileges (do not rely on project default grants):
+    -- anon gets nothing; authenticated gets only row-level CRUD (no TRUNCATE,
+    -- REFERENCES or TRIGGER); service_role (backend only) gets full access.
+    execute format('revoke all on public.%I from public, anon, authenticated', t);
+    if t = 'prediction_snapshots' then
+      -- immutable: no UPDATE privilege at all (trigger is defence in depth)
+      execute format('grant select, insert, delete on public.%I to authenticated', t);
+    elsif t <> 'source_connections' then
+      execute format('grant select, insert, update, delete on public.%I to authenticated', t);
+    end if;
+    execute format('grant all on public.%I to service_role', t);
   end loop;
 end;
 $$;
@@ -450,7 +463,7 @@ create trigger prediction_snapshots_immutable
 
 -- source_connections: clients may see status/metadata and disconnect (delete),
 -- but never read or write token material. The backend uses the service role.
-revoke all on public.source_connections from authenticated;
+-- (All privileges were revoked in the loop above; this is the column allowlist.)
 grant select (id, user_id, provider, status, external_athlete_id, scopes,
               token_expires_at, last_synced_at, created_at, updated_at)
   on public.source_connections to authenticated;

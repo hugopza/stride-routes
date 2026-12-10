@@ -1,11 +1,12 @@
 import { STORAGE_PREFIX } from "../repo/storage";
 
-/** Names of Cache Storage buckets that may hold private (per-user) responses. */
-export const PRIVATE_CACHE_PREFIX = "stride-private";
+/** Every Cache Storage bucket created by Stride's service worker. */
+export const STRIDE_CACHE_PREFIX = "stride-";
 
 /**
  * Remove every private trace from the device: Stride localStorage keys
- * (cached plan, last sync, demo store) and private Cache Storage buckets.
+ * (cached plan/snapshot, last sync, cache owner, demo store) and every Stride
+ * Cache Storage bucket.
  * Called on logout and on "delete local data".
  */
 export async function clearPrivateCaches(): Promise<void> {
@@ -21,7 +22,8 @@ export async function clearPrivateCaches(): Promise<void> {
   }
   if ("caches" in window) {
     const names = await caches.keys();
-    await Promise.all(names.filter((n) => n.startsWith(PRIVATE_CACHE_PREFIX)).map((n) => caches.delete(n)));
+    // Remove ALL Stride buckets (shell included); the worker re-populates the public shell.
+    await Promise.all(names.filter((n) => n.startsWith(STRIDE_CACHE_PREFIX)).map((n) => caches.delete(n)));
   }
   navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_PRIVATE" });
 }

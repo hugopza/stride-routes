@@ -21,7 +21,8 @@ const PredictionHistoryChart = dynamic(() => import("@/components/stride/charts"
 function Performance({ data }: { data: StrideData }) {
   const weeks = weeklyVolume(data.activities, data.today, 8);
   const longest = longestRun(data.activities);
-  const coverage = dataCoverage(data.activities, data.checkins.map((c) => c.date), data.today);
+  const rated = new Set(data.checkins.filter((c) => c.kind === "post" && c.activityId && c.rpe != null).map((c) => c.activityId as string));
+  const coverage = dataCoverage(data.activities, data.checkins.map((c) => c.date), data.today, rated);
   const p = data.prediction;
   const pct = (v: number | null) => (v == null ? DASH : `${v}%`);
 

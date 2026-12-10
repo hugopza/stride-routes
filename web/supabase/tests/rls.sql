@@ -4,7 +4,25 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(22);
+select plan(32);
+
+-- Catalog: explicit privileges (independent of project default grants) -------
+select is(
+  (select count(*)::int from pg_tables t
+    where t.schemaname = 'public' and not t.rowsecurity
+      and t.tablename in ('profiles','races','availability','preferences','source_connections','activities',
+        'activity_laps','manual_checkins','gym_sessions','workouts','plan_versions','plan_items','activity_matches',
+        'fitness_snapshots','prediction_snapshots','rule_versions','change_log','routes','route_favorites','sync_jobs')),
+  0, 'RLS enabled on every private table');
+select ok(not has_table_privilege('anon', 'public.activities', 'SELECT'), 'anon cannot SELECT activities');
+select ok(not has_table_privilege('anon', 'public.profiles', 'INSERT'), 'anon cannot INSERT profiles');
+select ok(not has_table_privilege('authenticated', 'public.activities', 'TRUNCATE'), 'authenticated has no TRUNCATE');
+select ok(not has_table_privilege('authenticated', 'public.plan_items', 'TRIGGER'), 'authenticated has no TRIGGER');
+select ok(has_table_privilege('authenticated', 'public.activities', 'SELECT,INSERT,UPDATE,DELETE'), 'authenticated has row CRUD on activities');
+select ok(has_table_privilege('authenticated', 'public.plan_versions', 'SELECT,INSERT,UPDATE,DELETE'), 'authenticated has row CRUD on plan_versions');
+select ok(not has_table_privilege('authenticated', 'public.prediction_snapshots', 'UPDATE'), 'no UPDATE privilege on immutable predictions');
+select ok(not has_column_privilege('authenticated', 'public.source_connections', 'refresh_token_encrypted', 'SELECT'), 'refresh token ciphertext not readable');
+select ok(not has_table_privilege('authenticated', 'public.source_connections', 'UPDATE'), 'clients cannot update source connections');
 
 -- Fictional users -----------------------------------------------------------
 insert into auth.users (id, email, aud, role)
@@ -51,7 +69,7 @@ $$, 'A can insert a prediction snapshot');
 
 select throws_ok($$
   update public.prediction_snapshots set estimate_sec = 1 where id = 'a3a3a3a3-0000-4000-8000-000000000003'
-$$, '42501', null, 'prediction snapshots are immutable');
+$$, '42501', null, 'prediction snapshots cannot be updated by clients (no UPDATE grant; trigger as backstop)');
 
 select is((select count(*)::int from public.activities), 1, 'A sees exactly own activity');
 

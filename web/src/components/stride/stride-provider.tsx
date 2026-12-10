@@ -1,8 +1,10 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getRepository, type StrideRepository } from "@/lib/repo";
-import { STORAGE_PREFIX } from "@/lib/repo/storage";
+import { browserStore } from "@/lib/repo/storage";
+import { getBrowserSupabase } from "@/lib/supabase/client";
+import { isConnectivityError, isOnline, purgeCache, readCached, writeCached } from "@/lib/offline-cache";
 import type {
   Activity,
   Availability,
@@ -36,6 +38,8 @@ export interface StrideData {
   predictions: PredictionSnapshot[];
   prediction: Prediction | null;
   lastSync: string | null;
+  /** True when shown from the per-user offline cache. */
+  fromCache?: boolean;
 }
 
 interface Ctx {
@@ -44,20 +48,11 @@ interface Ctx {
   status: "loading" | "ready" | "error";
   error: string | null;
   reload: () => Promise<void>;
+  /** Drop all in-memory private state and discard in-flight loads (logout / account switch). */
+  resetSession: () => void;
 }
 
 const StrideContext = createContext<Ctx | null>(null);
-
-export const SNAPSHOT_KEY = `${STORAGE_PREFIX}cache:snapshot`;
-
-function safeParse(raw: string | null): StrideData | null {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as StrideData;
-  } catch {
-    return null;
-  }
-}
 
 /** Build a fresh plan from current inputs (engine adapter). */
 export function buildPlan(d: Pick<StrideData, "today" | "race" | "availability" | "preferences" | "activities">) {
@@ -73,25 +68,30 @@ export function buildPlan(d: Pick<StrideData, "today" | "race" | "availability" 
   });
 }
 
+function currentDate(tz: string | undefined): ISODate {
+  return dateInTz(new Date(), tz ?? DEFAULT_TZ);
+}
+
 async function load(repo: StrideRepository): Promise<StrideData> {
-  const [profile, race, availability, preferences, activities, checkins, versions, predictions] = await Promise.all([
+  const [profile, race, availability, preferences, activities, checkins, predictions] = await Promise.all([
     repo.getProfile(),
     repo.getRace(),
     repo.getAvailability(),
     repo.getPreferences(),
     repo.listActivities(),
     repo.listCheckins(),
-    repo.listPlanVersions().catch(() => [] as PlanVersion[]),
     repo.listPredictions(),
   ]);
-  const today = dateInTz(new Date(), profile?.timezone ?? DEFAULT_TZ);
+  const today = currentDate(profile?.timezone);
   let plan = await repo.getActivePlan();
 
   // Keep the 14-day window current: regenerate when missing or a week stale.
   const first = plan?.items[0]?.date;
   if (!plan || !first || diffDays(first, today) >= 7) {
-    const items = buildPlan({ today, race, availability, preferences, activities });
-    plan = await repo.savePlanVersion(items, plan ? "Actualització automàtica de la finestra de 14 dies" : "Pla inicial");
+    const fresh = buildPlan({ today, race, availability, preferences, activities });
+    // Past days of the previous plan are kept verbatim (history is never rewritten).
+    const past = plan ? plan.items.filter((i) => i.date < today) : [];
+    plan = await repo.savePlanVersion([...past, ...fresh], plan ? "Actualització automàtica de la finestra de 14 dies" : "Pla inicial");
   }
 
   const prediction = race ? predictRace(activities, race.distanceM, today) : null;
@@ -103,7 +103,6 @@ async function load(repo: StrideRepository): Promise<StrideData> {
     preds = [...predictions, snap];
   }
 
-  const activeCount = versions.filter((v) => v.revertedAt == null).length;
   return {
     today,
     profile,
@@ -113,44 +112,63 @@ async function load(repo: StrideRepository): Promise<StrideData> {
     activities,
     checkins,
     plan,
-    canUndo: Math.max(activeCount, 1) > 1,
+    canUndo: plan?.basedOnId != null,
     predictions: preds,
     prediction,
     lastSync: await repo.getLastSync(),
   };
 }
 
-export function StrideProvider({ children }: { children: ReactNode }) {
-  const repo = useMemo(() => getRepository(), []);
+export function StrideProvider({ children, repository }: { children: ReactNode; repository?: StrideRepository }) {
+  const repo = useMemo(() => repository ?? getRepository(), [repository]);
   const [data, setData] = useState<StrideData | null>(null);
   const [status, setStatus] = useState<Ctx["status"]>("loading");
   const [error, setError] = useState<string | null>(null);
+  const [today, setToday] = useState<ISODate | null>(null);
+  // Incremented on logout/account change: results of older loads are discarded.
+  const generation = useRef(0);
 
   const reload = useCallback(async () => {
+    const gen = generation.current;
+    const store = browserStore();
+    let userId: string | null = null;
     try {
+      userId = await repo.currentUserId();
+      if (repo.mode === "supabase" && !userId) throw new Error("not-authenticated");
       const d = await load(repo);
+      if (gen !== generation.current) return; // session changed meanwhile
       setData(d);
       setStatus("ready");
       setError(null);
-      if (repo.mode === "supabase") {
-        // Private on-device copy of the last snapshot for offline use (cleared at logout).
-        try {
-          localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(d));
-        } catch {
-          /* quota / private mode */
+      if (repo.mode === "supabase" && userId) writeCached(store, "snapshot", userId, JSON.stringify(d));
+    } catch (e) {
+      if (gen !== generation.current) return;
+      // Offline fallback: only on connectivity failure, only this user's own cache.
+      if (repo.mode === "supabase" && userId && isConnectivityError(e, isOnline())) {
+        const raw = readCached(store, "snapshot", userId);
+        if (raw) {
+          try {
+            const cached = JSON.parse(raw) as StrideData;
+            setData({ ...cached, today: currentDate(cached.profile?.timezone), fromCache: true });
+            setStatus("ready");
+            return;
+          } catch {
+            /* corrupted cache: fall through */
+          }
         }
       }
-    } catch (e) {
-      const cached = repo.mode === "supabase" ? safeParse(localStorage.getItem(SNAPSHOT_KEY)) : null;
-      if (cached) {
-        setData(cached);
-        setStatus("ready");
-        return;
-      }
+      setData(null);
       setError(e instanceof Error ? e.message : String(e));
       setStatus("error");
     }
   }, [repo]);
+
+  const resetSession = useCallback(() => {
+    generation.current++;
+    setData(null);
+    setError(null);
+    setStatus("loading");
+  }, []);
 
   useEffect(() => {
     // Initial load from the local/remote store (external system → state).
@@ -158,7 +176,54 @@ export function StrideProvider({ children }: { children: ReactNode }) {
     void reload();
   }, [reload]);
 
-  const value = useMemo(() => ({ repo, data, status, error, reload }), [repo, data, status, error, reload]);
+  // Auth transitions (incl. other tabs): reset private state, purge caches on account change.
+  useEffect(() => {
+    if (repo.mode !== "supabase") return;
+    const sb = getBrowserSupabase();
+    if (!sb) return;
+    let lastUser: string | null | undefined;
+    const { data: sub } = sb.auth.onAuthStateChange((event, session) => {
+      const uid = session?.user.id ?? null;
+      if (event === "SIGNED_OUT" || (lastUser !== undefined && uid !== lastUser)) {
+        resetSession();
+        purgeCache(browserStore());
+        if (uid) {
+          void reload();
+        } else {
+          setStatus("error");
+          setError("not-authenticated");
+        }
+      }
+      lastUser = uid;
+    });
+    return () => sub.subscription.unsubscribe();
+  }, [repo, reload, resetSession]);
+
+  // "Today" follows the clock (profile timezone): midnight rollover and app resume.
+  const lastToday = useRef<ISODate | null>(null);
+  useEffect(() => {
+    const tick = () => {
+      const now = currentDate(data?.profile?.timezone);
+      const prev = lastToday.current;
+      lastToday.current = now;
+      setToday(now);
+      if (prev && prev !== now) void reload();
+    };
+    tick();
+    const id = setInterval(tick, 60_000);
+    const onVis = () => document.visibilityState === "visible" && tick();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [data?.profile?.timezone, reload]);
+
+  const effective = useMemo(() => (data && today ? { ...data, today } : data), [data, today]);
+  const value = useMemo(
+    () => ({ repo, data: effective, status, error, reload, resetSession }),
+    [repo, effective, status, error, reload, resetSession],
+  );
   return <StrideContext.Provider value={value}>{children}</StrideContext.Provider>;
 }
 

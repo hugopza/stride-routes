@@ -37,3 +37,13 @@ describe("time (Europe/Madrid)", () => {
     expect(raceCountdown(start, new Date("2027-03-22T10:00:00Z")).isPast).toBe(true);
   });
 });
+
+import { isNonexistentLocalTime } from "./time";
+describe("DST validation", () => {
+  it("rejects wall-clock times skipped by the spring-forward jump", () => {
+    expect(isNonexistentLocalTime("2027-03-28T02:30")).toBe(true);
+    expect(isNonexistentLocalTime("2027-03-28T03:30")).toBe(false);
+    expect(isNonexistentLocalTime("2027-10-31T02:30")).toBe(false); // repeated hour exists
+    expect(isNonexistentLocalTime("2027-01-15T09:00")).toBe(false);
+  });
+});

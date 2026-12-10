@@ -3,7 +3,8 @@
 import { Suspense, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { toast } from "sonner";
-import { Check, RotateCcw, Shuffle, X } from "lucide-react";
+import Link from "next/link";
+import { Check, Map as MapIcon, RotateCcw, Shuffle, X } from "lucide-react";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -13,6 +14,7 @@ import { LoadingState, PageTitle, WithData, EmptyState } from "@/components/stri
 import { SessionSummary, StatusBadge, TypeBadge, sessionTargets } from "@/components/stride/session";
 import { buildPlan, useStride, type StrideData } from "@/components/stride/stride-provider";
 import { previewCantDo, previewMove, previewSoften, type AdaptationPreview } from "@/lib/engine";
+import { adaptationIssues, type PlanIssue } from "@/lib/plan-safety";
 import { diffDays, formatShortDate, weekStart, weekdayOf } from "@/lib/time";
 import type { PlanItem } from "@/lib/types";
 
@@ -32,10 +34,13 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
   const items = data.plan?.items ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(() => items.find((i) => i.date === initialDay)?.id ?? null);
   const [mode, setMode] = useState<"detail" | "change" | "move">("detail");
-  const [preview, setPreview] = useState<(AdaptationPreview & { reason: string }) | null>(null);
+  const [preview, setPreviewState] = useState<(AdaptationPreview & { reason: string; issues: PlanIssue[] }) | null>(null);
   const [busy, setBusy] = useState(false);
 
   const selected = items.find((i) => i.id === selectedId) ?? null;
+  // Every adaptation is validated before preview (and again before save).
+  const setPreview = (p: (AdaptationPreview & { reason: string }) | null) =>
+    setPreviewState(p ? { ...p, issues: adaptationIssues(items, p.items, data.availability, data.today) } : null);
   const raceDate = data.race?.startLocal.slice(0, 10) ?? null;
   const currentPhase = items.find((i) => i.date === data.today)?.phase ?? items[0]?.phase;
 
@@ -59,13 +64,18 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
   };
 
   async function undo() {
-    await repo.undoLastPlanVersion();
+    await repo.undoLastPlanVersion(data.today);
     await reload();
     toast(t.plan.undone);
   }
 
   async function apply() {
     if (!preview) return;
+    const issues = adaptationIssues(items, preview.items, data.availability, data.today);
+    if (issues.length) {
+      toast.error(issues[0].message);
+      return;
+    }
     setBusy(true);
     try {
       await repo.savePlanVersion(preview.items, preview.reason);
@@ -88,7 +98,8 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
   }
 
   async function regenerate() {
-    await repo.savePlanVersion(buildPlan(data), "Regenerat manualment");
+    // Past days are kept verbatim: regeneration only replaces today/future.
+    await repo.savePlanVersion([...items.filter((i) => i.date < data.today), ...buildPlan(data)], "Regenerat manualment");
     await reload();
     toast.success(t.plan.applied, { action: { label: t.app.undo, onClick: () => void undo() } });
   }
@@ -198,6 +209,18 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
               </DialogHeader>
               <SessionSummary item={selected} />
               <p className="text-sm">{selected.description}</p>
+              {selected.targetDistanceM != null && selected.type !== "gym" && selected.type !== "rest" && (
+                <Button
+                  variant="outline"
+                  size="lg"
+                  className="h-11"
+                  nativeButton={false}
+                  data-testid="generate-route-from-session"
+                  render={<Link href={`/rutes?distancia=${Math.round(selected.targetDistanceM)}&perfil=run_urban`} />}
+                >
+                  <MapIcon aria-hidden /> {t.routes.generateFromSession}
+                </Button>
+              )}
               <Card size="sm" className="bg-muted/50 ring-0">
                 <CardContent>
                   <p className="text-xs font-medium uppercase text-muted-foreground">{t.plan.why}</p>
@@ -205,7 +228,12 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
                 </CardContent>
               </Card>
 
-              {selected.type !== "rest" && selected.status !== "done" && selected.status !== "skipped" && mode === "detail" && (
+              {selected.type !== "rest" && selected.status !== "done" && selected.status !== "skipped" && mode === "detail" && selected.date < data.today && (
+                <Button size="lg" className="h-12" onClick={() => void markDone(selected)}>
+                  <Check aria-hidden /> {t.plan.markDone}
+                </Button>
+              )}
+              {selected.type !== "rest" && selected.status !== "done" && selected.status !== "skipped" && mode === "detail" && selected.date >= data.today && (
                 <div className="grid grid-cols-3 gap-2">
                   <Button size="lg" className="h-12" onClick={() => void markDone(selected)}>
                     <Check aria-hidden /> {t.plan.markDone}
@@ -270,6 +298,13 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
           </DialogHeader>
           {preview && (
             <>
+              {preview.issues.length > 0 && (
+                <ul role="alert" className="space-y-1 rounded-lg border border-destructive/30 p-3 text-sm text-destructive" data-testid="preview-issues">
+                  {preview.issues.map((i) => (
+                    <li key={i.message}>{i.message}</li>
+                  ))}
+                </ul>
+              )}
               <ul className="list-disc space-y-1 pl-5 text-sm" data-testid="preview-changes">
                 {preview.changes.map((c) => (
                   <li key={c}>{c}</li>
@@ -289,7 +324,7 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
             <Button variant="outline" size="lg" onClick={() => setPreview(null)}>
               {t.app.cancel}
             </Button>
-            <Button size="lg" onClick={() => void apply()} disabled={busy || !preview?.changes.length}>
+            <Button size="lg" onClick={() => void apply()} disabled={busy || !preview?.changes.length || (preview?.issues.length ?? 0) > 0}>
               {t.plan.apply}
             </Button>
           </DialogFooter>

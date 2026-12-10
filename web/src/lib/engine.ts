@@ -188,7 +188,13 @@ export interface DataCoverage {
   checkinDays14: number;
 }
 
-export function dataCoverage(activities: Activity[], checkinDates: ISODate[], today: ISODate): DataCoverage {
+export function dataCoverage(
+  activities: Activity[],
+  checkinDates: ISODate[],
+  today: ISODate,
+  /** Activities rated via a post-activity check-in (counted as having RPE). */
+  ratedActivityIds: ReadonlySet<string> = new Set(),
+): DataCoverage {
   const n = activities.length;
   const pct = (k: number) => (n === 0 ? null : Math.round((k / n) * 100));
   const from = addDays(today, -13);
@@ -196,7 +202,7 @@ export function dataCoverage(activities: Activity[], checkinDates: ISODate[], to
   return {
     activities: n,
     withHrPct: pct(activities.filter((a) => a.avgHr != null).length),
-    withRpePct: pct(activities.filter((a) => a.rpeMin != null).length),
+    withRpePct: pct(activities.filter((a) => a.rpeMin != null || ratedActivityIds.has(a.id)).length),
     checkinDays14: days.size,
   };
 }
@@ -539,7 +545,7 @@ export function previewCantDo(items: PlanItem[], itemId: string, availability: A
       (i) =>
         i.date > target.date &&
         diffDays(target.date, i.date) <= 4 &&
-        (i.type === "easy" || i.type === "rest") &&
+        i.type === "easy" && // never consume a rest day
         i.status === "planned" &&
         isAvail(i.date) &&
         !isHard(addDays(i.date, -1)) &&

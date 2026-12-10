@@ -50,6 +50,24 @@ export function zonedLocalToUtc(local: string, timeZone: string = DEFAULT_TZ): D
   return new Date(result);
 }
 
+/** Local wall time formatted back from an instant ("YYYY-MM-DDTHH:mm"). */
+function localOf(instant: Date, timeZone: string): string {
+  const p = new Intl.DateTimeFormat("en-CA", {
+    timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  }).formatToParts(instant);
+  const g = (t: string) => p.find((x) => x.type === t)?.value ?? "";
+  return `${g("year")}-${g("month")}-${g("day")}T${g("hour")}:${g("minute")}`;
+}
+
+/**
+ * True when `local` does not exist in `timeZone` (skipped by a DST jump,
+ * e.g. 2027-03-28T02:30 in Europe/Madrid). Such inputs must be rejected.
+ * Repeated (ambiguous) times resolve to the FIRST occurrence (summer time).
+ */
+export function isNonexistentLocalTime(local: string, timeZone: string = DEFAULT_TZ): boolean {
+  return localOf(zonedLocalToUtc(local, timeZone), timeZone) !== local.slice(0, 16);
+}
+
 /** Pure calendar arithmetic on YYYY-MM-DD strings (timezone-free). */
 export function addDays(date: ISODate, days: number): ISODate {
   const [y, m, d] = date.split("-").map(Number);

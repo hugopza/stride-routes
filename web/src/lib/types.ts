@@ -142,6 +142,8 @@ export interface PlanVersion {
   engineVersion: string;
   /** Set when the version was undone; the previous one becomes active again. */
   revertedAt: ISODateTime | null;
+  /** Version this one was derived from (undo target). null for an initial plan. */
+  basedOnId: string | null;
   items: PlanItem[];
 }
 

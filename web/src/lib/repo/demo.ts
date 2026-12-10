@@ -1,6 +1,7 @@
 import type { AddActivityResult, NewCheckIn, StrideRepository } from "./types";
 import { STORAGE_PREFIX, type KeyValueStore } from "./storage";
-import { seedDemo, type DemoDB } from "../demo/seed";
+import { DEMO_USER_ID, seedDemo, type DemoDB } from "../demo/seed";
+import { composeUndo } from "../plan-history";
 import { findDuplicate } from "../duplicates";
 import { ENGINE_VERSION } from "../engine";
 import { dateInTz } from "../time";
@@ -34,6 +35,10 @@ const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 /** Local-only repository (localStorage). Seeds a synthetic runner on first use. */
 export class DemoRepository implements StrideRepository {
   readonly mode = "demo" as const;
+
+  async currentUserId(): Promise<string | null> {
+    return DEMO_USER_ID;
+  }
 
   constructor(
     private readonly store: KeyValueStore,
@@ -147,6 +152,7 @@ export class DemoRepository implements StrideRepository {
   }
   async savePlanVersion(items: PlanItem[], reason: string): Promise<PlanVersion> {
     const db = this.read();
+    const activeNow = db.planVersions.filter((x) => x.revertedAt == null).at(-1);
     const v: PlanVersion = {
       id: uid("plan"),
       version: db.planVersions.length + 1,
@@ -154,21 +160,34 @@ export class DemoRepository implements StrideRepository {
       reason,
       engineVersion: ENGINE_VERSION,
       revertedAt: null,
+      basedOnId: activeNow?.id ?? null,
       items: clone(items),
     };
     this.write((d) => void d.planVersions.push(v));
     return clone(v);
   }
-  async undoLastPlanVersion(): Promise<PlanVersion | null> {
+  async undoLastPlanVersion(today: string): Promise<PlanVersion | null> {
     const db = this.read();
-    const active = db.planVersions.filter((v) => v.revertedAt == null);
-    if (active.length <= 1) return null; // never undo the initial plan
-    const last = active[active.length - 1];
+    const current = db.planVersions.filter((v) => v.revertedAt == null).at(-1);
+    const target = current?.basedOnId ? db.planVersions.find((v) => v.id === current.basedOnId) : undefined;
+    if (!current || !target) return null; // nothing to undo (initial plan)
+    const undoVersion: PlanVersion = {
+      id: uid("plan"),
+      version: db.planVersions.length + 1,
+      createdAt: this.now().toISOString(),
+      reason: `Desfer: ${current.reason}`,
+      engineVersion: ENGINE_VERSION,
+      revertedAt: null,
+      // Next undo continues from where the restored version came from.
+      basedOnId: target.basedOnId ?? null,
+      items: composeUndo(current.items, target.items, today),
+    };
     this.write((d) => {
-      const v = d.planVersions.find((x) => x.id === last.id);
-      if (v) v.revertedAt = this.now().toISOString();
+      const v = d.planVersions.find((x) => x.id === current.id);
+      if (v) v.revertedAt = this.now().toISOString(); // kept as history, never deleted
+      d.planVersions.push(undoVersion);
     });
-    return this.getActivePlan();
+    return clone(undoVersion);
   }
   async setPlanItemStatus(itemId: string, status: PlanItemStatus) {
     this.write((db) => {

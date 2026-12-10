@@ -1,6 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
+
+const noopSubscribe = () => () => {};
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useStride } from "@/components/stride/stride-provider";
@@ -22,6 +24,12 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState(false);
+  const [pending, setPending] = useState(false);
+  const callbackError = useSyncExternalStore(
+    noopSubscribe,
+    () => new URLSearchParams(window.location.search).has("error"),
+    () => false,
+  );
 
   if (!isSupabaseConfigured) {
     return (
@@ -57,13 +65,18 @@ export default function LoginPage() {
   async function withPassword(kind: "in" | "up") {
     if (!sb) return;
     setBusy(true);
-    const { error } =
+    const { data, error } =
       kind === "in"
         ? await sb.auth.signInWithPassword({ email, password })
         : await sb.auth.signUp({ email, password, options: { emailRedirectTo: `${window.location.origin}/auth/callback` } });
     setBusy(false);
     if (error) {
       toast.error(t.auth.error);
+      return;
+    }
+    if (!data.session) {
+      // Email confirmation required: no session yet, stay here.
+      setPending(true);
       return;
     }
     await reload();
@@ -75,6 +88,8 @@ export default function LoginPage() {
       <PageTitle>{t.auth.title}</PageTitle>
       <Card>
         <CardContent className="space-y-4">
+          {callbackError && <p role="alert" className="text-sm text-destructive">{t.auth.callbackError}</p>}
+          {pending && <p role="status" className="rounded-lg bg-accent p-3 text-sm text-accent-foreground">{t.auth.confirmPending}</p>}
           <form onSubmit={magic} className="space-y-3">
             <div className="space-y-1.5">
               <Label htmlFor="email">{t.auth.email}</Label>

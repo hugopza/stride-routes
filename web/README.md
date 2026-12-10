@@ -44,6 +44,9 @@ the browser; the publishable/anon key is safe because RLS protects all rows.
 | `NEXT_PUBLIC_SUPABASE_URL` | Supabase project URL |
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (or `..._ANON_KEY`) | Browser key |
 | `NEXT_PUBLIC_FORCE_DEMO=1` | Force demo mode even when Supabase is set |
+| `ORS_API_KEY` (server-only) | openrouteservice key for `POST /api/routes`. Missing → 503 outside demo mode |
+| `ORS_BASE_URL` (optional) | Override ORS host |
+| `ROUTES_RATE_LIMIT_PER_MIN` / `ROUTES_DAILY_BUDGET` | In-memory guards (defaults 5/min per user, 150 generations/day per instance) |
 
 Never put the service-role key, Strava secrets or encryption keys in `NEXT_PUBLIC_*`.
 
@@ -92,6 +95,28 @@ Auth pages: `/auth/login` (magic link + email/password), `/auth/callback`.
 - Offline banner + "última sincronització" in the header.
 - iPhone install guide: `/instal-lar`.
 
+## Routes (`/rutes`, `POST /api/routes`)
+
+- Server-side only (`runtime = "nodejs"`): body validated by `@stride/routing`
+  (`generateRoutes`), ORS key read from `process.env.ORS_API_KEY`, 8 provider
+  requests max, 12 s timeout, client disconnect aborts. Body ≤ 8 KB.
+- Errors: `RoutingError.toJSON()` → HTTP status, with Catalan messages; unknown
+  errors become a generic 500. Keys, URLs and coordinates are never echoed.
+- Supabase mode requires a session. Rate limit: sliding window per user (IP in
+  demo) + daily budget. **In-memory, per server instance** (resets on cold
+  start, not shared across Vercel instances): best-effort only; the ORS quota
+  still applies upstream. Planned: Supabase-backed counters.
+- Demo mode: no key used. A synthetic route is generated around a public park
+  (Parc de la Ciutadella) by `DemoRouteProvider` and labelled
+  "ruta de demostració"; the user's location is never sent.
+- UI: profile (7 activities), distance or duration + pace, loop / out-and-back /
+  point-to-point, elevation, 1–3 alternatives, start by map tap or explicit
+  "Fes servir la meva ubicació" (geolocation only after the tap; never stored).
+  MapLibre GL + OpenFreeMap style, attribution always visible, surface
+  breakdown, data-quality warnings, safety disclaimer, GPX download.
+  The MapLibre worker is copied to `public/maplibre/` by `predev`/`prebuild`.
+- From Pla → session detail → "Genera ruta" prefills the distance.
+
 ## Deploy to Vercel (do not run automatically)
 
 1. Import the GitHub repo in Vercel, **Root Directory = `web`**, keep
@@ -125,7 +150,7 @@ e2e/                Playwright mobile specs
 - Plan generation, adaptation and predictions currently use the adapter's
   deterministic fallbacks; migrating to core `generatePlan` / `replan` / `predict`
   / `validatePlan` needs a type mapping (see header of `src/lib/engine.ts`).
-- Routes page is a placeholder; `/api/routes` returns 501 until `@stride/routing` is wired.
+- Route favourites (saving a route and its start) are not implemented yet.
 - Strava is disabled ("pendent de verificació de política").
 - The Supabase repository is implemented but has not been exercised against a live project;
   `supabase/tests/rls.sql` has not been run in this environment (needs Docker + Supabase CLI).

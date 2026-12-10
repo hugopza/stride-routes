@@ -55,7 +55,11 @@ function Settings({ data }: { data: StrideData }) {
     await repo.savePreferences(prefs);
     // Re-plan so the calendar respects the new availability/preferences.
     await repo.savePlanVersion(
-      buildPlan({ today: data.today, race: data.race, availability, preferences: prefs, activities: data.activities }),
+      [
+        // past days are history: never rewritten
+        ...(data.plan?.items ?? []).filter((i) => i.date < data.today),
+        ...buildPlan({ today: data.today, race: data.race, availability, preferences: prefs, activities: data.activities }),
+      ],
       "Disponibilitat o preferències actualitzades",
     );
     setTheme(prefs.theme);

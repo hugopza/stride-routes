@@ -222,6 +222,8 @@ export function RpeCard() {
       });
       toast.success(t.checkin.rpeSaved);
       await reload();
+    } catch {
+      toast.error(t.checkin.saveError, { action: { label: t.app.retry, onClick: () => void rate(rpe) } });
     } finally {
       setBusy(false);
     }

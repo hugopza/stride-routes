@@ -26,6 +26,9 @@ export type NewCheckIn = Omit<CheckIn, "id" | "createdAt">;
 export interface StrideRepository {
   readonly mode: "demo" | "supabase";
 
+  /** Locally known signed-in user id (no network). null = signed out. */
+  currentUserId(): Promise<string | null>;
+
   getProfile(): Promise<Profile | null>;
   saveProfile(profile: Profile): Promise<void>;
 
@@ -49,7 +52,11 @@ export interface StrideRepository {
   listPlanVersions(): Promise<PlanVersion[]>;
   getActivePlan(): Promise<PlanVersion | null>;
   savePlanVersion(items: PlanItem[], reason: string): Promise<PlanVersion>;
-  undoLastPlanVersion(): Promise<PlanVersion | null>;
+  /**
+   * Undo the active version's change as a NEW version: past days (< today)
+   * and completed sessions are preserved; only today/future revert.
+   */
+  undoLastPlanVersion(today: string): Promise<PlanVersion | null>;
   setPlanItemStatus(itemId: string, status: PlanItemStatus): Promise<void>;
 
   listPredictions(): Promise<PredictionSnapshot[]>;

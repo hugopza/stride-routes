@@ -2,14 +2,28 @@
  * - Precaches the app shell (routes are client-rendered; HTML holds no user data).
  * - Navigations: network-first, fallback to cached shell, then /offline.
  * - /_next/static: cache-first (content-hashed, immutable).
- * - Never caches /api/*, auth routes or cross-origin requests (Supabase).
- * - "Last plan" lives in a private on-device store cleared at logout; the page
- *   can also post CLEAR_PRIVATE to wipe private caches.
+ * - Never caches /api/*, auth routes, cross-origin requests (Supabase), RSC
+ *   payloads, or any response marked private/no-store or setting cookies.
+ * - Only allowlisted public shell routes are stored.
+ * - "Last plan" lives in a per-user on-device store cleared at logout; the page
+ *   can also post CLEAR_PRIVATE to wipe Stride caches.
  */
-const VERSION = "v1";
+const VERSION = "v2"; // bump evicts older (less strict) caches on activate
 const SHELL_CACHE = `stride-shell-${VERSION}`;
 const STATIC_CACHE = `stride-static-${VERSION}`;
-const PRIVATE_PREFIX = "stride-private";
+const SHELL_PATHS = new Set([
+  "/", "/pla", "/activitats", "/rendiment", "/mes", "/cursa", "/rutes",
+  "/configuracio", "/instal-lar", "/offline", "/manifest.webmanifest",
+]);
+
+/** Store only public, credential-free responses. */
+function cacheable(res) {
+  if (!res || !res.ok || res.type !== "basic") return false;
+  const cc = (res.headers.get("cache-control") || "").toLowerCase();
+  if (cc.includes("no-store") || cc.includes("private")) return false;
+  if (res.headers.has("set-cookie")) return false;
+  return true;
+}
 
 const SHELL_URLS = [
   "/",
@@ -55,20 +69,25 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("message", (event) => {
   if (event.data && event.data.type === "CLEAR_PRIVATE") {
     event.waitUntil(
-      caches.keys().then((names) => Promise.all(names.filter((n) => n.startsWith(PRIVATE_PREFIX)).map((n) => caches.delete(n)))),
+      caches.keys().then((names) => Promise.all(names.filter((n) => n.startsWith("stride-")).map((n) => caches.delete(n)))),
     );
   }
 });
 
-function isBypassed(url) {
-  return url.pathname.startsWith("/api/") || url.pathname.startsWith("/auth/");
+function isBypassed(url, req) {
+  return (
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/auth/") ||
+    url.searchParams.has("_rsc") ||
+    req.headers.get("RSC") === "1"
+  );
 }
 
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin || isBypassed(url)) return;
+  if (url.origin !== self.location.origin || isBypassed(url, req)) return;
 
   if (url.pathname.startsWith("/_next/static/") || url.pathname.startsWith("/icons/")) {
     event.respondWith(
@@ -76,7 +95,7 @@ self.addEventListener("fetch", (event) => {
         (hit) =>
           hit ||
           fetch(req).then((res) => {
-            if (res.ok) {
+            if (cacheable(res)) {
               const copy = res.clone();
               caches.open(STATIC_CACHE).then((c) => c.put(req, copy));
             }
@@ -91,7 +110,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok) {
+          if (SHELL_PATHS.has(url.pathname) && cacheable(res)) {
             const copy = res.clone();
             caches.open(SHELL_CACHE).then((c) => c.put(url.pathname, copy));
           }
@@ -110,11 +129,11 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Other same-origin GETs (RSC payloads, manifest): network-first, cache fallback.
+  // Other same-origin GETs: network-first; only allowlisted public paths are stored.
   event.respondWith(
     fetch(req)
       .then((res) => {
-        if (res.ok && !req.headers.has("range")) {
+        if (SHELL_PATHS.has(url.pathname) && cacheable(res) && !req.headers.has("range")) {
           const copy = res.clone();
           caches.open(SHELL_CACHE).then((c) => c.put(req, copy));
         }
