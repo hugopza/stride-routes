@@ -1,0 +1,67 @@
+"use client";
+import type { ReactNode } from "react";
+import Link from "next/link";
+import { AlertTriangle, Inbox, Loader2 } from "lucide-react";
+import { t } from "@/i18n";
+import { Button } from "@/components/ui/button";
+import { useStride } from "./stride-provider";
+
+export function LoadingState({ label = t.app.loading }: { label?: string }) {
+  return (
+    <div role="status" aria-live="polite" className="flex flex-col items-center gap-3 py-16 text-muted-foreground">
+      <Loader2 className="size-6 animate-spin" aria-hidden />
+      <span>{label}</span>
+    </div>
+  );
+}
+
+export function ErrorState({ message, onRetry }: { message?: string | null; onRetry?: () => void }) {
+  return (
+    <div role="alert" className="flex flex-col items-center gap-3 rounded-xl border border-destructive/30 p-6 text-center">
+      <AlertTriangle className="size-6 text-destructive" aria-hidden />
+      <p className="font-medium">{t.app.error}</p>
+      {message && <p className="text-sm text-muted-foreground">{message}</p>}
+      {onRetry && (
+        <Button variant="outline" size="lg" onClick={onRetry}>
+          {t.app.retry}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+export function EmptyState({ children, action }: { children: ReactNode; action?: ReactNode }) {
+  return (
+    <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed p-8 text-center text-muted-foreground">
+      <Inbox className="size-6" aria-hidden />
+      <div>{children}</div>
+      {action}
+    </div>
+  );
+}
+
+/** Renders children only once data is ready; handles loading/error uniformly. */
+export function WithData({ children }: { children: (data: NonNullable<ReturnType<typeof useStride>["data"]>) => ReactNode }) {
+  const { data, status, error, reload, repo } = useStride();
+  if (status === "loading" || (!data && status !== "error")) return <LoadingState />;
+  if (status === "error" || !data) {
+    if (repo.mode === "supabase" && error === "not-authenticated") {
+      return (
+        <EmptyState action={<Button size="lg" nativeButton={false} render={<Link href="/auth/login" />}>{t.more.login}</Button>}>
+          {t.auth.title}
+        </EmptyState>
+      );
+    }
+    return <ErrorState message={error} onRetry={() => void reload()} />;
+  }
+  return <>{children(data)}</>;
+}
+
+export function PageTitle({ children, action }: { children: ReactNode; action?: ReactNode }) {
+  return (
+    <div className="mb-4 flex items-center justify-between gap-3">
+      <h1 className="text-2xl font-semibold tracking-tight">{children}</h1>
+      {action}
+    </div>
+  );
+}
