@@ -27,7 +27,7 @@ import {
 } from "../errors";
 import { ROUTING_ATTRIBUTION } from "../attribution";
 import { resolveProfile, type ProfileOverrides } from "../profiles";
-import { surfaceBreakdownFromSummary, wayCategoriesFromSummary, wayTypeBreakdownFromSummary, type OrsExtraSummaryItem } from "../surface";
+import { surfaceBreakdownFromSummary, wayCategoriesFromSummary, wayTypeBreakdownFromSummary } from "../surface";
 import { polylineLengthM } from "../geo";
 import { ROUTE_PROFILES, type GeoPoint, type ProviderRoute } from "../types";
 import type { DirectionsQuery, FetchLike, ProviderCapabilities, RouteProvider } from "./RouteProvider";
@@ -51,6 +51,8 @@ export interface OpenRouteServiceOptions {
   baseUrl?: string;
   timeoutMs?: number;
   profiles?: ProfileOverrides;
+  /** Clock for Retry-After / x-ratelimit-reset parsing (tests). */
+  now?: () => number;
 }
 
 interface OrsFeature {
@@ -59,7 +61,7 @@ interface OrsFeature {
     ascent?: unknown;
     descent?: unknown;
     summary?: { distance?: unknown; duration?: unknown };
-    extras?: Record<string, { summary?: OrsExtraSummaryItem[] } | undefined>;
+    extras?: unknown;
   };
 }
 
@@ -92,7 +94,9 @@ export function buildOrsRequestBody(query: DirectionsQuery, profiles?: ProfileOv
     extra_info: [...ORS_EXTRA_INFO],
     options,
   };
-  if (query.snapRadiiM && query.snapRadiiM.length === query.coordinates.length) body.radiuses = [...query.snapRadiiM];
+  // ORS forwards `radiuses` only for linear routing, not for native round trips: there snapping is
+  // provider-controlled and the engine enforces the start gap on the returned geometry instead.
+  if (!query.roundTrip && query.snapRadiiM && query.snapRadiiM.length === query.coordinates.length) body.radiuses = [...query.snapRadiiM];
   const alts = Math.min(query.alternatives ?? 1, ORS_HOSTED_LIMITS.maxAlternatives);
   if (alts > 1 && query.coordinates.length === 2 && !query.roundTrip) {
     body.alternative_routes = { target_count: alts, share_factor: 0.6, weight_factor: 1.4 };
@@ -100,41 +104,70 @@ export function buildOrsRequestBody(query: DirectionsQuery, profiles?: ProfileOv
   return body;
 }
 
-/** Map an HTTP error response to a typed error. */
-export function mapOrsError(status: number, bodyText: string, retryAfter: string | null): Error {
+/** Retry delay from `Retry-After` (seconds or HTTP-date) or `x-ratelimit-reset` (epoch seconds). */
+export function parseRetryAfterS(headers: { get(name: string): string | null }, nowMs: number): number | null {
+  const ra = headers.get("retry-after")?.trim();
+  if (ra) {
+    if (/^\d+$/.test(ra)) return Number(ra);
+    const t = Date.parse(ra);
+    if (Number.isFinite(t)) return Math.max(0, Math.ceil((t - nowMs) / 1000));
+  }
+  const reset = headers.get("x-ratelimit-reset")?.trim();
+  if (reset && /^\d+$/.test(reset)) {
+    const s = Number(reset) - Math.floor(nowMs / 1000);
+    if (s >= 0 && s <= 48 * 3600) return s;
+  }
+  return null;
+}
+
+const NO_HEADERS = { get: () => null };
+
+/**
+ * Map an HTTP error response to a typed error. Upstream text is inspected but NEVER copied into
+ * the error (it can contain coordinates); only status / numeric ORS code / coordinate index survive.
+ *
+ * ORS: 429 = per-minute rate limit; 403 with "quota" = daily quota exhausted (ORS quota FAQ);
+ * other 401/403 = credentials.
+ */
+export function mapOrsError(
+  status: number,
+  bodyText: string,
+  headers: { get(name: string): string | null } = NO_HEADERS,
+  nowMs: number = Date.now(),
+): Error {
   let code: number | null = null;
   let message = "";
   try {
-    const parsed = JSON.parse(bodyText) as { error?: unknown };
+    const parsed = JSON.parse(bodyText) as { error?: unknown; message?: unknown };
     if (typeof parsed.error === "string") message = parsed.error;
     else if (parsed.error && typeof parsed.error === "object") {
       const e = parsed.error as { code?: unknown; message?: unknown };
       code = num(e.code);
       message = typeof e.message === "string" ? e.message : "";
-    }
+    } else if (typeof parsed.message === "string") message = parsed.message;
   } catch {
     message = bodyText.slice(0, 200);
   }
-  if (status === 429) {
-    const kind = /quota/i.test(message) ? "daily_quota" : /rate/i.test(message) ? "rate_limit" : "unknown";
-    const ra = retryAfter !== null && /^\d+$/.test(retryAfter.trim()) ? Number(retryAfter.trim()) : null;
-    return new QuotaExceededError(kind, ra);
-  }
+  const quotaText = /quota/i.test(message);
+  if (status === 429) return new QuotaExceededError(quotaText ? "daily_quota" : "rate_limit", parseRetryAfterS(headers, nowMs));
+  if (status === 403 && quotaText) return new QuotaExceededError("daily_quota", parseRetryAfterS(headers, nowMs));
   if (status === 401 || status === 403) return new ProviderAuthError(status);
   if (code === 2010) {
     const m = /coordinate\s+(\d+)/i.exec(message);
     return new OffNetworkError(m ? Number(m[1]) : null);
   }
-  if (code === 2009) return new NoRouteError("not_found");
-  if (code === 2004) return new NoRouteError("limit_exceeded");
+  if (code === 2009) return new NoRouteError("not_found", code, status);
+  if (code === 2004) return new NoRouteError("limit_exceeded", code, status);
   if (status >= 500) return new ProviderUnavailableError("http_5xx", status);
-  if (status === 404) return new NoRouteError("not_found");
-  // Other 4xx = our request was rejected (parameter issue). Never echo provider text containing coordinates.
-  return new NoRouteError("rejected", code !== null ? `ORS error ${code}` : `HTTP ${status}`);
+  if (status === 404) return new NoRouteError("not_found", code, status);
+  return new NoRouteError("rejected", code, status);
 }
 
+/** Max vertices accepted per feature (bounded work downstream). */
+export const ORS_MAX_GEOMETRY_POINTS = 50_000;
+
 function parseGeometry(raw: unknown): GeoPoint[] | null {
-  if (!Array.isArray(raw)) return null;
+  if (!Array.isArray(raw) || raw.length > ORS_MAX_GEOMETRY_POINTS) return null;
   const out: GeoPoint[] = [];
   for (const c of raw) {
     if (!Array.isArray(c) || c.length < 2) return null;
@@ -147,31 +180,57 @@ function parseGeometry(raw: unknown): GeoPoint[] | null {
   return out;
 }
 
-/** Map an ORS GeoJSON FeatureCollection to ProviderRoutes. Throws ProviderUnavailableError on malformed data. */
+function safeExtra<T>(fn: () => T): T | null {
+  try {
+    return fn();
+  } catch {
+    return null; // malformed optional extra -> treated as missing
+  }
+}
+
+/**
+ * Map an ORS GeoJSON FeatureCollection to ProviderRoutes. Malformed optional extras are treated as
+ * missing (geometry is kept). If features were supplied but none has usable geometry, or the
+ * envelope is malformed, throws ProviderUnavailableError("bad_response").
+ */
 export function parseOrsResponse(data: unknown): ProviderRoute[] {
   if (!data || typeof data !== "object" || !Array.isArray((data as { features?: unknown }).features)) {
     throw new ProviderUnavailableError("bad_response");
   }
+  const features = (data as { features: unknown[] }).features;
   const routes: ProviderRoute[] = [];
-  for (const f of (data as { features: OrsFeature[] }).features) {
-    const geometry = parseGeometry(f?.geometry?.coordinates);
-    if (!geometry || geometry.length < 2) continue; // unusable feature; validation would reject it anyway
-    const props = f.properties ?? {};
-    const distanceM = num(props.summary?.distance);
-    // Extras are proportioned on the provider distance when present, else on measured length.
-    const lengthForExtras = distanceM ?? polylineLengthM(geometry);
-    const extras = props.extras ?? {};
+  for (const raw of features) {
+    if (!raw || typeof raw !== "object") continue;
+    const f = raw as OrsFeature;
+    const geometry = parseGeometry(f.geometry?.coordinates);
+    if (!geometry || geometry.length < 2) continue;
+    const props = f.properties && typeof f.properties === "object" ? f.properties : {};
+    const summary = props.summary && typeof props.summary === "object" ? props.summary : {};
+    const distanceM = num(summary.distance);
+    const lengthForExtras = distanceM !== null && distanceM > 0 ? distanceM : polylineLengthM(geometry);
+    const extras = (props.extras && typeof props.extras === "object" ? props.extras : {}) as Record<string, unknown>;
+    const summ = (k: string): unknown => {
+      const e = extras[k];
+      return e && typeof e === "object" ? (e as { summary?: unknown }).summary : undefined;
+    };
+    const surface = safeExtra(() => surfaceBreakdownFromSummary(summ("surface"), lengthForExtras));
+    const wayTypes = safeExtra(() => wayTypeBreakdownFromSummary(summ("waytype") ?? summ("waytypes"), lengthForExtras));
+    const wayCategories = safeExtra(() => wayCategoriesFromSummary(summ("waycategory") ?? summ("waycategories"), lengthForExtras));
+    const coverage = (b: Record<string, number> | null) => (b ? 1 - (b.unknown ?? 0) / lengthForExtras : 0);
+    const routed = Math.max(coverage(surface), coverage(wayTypes)) >= 0.5 || (wayCategories?.classifiedM ?? 0) >= 0.5 * lengthForExtras;
     routes.push({
       geometry,
       distanceM,
-      durationS: num(props.summary?.duration),
+      durationS: num(summary.duration),
       ascentM: num(props.ascent),
       descentM: num(props.descent),
-      surface: surfaceBreakdownFromSummary(extras.surface?.summary, lengthForExtras),
-      wayTypes: wayTypeBreakdownFromSummary((extras.waytype ?? extras.waytypes)?.summary, lengthForExtras),
-      wayCategories: wayCategoriesFromSummary((extras.waycategory ?? extras.waycategories)?.summary, lengthForExtras),
+      surface,
+      wayTypes,
+      wayCategories,
+      networkEvidence: routed ? "routed" : "unknown",
     });
   }
+  if (features.length > 0 && routes.length === 0) throw new ProviderUnavailableError("bad_response");
   return routes;
 }
 
@@ -192,6 +251,7 @@ export class OpenRouteServiceProvider implements RouteProvider {
   readonly #baseUrl: string;
   readonly #timeoutMs: number;
   readonly #profiles: ProfileOverrides | undefined;
+  readonly #now: () => number;
 
   constructor(opts: OpenRouteServiceOptions) {
     if (!opts.apiKey || typeof opts.apiKey !== "string") throw new ProviderAuthError(null);
@@ -202,6 +262,7 @@ export class OpenRouteServiceProvider implements RouteProvider {
     this.#baseUrl = (opts.baseUrl ?? ORS_DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.#timeoutMs = opts.timeoutMs ?? ORS_DEFAULT_TIMEOUT_MS;
     this.#profiles = opts.profiles;
+    this.#now = opts.now ?? Date.now;
   }
 
   endpointFor(profile: DirectionsQuery["profile"]): string {
@@ -211,12 +272,23 @@ export class OpenRouteServiceProvider implements RouteProvider {
   async directions(query: DirectionsQuery): Promise<ProviderRoute[]> {
     if (query.signal?.aborted) throw new AbortedError();
     const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, this.#timeoutMs);
-    const onAbort = () => controller.abort();
-    query.signal?.addEventListener("abort", onAbort, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    // The deadline settles the exposed promise even if the injected transport ignores its signal.
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new ProviderUnavailableError("timeout"));
+      }, this.#timeoutMs);
+      onAbort = () => {
+        controller.abort();
+        reject(new AbortedError());
+      };
+      query.signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    deadline.catch(() => undefined);
 
-    try {
+    const work = (async () => {
       let res: Awaited<ReturnType<FetchLike>>;
       try {
         res = await this.#fetch(this.endpointFor(query.profile), {
@@ -229,30 +301,32 @@ export class OpenRouteServiceProvider implements RouteProvider {
           body: JSON.stringify(buildOrsRequestBody(query, this.#profiles)),
           signal: controller.signal,
         });
-      } catch (cause) {
-        if (timedOut) throw new ProviderUnavailableError("timeout", undefined, cause);
-        if (query.signal?.aborted) throw new AbortedError();
-        throw new ProviderUnavailableError("network", undefined, cause);
+      } catch {
+        // Raw transport errors are dropped: they may echo URL, headers or body.
+        throw new ProviderUnavailableError("network");
       }
       let text: string;
       try {
         text = await res.text();
-      } catch (cause) {
-        if (timedOut) throw new ProviderUnavailableError("timeout", undefined, cause);
-        if (query.signal?.aborted) throw new AbortedError();
-        throw new ProviderUnavailableError("network", res.status, cause);
+      } catch {
+        throw new ProviderUnavailableError("network", res.status);
       }
-      if (!res.ok) throw mapOrsError(res.status, text, res.headers.get("retry-after"));
+      if (!res.ok) throw mapOrsError(res.status, text, res.headers, this.#now());
       let data: unknown;
       try {
         data = JSON.parse(text);
-      } catch (cause) {
-        throw new ProviderUnavailableError("bad_response", res.status, cause);
+      } catch {
+        throw new ProviderUnavailableError("bad_response", res.status);
       }
       return parseOrsResponse(data);
+    })();
+    work.catch(() => undefined); // observe late rejections after the deadline won
+
+    try {
+      return await Promise.race([work, deadline]);
     } finally {
       clearTimeout(timer);
-      query.signal?.removeEventListener("abort", onAbort);
+      if (onAbort) query.signal?.removeEventListener("abort", onAbort);
     }
   }
 }

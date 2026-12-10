@@ -48,23 +48,47 @@ export interface GpxOptions {
 
 export const GPX_MIME_TYPE = "application/gpx+xml";
 
+/** Plausible elevation range on Earth (m). Values outside are omitted rather than emitted. */
+export const GPX_ELEVATION_RANGE = { min: -12_000, max: 9_000 } as const;
+
+/**
+ * Serialize a coordinate as an xsd:decimal string valid for the GPX 1.1 schema:
+ * latitude in [-90, 90], longitude in [-180, 180) — a value that rounds to 180 becomes -180.
+ */
+export function formatLat(lat: number): string {
+  const s = lat.toFixed(6);
+  return s === "-0.000000" ? "0.000000" : s;
+}
+export function formatLon(lon: number): string {
+  let s = lon.toFixed(6);
+  if (Number(s) >= 180) s = (Number(s) - 360).toFixed(6);
+  if (Number(s) < -180) s = "-180.000000";
+  return s === "-0.000000" ? "0.000000" : s;
+}
+/** Elevation as a plain decimal (never exponent notation), or null when absent / implausible. */
+export function formatEle(ele: number | undefined): string | null {
+  if (typeof ele !== "number" || !Number.isFinite(ele)) return null;
+  if (ele < GPX_ELEVATION_RANGE.min || ele > GPX_ELEVATION_RANGE.max) return null;
+  return ele.toFixed(1);
+}
+
 export function routeToGpx(geometry: readonly GeoPoint[], opts: GpxOptions): string {
   if (geometry.length < 2) throw new Error("GPX export needs at least 2 points.");
   geometry.forEach((p, i) => {
     if (!isFiniteLatLng(p)) throw new Error(`GPX export: invalid coordinate at index ${i}.`);
   });
+  // Bounds are derived from the SERIALIZED values so they always contain every <trkpt>.
+  const serialized = geometry.map((p) => ({ lat: formatLat(p.lat), lon: formatLon(p.lng), ele: formatEle(p.ele) }));
   let minLat = Infinity, minLon = Infinity, maxLat = -Infinity, maxLon = -Infinity;
-  for (const p of geometry) {
-    minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
-    minLon = Math.min(minLon, p.lng); maxLon = Math.max(maxLon, p.lng);
+  for (const p of serialized) {
+    const la = Number(p.lat), lo = Number(p.lon);
+    minLat = Math.min(minLat, la); maxLat = Math.max(maxLat, la);
+    minLon = Math.min(minLon, lo); maxLon = Math.max(maxLon, lo);
   }
   const attribution = opts.attribution ?? ROUTING_ATTRIBUTION;
   const year = (opts.time ?? new Date(0)).getUTCFullYear();
-  const trkpts = geometry
-    .map((p) => {
-      const ele = typeof p.ele === "number" && Number.isFinite(p.ele) ? `<ele>${p.ele.toFixed(1)}</ele>` : "";
-      return `      <trkpt lat="${p.lat.toFixed(6)}" lon="${p.lng.toFixed(6)}">${ele}</trkpt>`;
-    })
+  const trkpts = serialized
+    .map((p) => `      <trkpt lat="${p.lat}" lon="${p.lon}">${p.ele === null ? "" : `<ele>${p.ele}</ele>`}</trkpt>`)
     .join("\n");
 
   const lines = [
@@ -80,7 +104,7 @@ export function routeToGpx(geometry: readonly GeoPoint[], opts: GpxOptions): str
     `      <text>${escapeXml(attribution)}</text>`,
     `    </link>`,
     ...(opts.time ? [`    <time>${opts.time.toISOString()}</time>`] : []),
-    `    <bounds minlat="${minLat.toFixed(6)}" minlon="${minLon.toFixed(6)}" maxlat="${maxLat.toFixed(6)}" maxlon="${maxLon.toFixed(6)}"/>`,
+    `    <bounds minlat="${formatLat(minLat)}" minlon="${formatLon(minLon)}" maxlat="${formatLat(maxLat)}" maxlon="${formatLon(maxLon)}"/>`,
     `  </metadata>`,
     `  <trk>`,
     `    <name>${escapeXml(opts.name)}</name>`,

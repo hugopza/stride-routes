@@ -67,10 +67,12 @@ describe("profile -> ORS mapping", () => {
       coordinates: [[8, 47]],
       elevation: true,
       extra_info: ["surface", "waytype", "waycategory"],
-      radiuses: [350],
       options: { round_trip: { length: 100_000, points: 5, seed: 7 }, avoid_features: ["ferries", "steps"], profile_params: { weightings: { steepness_difficulty: 0 } } },
     });
     expect(rt.alternative_routes).toBeUndefined();
+    // ORS ignores radiuses for native round trips; we do not pretend otherwise (start gap enforced on output).
+    expect(rt.radiuses).toBeUndefined();
+    expect(buildOrsRequestBody({ ...query(), snapRadiiM: [350, 1000] }).radiuses).toEqual([350, 1000]);
     const alt = buildOrsRequestBody({ ...query(), alternatives: 3 });
     expect(alt.alternative_routes).toEqual({ target_count: 3, share_factor: 0.6, weight_factor: 1.4 });
     expect((alt.options as Record<string, unknown>).profile_params).toBeUndefined(); // foot: no steepness weighting

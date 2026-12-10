@@ -39,10 +39,20 @@ export function staircase(a: LatLng, b: LatLng, stepM = 80): GeoPoint[] {
   return pts;
 }
 
+/** Direction-symmetric staircase: B->A follows the same "roads" as A->B (like a real two-way street). */
+export function symmetricStaircase(a: LatLng, b: LatLng, stepM = 80): GeoPoint[] {
+  const swap = a.lat > b.lat || (a.lat === b.lat && a.lng > b.lng);
+  if (!swap) return staircase(a, b, stepM);
+  const g = staircase(b, a, stepM).reverse();
+  g[0] = { ...a };
+  g[g.length - 1] = { ...b };
+  return g;
+}
+
 export function through(points: LatLng[], stepM = 80): GeoPoint[] {
   const out: GeoPoint[] = [];
   for (let i = 1; i < points.length; i += 1) {
-    const seg = staircase(points[i - 1]!, points[i]!, stepM);
+    const seg = symmetricStaircase(points[i - 1]!, points[i]!, stepM);
     out.push(...(i === 1 ? seg : seg.slice(1)));
   }
   return out;

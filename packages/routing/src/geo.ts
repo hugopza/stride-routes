@@ -18,8 +18,15 @@ export function haversineM(a: LatLng, b: LatLng): number {
   const dLng = toRad(b.lng - a.lng);
   const lat1 = toRad(a.lat);
   const lat2 = toRad(b.lat);
-  const h = Math.sin(dLat / 2) ** 2 + Math.sin(dLng / 2) ** 2 * Math.cos(lat1) * Math.cos(lat2);
+  const raw = Math.sin(dLat / 2) ** 2 + Math.sin(dLng / 2) ** 2 * Math.cos(lat1) * Math.cos(lat2);
+  // Clamp: floating-point roundoff can push h slightly outside [0, 1] for antipodal points (-> NaN).
+  const h = Math.min(1, Math.max(0, raw));
   return 2 * EARTH_RADIUS_M * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+/** Shortest signed longitude difference b - a in [-180, 180). */
+export function deltaLng(a: number, b: number): number {
+  return normalizeLng(b - a);
 }
 
 /** Point at `distanceM` from `origin` along `bearingDeg` (local flat approximation, fine < 50 km). */
@@ -66,10 +73,24 @@ export interface XY {
   y: number;
 }
 
-/** Equirectangular projection around a reference latitude, in metres. */
-export function makeProjector(refLat: number): (p: LatLng) => XY {
+/** A local planar frame (reference point). Use the SAME frame for routes that are compared. */
+export interface Frame {
+  refLat: number;
+  refLng: number;
+}
+
+/**
+ * Equirectangular projection around a reference point, in metres. Longitudes are unwrapped
+ * relative to `refLng` along the shortest arc, so dateline-crossing geometry stays continuous.
+ */
+export function makeProjector(refLat: number, refLng = 0): (p: LatLng) => XY {
   const kx = mPerLonDegree(refLat);
-  return (p) => ({ x: p.lng * kx, y: p.lat * M_PER_LAT_DEGREE });
+  return (p) => ({ x: deltaLng(refLng, p.lng) * kx, y: (p.lat - refLat) * M_PER_LAT_DEGREE });
+}
+
+export function frameOf(points: readonly LatLng[]): Frame {
+  if (points.length === 0) return { refLat: 0, refLng: 0 };
+  return { refLat: meanLat(points), refLng: points[0]!.lng };
 }
 
 export function meanLat(points: readonly LatLng[]): number {
@@ -77,10 +98,11 @@ export function meanLat(points: readonly LatLng[]): number {
   return points.reduce((s, p) => s + p.lat, 0) / points.length;
 }
 
-/** Shoelace area of the (implicitly closed) ring, m². */
+/** Shoelace area of the (implicitly closed) ring, m². Dateline-safe. */
 export function polygonAreaM2(points: readonly LatLng[]): number {
   if (points.length < 3) return 0;
-  const project = makeProjector(meanLat(points));
+  const f = frameOf(points);
+  const project = makeProjector(f.refLat, f.refLng);
   const xy = points.map(project);
   let sum = 0;
   for (let i = 0; i < xy.length; i += 1) {
@@ -91,9 +113,20 @@ export function polygonAreaM2(points: readonly LatLng[]): number {
   return Math.abs(sum) / 2;
 }
 
-/** Resample a polyline every `stepM` metres (always includes first and last point). */
-export function resample(points: readonly LatLng[], stepM: number): LatLng[] {
+/** Default cap on resampled points (bounded work for hostile / absurd geometries). */
+export const MAX_RESAMPLE_POINTS = 20_000;
+
+/**
+ * Resample a polyline every `stepM` metres (always includes first and last point).
+ * The step is widened if the result would exceed `maxPoints`. Throws on a non-positive step.
+ * Interpolation follows the shortest longitude arc (dateline-safe).
+ */
+export function resample(points: readonly LatLng[], stepM: number, maxPoints: number = MAX_RESAMPLE_POINTS): LatLng[] {
+  if (!(stepM > 0) || !Number.isFinite(stepM)) throw new RangeError("resample: stepM must be a positive finite number");
+  if (!(maxPoints >= 2)) throw new RangeError("resample: maxPoints must be >= 2");
   if (points.length === 0) return [];
+  const total = polylineLengthM(points);
+  const step = Math.max(stepM, total / (maxPoints - 2));
   const out: LatLng[] = [{ lat: points[0]!.lat, lng: points[0]!.lng }];
   let carried = 0;
   for (let i = 1; i < points.length; i += 1) {
@@ -101,13 +134,14 @@ export function resample(points: readonly LatLng[], stepM: number): LatLng[] {
     const b = points[i]!;
     const seg = haversineM(a, b);
     if (seg === 0) continue;
-    let d = stepM - carried;
-    while (d <= seg) {
+    const dl = deltaLng(a.lng, b.lng);
+    let d = step - carried;
+    while (d <= seg && out.length < maxPoints - 1) {
       const t = d / seg;
-      out.push({ lat: a.lat + (b.lat - a.lat) * t, lng: a.lng + (b.lng - a.lng) * t });
-      d += stepM;
+      out.push({ lat: a.lat + (b.lat - a.lat) * t, lng: normalizeLng(a.lng + dl * t) });
+      d += step;
     }
-    carried = seg - (d - stepM);
+    carried = seg - (d - step);
   }
   const last = points[points.length - 1]!;
   const tail = out[out.length - 1]!;
@@ -118,7 +152,8 @@ export function resample(points: readonly LatLng[], stepM: number): LatLng[] {
 /** Max perpendicular distance (m) of intermediate vertices to the first->last chord. */
 export function maxDeviationFromChordM(points: readonly LatLng[]): number {
   if (points.length < 3) return 0;
-  const project = makeProjector(meanLat(points));
+  const f = frameOf(points);
+  const project = makeProjector(f.refLat, f.refLng);
   const a = project(points[0]!);
   const b = project(points[points.length - 1]!);
   const dx = b.x - a.x;
@@ -131,6 +166,18 @@ export function maxDeviationFromChordM(points: readonly LatLng[]): number {
     if (d > max) max = d;
   }
   return max;
+}
+
+/** Distance (m) from p to segment ab in a local frame centred on p. */
+export function pointToSegmentM(p: LatLng, a: LatLng, b: LatLng): number {
+  const project = makeProjector(p.lat, p.lng);
+  const A = project(a);
+  const B = project(b);
+  const dx = B.x - A.x;
+  const dy = B.y - A.y;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, -(A.x * dx + A.y * dy) / len2));
+  return Math.hypot(A.x + t * dx, A.y + t * dy);
 }
 
 /** Deterministic PRNG seeded by a string (FNV-1a + xorshift, ported from legacy createNonceRng). */

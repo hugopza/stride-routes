@@ -116,13 +116,20 @@ function emptyRecord<K extends string>(keys: readonly K[]): Record<K, number> {
  * Build a breakdown in metres whose total equals `routeLengthM`. Classified metres are scaled
  * down only if the summary over-counts; any shortfall goes to `unknown`.
  */
+/** Keep only well-formed summary items (objects); anything else in an optional extra is ignored. */
+export function sanitizeSummary(summary: unknown): OrsExtraSummaryItem[] | undefined {
+  if (!Array.isArray(summary)) return undefined;
+  return summary.filter((i): i is OrsExtraSummaryItem => typeof i === "object" && i !== null && !Array.isArray(i));
+}
+
 function breakdownFromSummary<K extends string>(
-  summary: readonly OrsExtraSummaryItem[] | undefined,
+  rawSummary: unknown,
   keys: readonly K[],
   classify: (value: unknown) => K,
   unknownKey: K,
   routeLengthM: number,
 ): Record<K, number> | null {
+  const summary = sanitizeSummary(rawSummary);
   if (!summary || summary.length === 0 || !(routeLengthM > 0)) return null;
   const out = emptyRecord(keys);
   let classified = 0;
@@ -143,23 +150,24 @@ function breakdownFromSummary<K extends string>(
 }
 
 export function surfaceBreakdownFromSummary(
-  summary: readonly OrsExtraSummaryItem[] | undefined,
+  summary: unknown,
   routeLengthM: number,
 ): SurfaceBreakdown | null {
   return breakdownFromSummary(summary, SURFACE_CLASSES, classifySurfaceCode, "unknown", routeLengthM);
 }
 
 export function wayTypeBreakdownFromSummary(
-  summary: readonly OrsExtraSummaryItem[] | undefined,
+  summary: unknown,
   routeLengthM: number,
 ): WayTypeBreakdown | null {
   return breakdownFromSummary(summary, WAY_TYPE_CLASSES, classifyWayTypeCode, "unknown", routeLengthM);
 }
 
 export function wayCategoriesFromSummary(
-  summary: readonly OrsExtraSummaryItem[] | undefined,
+  rawSummary: unknown,
   routeLengthM: number,
 ): WayCategoryMetres | null {
+  const summary = sanitizeSummary(rawSummary);
   if (!summary || summary.length === 0 || !(routeLengthM > 0)) return null;
   const out: WayCategoryMetres = { highway: 0, tollways: 0, steps: 0, ferry: 0, ford: 0, classifiedM: 0 };
   for (const item of summary) {
@@ -193,4 +201,21 @@ export function scaleWayCategories(w: WayCategoryMetres, factor: number): WayCat
 
 export function breakdownTotal(b: Record<string, number>): number {
   return Object.values(b).reduce((s, v) => s + v, 0);
+}
+
+export function addBreakdowns<K extends string>(a: Record<K, number> | null, b: Record<K, number> | null): Record<K, number> | null {
+  if (!a || !b) return null;
+  return Object.fromEntries(Object.keys(a).map((k) => [k, a[k as K] + (b[k as K] ?? 0)])) as Record<K, number>;
+}
+
+export function addWayCategories(a: WayCategoryMetres | null, b: WayCategoryMetres | null): WayCategoryMetres | null {
+  if (!a || !b) return null;
+  return {
+    highway: a.highway + b.highway,
+    tollways: a.tollways + b.tollways,
+    steps: a.steps + b.steps,
+    ferry: a.ferry + b.ferry,
+    ford: a.ford + b.ford,
+    classifiedM: a.classifiedM + b.classifiedM,
+  };
 }

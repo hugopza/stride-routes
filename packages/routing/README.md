@@ -43,7 +43,8 @@ export async function POST(req: Request) {
   - `alternatives`: 1–3 (default 2)
   - `tolerance`: 0.02–0.5 (default 0.1 = ±10 %)
   - `seed`: drives the "regenerate" button. The same request and seed produce the same provider queries.
-- `deps` takes either `{ provider }` (any `RouteProvider`) or `{ apiKey, fetch?, baseUrl?, timeoutMs? }` to build the ORS provider. It also accepts `maxRequests` (default 10, max 50), `concurrency` (default 3), `signal`, `profiles` (overrides), `validationRules` and `onEvent`. `onEvent` is an observability hook whose events never include coordinates or keys.
+- `deps` takes either `{ provider }` (any `RouteProvider`) or `{ apiKey, fetch?, baseUrl?, timeoutMs? }` to build the ORS provider. It also accepts `maxRequests` (integer 1–50, default 10), `concurrency` (integer 1–6, default 3), `signal`, `profiles` (overrides), `validationRules` and `onEvent`. `onEvent` is an observability hook whose events never include coordinates or keys.
+- Invalid execution options (`maxRequests: 0`, fractional numbers, NaN, a non-positive `timeoutMs`) throw `InvalidConfigError` before any provider call.
 - The result contains:
   - `routes[]`: `id` (a fingerprint), `rank`, `geometry {lat,lng,ele?}[]`, `summary`, `warnings`, `score`, `strategy`, `attribution`, `engineVersion`
   - `providerRequests`
@@ -58,16 +59,16 @@ export async function POST(req: Request) {
   - `surface` (metres and ratios over `paved | compacted | unpaved | other | unknown`, plus `knownRatio`)
   - `wayTypes` and `majorRoadRatio`
   - `dataQuality` flags: `surface_data_missing`, `surface_unknown_high`, `waytype_data_missing`, `elevation_missing`, `provider_distance_mismatch`, `start_snapped_far`, `major_roads_present`, `repeated_segments`
-- Errors are always `RoutingError` subclasses. Each has a stable `code`, `httpStatus`, `retryable` and a safe `toJSON()`:
+- Errors are always `RoutingError` subclasses. Each has a stable `code`, `httpStatus`, `retryable` and a safe `toJSON()`. They are **sanitized by construction**: no `cause`, URL, headers, request body, upstream text or coordinates. Only the failure class, HTTP status, numeric ORS code and coordinate index/role are kept. Raw errors from an injected transport or provider are replaced, never wrapped.
 
   | Class | code | HTTP | When |
   |---|---|---|---|
   | `InvalidRequestError` | invalid_request | 400 | Bad input. The provider is never called. |
-  | `QuotaExceededError` | quota_exceeded | 429 | ORS 429. `kind` is `rate_limit` or `daily_quota`; `retryAfterS` is set. The whole batch is aborted immediately. |
+  | `QuotaExceededError` | quota_exceeded | 429 | ORS 429 is the per-minute limit (`rate_limit`). ORS 403 with "Quota exceeded" is the daily quota (`daily_quota`). `retryAfterS` comes from `Retry-After` (seconds or HTTP-date) or `x-ratelimit-reset`. In-flight sibling requests are aborted immediately. |
   | `ProviderAuthError` | provider_auth | 502 | 401/403 or a missing key. This is a server misconfiguration. |
   | `OffNetworkError` | off_network | 422 | ORS 2010 on a **user** point (`role`: start, end or waypoint). Engine-generated anchors that fall off the network are skipped. |
   | `NoRouteError` | no_route | 422 | ORS 2009 (`not_found`), 2004 (`limit_exceeded`), or another 4xx (`rejected`). |
-  | `ProviderUnavailableError` | provider_unavailable | 503 | 5xx, network failure, timeout or malformed JSON. The engine gives up after 2 consecutive failures. |
+  | `ProviderUnavailableError` | provider_unavailable | 503 | 5xx, network failure, timeout or malformed response. The circuit breaker opens after 2 provider-down failures with no success in between; already validated candidates are kept. |
   | `NoValidRouteError` | no_valid_route | 422 | Candidates came back but none passed validation. `details.dominant` gives the reason, e.g. `distance_deviation` with the closest distance found. |
   | `AbortedError` | aborted | 499 | `deps.signal` was aborted. |
 
@@ -112,19 +113,27 @@ The old asphalt/mixed/trail selector is gone. Surface is now suitability informa
 How each shape is planned:
 
 - **loop**: ORS `round_trip` with 3–5 seeds (the point count depends on distance), then one length-correction refinement of the best 2 (`requested × target / actual`), clamped to the 100 km hosted cap. If too few distinct valid loops remain, the engine falls back to geometric waypoint patterns (triangle/box/skewed/elongated). With user waypoints it routes start → waypoints → start, plus detour variants.
-- **out_and_back**: a ring of outbound endpoints at `(target/2)/detourFactor`, then ±14° refinement. The outbound leg is **mirrored**, so the route really returns the same way. Ascent becomes ascent + descent and surface metres are doubled.
-- **point_to_point**: one query with ORS alternatives (2 coordinates, ≤ 100 km). If a target is set and the shortest route is below `target × (1 − tolerance)`, detour variants are added.
+- **out_and_back**: a ring of outbound endpoints at `(target/2)/detourFactor`, then ±14° refinement.
+  - Bike profiles (`GENERATION_RULES.routedReturnFamilies`): the return leg is **routed by the provider** (turnaround → start), so one-way streets are respected. Distance, duration, ascent/descent, surface and way types are summed from both legs. Each candidate costs 2 requests. If the routed return does not stay within the outbound corridor (≥ 50 % within ~100 m), the candidate is rejected (`return_leg_diverges`).
+  - Foot profiles: ORS foot routing ignores one-way restrictions, so the outbound leg is mirrored. This costs 1 request per candidate.
+- **point_to_point**: one query with ORS alternatives (2 coordinates; the limit is checked on the straight-line input legs, ≤ 100 km). If a target is set and the shortest route is below `target × (1 − tolerance)`, or the base query returned nothing (non-fatal), detour variants are added.
 
-Validation applies to **every** shape and strategy. Routes with an error are never returned:
+Validation applies to **every** shape and strategy. Routes with an error are never returned. Work is bounded: more than 50k vertices is rejected, resampling is capped at 20k samples, and loop-shape and overlap checks are skipped after a hard geometric failure.
 
-- `empty_geometry`, `straight_line_only`
-- `unrouted_segment` (a vertex-to-vertex gap longer than the profile's `maxStraightSegmentM`, which suggests no network)
+- `empty_geometry`, `geometry_too_large`
+- `start_too_far` (> 500 m from the chosen start; this also covers ORS round trips, which ignore `radiuses`)
+- `unrouted_segment` (a jump > 20 km always fails; a gap longer than the profile's `maxStraightSegmentM` fails only without provider evidence)
+- `straight_line_only` (an error without provider evidence; a warning when the provider reports per-way extras for the leg, i.e. `networkEvidence: "routed"`)
+- `waypoint_missed` (required waypoints must be passed in order, within 400 m)
+- `return_leg_diverges` (routed out-and-back return leaves the corridor)
 - `distance_deviation` (measured geometry length vs target, outside tolerance)
 - `loop_not_closed` (> 200 m)
 - `loop_mostly_repeated` (> 30 % retraced) and `degenerate_loop` (4πA/P² < 0.02 or < 400 m)
-- `forbidden_way`, `end_snapped_far` (> 600 m)
+- `forbidden_way` (the larger of the waytype and waycategory amounts, for ferries and steps), `end_snapped_far` (> 600 m)
 
-Warnings: `repeated_segments`, `discouraged_way`, `start_snapped_far` / `end_snapped_far` (> 250 m), `distance_mismatch_provider`.
+Warnings: `repeated_segments`, `discouraged_way`, `start_snapped_far` / `end_snapped_far` (> 250 m), `distance_mismatch_provider`, and routed `straight_line_only` / `unrouted_segment`.
+
+Geometry helpers are dateline-safe: longitudes are unwrapped along the shortest arc, and the haversine intermediate is clamped. Diversity and duplicate checks use one shared frame (the request start), so near-identical routes always land on the same grid.
 
 ## What came from legacy
 
@@ -136,13 +145,13 @@ Legacy files were read only and never modified.
 | `:buildRoundTripRefinementCandidates` | `generate.ts:roundTripRefinementPlans` | Reused. Only runs when distinct valid loops are still missing. |
 | `:generateWaypointFallbackCandidates`, `createWaypointPattern` | `generate.ts:patternPlans` | Reused (same patterns and jitter). Now used to top up alternatives, not only when there are zero results. |
 | `:buildWaypointDistanceCandidates`, `estimateDetourRadiusKm`, `midpointCoordinate`, `bearingBetween` | `generate.ts:detourPlans`, `detourRadius`; `geo.ts` | Adapted. Applied to the detour factor; the midpoint is antimeridian-safe. |
-| `:generateCandidateEndpoints`, `createRefinementEndpoints` | `generate.ts:outAndBackPlans`, `outAndBackRefinementPlans` | Adapted. Legacy "start-only non-circular" returned a **one-way** route. v2 builds a real out-and-back. |
+| `:generateCandidateEndpoints`, `createRefinementEndpoints` | `generate.ts:outAndBackPlans`, `outAndBackRefinementPlans`, `executePlan`, `joinLegs` | Adapted. Legacy "start-only non-circular" returned a **one-way** route. v2 builds a real out-and-back: the return leg is routed for bikes and mirrored for foot. |
 | `:scoreCircularCandidate`, `scoreStartOnlyNonCircular`, `scoreDirected`, `computePolygonAreaKm2`, `surfacePreferencePenalty` | `scoring.ts:scoreCandidate`, `surfacePenalty`, `elevationPenalty` | Weights kept. Surface preference became per-profile desirability. Elevation preference and repetition terms are new. |
 | `:compareByDistanceThenQuality`, `pickDiverse*Best` | `scoring.ts:compareScores`, `rankKey`, `pickDiverse` | Rewritten. The legacy pairwise tie window was non-transitive, so it is now a bucketed total order. Diversity uses Jaccard instead of comparing middle vertices. The "no weak backfill" rule is kept. |
 | `:getCircularDistanceGuard` / `applyCircularDistanceGuard` | `validation.ts` `distance_deviation` | Rewritten. The guard now applies to **all** modes. Distance failures are reported as distance failures, never as surface failures (legacy `NoSurfaceMatchError`). |
 | `:classifySurfaceValue`, `classifyWaytypeValue`, `isMajorWaycategory`, `getSummaryItemDistanceMeters`, `summarizeExtraByClass`, `mergeClassDistances`, `getSurfaceProfile` | `surface.ts` | Rewritten. Exact ORS code tables only (checked against the ORS docs on 2026-12-10). Surface and waytype are kept separate, so waytype never overrides surface. The full surface table is used (cobblestone, fine gravel and woodchips were dropped before). `amount` is treated as a percentage. Partial summaries leave the remainder as `unknown`. waycategory bits follow the docs (1 Highway, 2 Tollways, 4 Steps, 8 Ferry, 16 Ford). Legacy's "64 paved / 32 tunnel" comment was wrong. |
 | `:passesSurfaceGate`, `applySurfaceGate`, `NoSurfaceMatchError` | — | Removed. Surface is soft scoring plus data-quality flags. Only `forbiddenWayTypes` gate a route. |
-| `:requestDirectionsWithCoordinates`, `requestCircularRoundTrip`, `requestCircularWaypointLoop`, `getEndpoint` | `providers/OpenRouteServiceProvider.ts:directions`, `buildOrsRequestBody` | Adapted into one method. Changes: injected fetch, key, base URL and timeout; new host; `radiuses` (350 m for user points, 1000 m for generated anchors); `instructions:false`; typed errors; AbortSignal. |
+| `:requestDirectionsWithCoordinates`, `requestCircularRoundTrip`, `requestCircularWaypointLoop`, `getEndpoint` | `providers/OpenRouteServiceProvider.ts:directions`, `buildOrsRequestBody` | Adapted into one method. Changes: injected fetch, key, base URL and timeout; new host; `radiuses` on linear queries only (350 m for user points, 1000 m for generated anchors); `instructions:false`; typed, sanitized errors; a deadline that settles even if the transport ignores its AbortSignal. |
 | `mapFeatureToCandidateRoute`, `toPolyline`, `deriveAscentFromCoordinates` | `parseOrsResponse`; `elevation.ts:computeGainLoss` | Adapted. Missing distance stays `null` (legacy used `0`). Coordinates are validated. Gain/loss uses 3 m hysteresis and reports descent and min/max. |
 | `:createNonceRng` | `geo.ts:createSeededRng` | Reused. `Date.now()` nonce replaced by an explicit `seed` (default 0). |
 | `:debugLog`, `env` imports, `routingDebug` | — | Removed. Optional `onEvent` hook without coordinates. |

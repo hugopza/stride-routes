@@ -121,6 +121,12 @@ export interface ProviderRoute {
   surface: SurfaceBreakdown | null;
   wayTypes: WayTypeBreakdown | null;
   wayCategories: WayCategoryMetres | null;
+  /**
+   * Provider evidence that the geometry follows the routing graph. "routed" when the provider
+   * returned per-way extras (surface / waytype) covering the route; "unknown" otherwise. Pure
+   * geometric straightness is only a hard failure without such evidence.
+   */
+  networkEvidence: "routed" | "unknown";
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +135,7 @@ export interface ProviderRoute {
 
 export type ValidationIssueCode =
   | "empty_geometry"
+  | "geometry_too_large"
   | "straight_line_only"
   | "unrouted_segment"
   | "distance_deviation"
@@ -140,7 +147,10 @@ export type ValidationIssueCode =
   | "forbidden_way"
   | "discouraged_way"
   | "start_snapped_far"
+  | "start_too_far"
   | "end_snapped_far"
+  | "waypoint_missed"
+  | "return_leg_diverges"
   | "duplicate_alternative";
 
 export interface ValidationIssue {

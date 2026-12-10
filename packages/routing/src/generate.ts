@@ -17,6 +17,7 @@
 import { ROUTING_ATTRIBUTION } from "./attribution";
 import {
   AbortedError,
+  InvalidConfigError,
   NoRouteError,
   NoValidRouteError,
   OffNetworkError,
@@ -31,7 +32,7 @@ import type { DirectionsQuery, FetchLike, RouteProvider } from "./providers/Rout
 import { OpenRouteServiceProvider } from "./providers/OpenRouteServiceProvider";
 import { normalizeRouteRequest } from "./request";
 import { compareScores, pickDiverse, scoreCandidate, type Score } from "./scoring";
-import { scaleBreakdown, scaleWayCategories } from "./surface";
+import { addBreakdowns, addWayCategories, scaleBreakdown, scaleWayCategories } from "./surface";
 import { buildRouteSummary } from "./summary";
 import type {
   CandidateStrategy,
@@ -45,7 +46,8 @@ import type {
   RouteSummary,
   ValidationIssue,
 } from "./types";
-import { closureGapM, hasErrors, jaccard, repetitionRatio, routeCells, validateRoute, VALIDATION_RULES, type ValidationRules } from "./validation";
+import { closureGapM, corridorShare, hasErrors, jaccard, routeCells, validateRouteDetailed, VALIDATION_RULES, type ValidationRules } from "./validation";
+import type { Frame } from "./geo";
 import { ROUTING_ENGINE_VERSION } from "./version";
 import { routeFingerprint } from "./fingerprint";
 
@@ -64,6 +66,14 @@ export const GENERATION_RULES = {
   outAndBackBearings: 6,
   refineDeltaDeg: 14,
   detourMaxVariants: 5,
+  /**
+   * Families whose out-and-back return leg is ROUTED by the provider (end -> start) instead of
+   * reversing the outbound geometry: cyclists must respect one-way streets. ORS foot profiles
+   * ignore one-way restrictions, so reversal is legal for foot and saves quota.
+   */
+  routedReturnFamilies: ["bike"] as ReadonlyArray<"foot" | "bike">,
+  /** Engine-side safety margin on top of the provider timeout per provider call (ms). */
+  planDeadlineMarginMs: 2_000,
 } as const;
 
 export interface GenerateDeps {
@@ -89,10 +99,20 @@ interface Plan {
   coordinates: LatLng[];
   roles: CoordRole[];
   strategy: CandidateStrategy;
+  /** Out-and-back: reverse the outbound geometry for the return (foot). */
   mirror: boolean;
+  /** Out-and-back: route the return leg with a second provider call (bike). Costs 2 requests. */
+  routedReturn?: boolean;
   roundTrip?: { lengthM: number; points: number; seed: number };
   alternatives?: number;
   meta: { bearingDeg?: number; radiusM?: number };
+}
+
+const planCost = (p: Plan): number => (p.routedReturn ? 2 : 1);
+
+interface PlanOutput {
+  route: ProviderRoute;
+  extraIssues: ValidationIssue[];
 }
 
 interface Candidate {
@@ -112,12 +132,15 @@ interface Ctx {
   signal: AbortSignal | undefined;
   maxRequests: number;
   concurrency: number;
+  planDeadlineMs: number;
   used: number;
   consecutiveProviderFailures: number;
+  breakerOpen: boolean;
   rejected: Record<string, number>;
   providerErrors: RoutingError[];
   candidates: Candidate[];
   validationRules: Partial<ValidationRules> | undefined;
+  frame: Frame;
   onEvent: GenerateDeps["onEvent"];
 }
 
@@ -139,25 +162,44 @@ function mirrorRoute(pr: ProviderRoute): ProviderRoute {
     surface: pr.surface ? scaleBreakdown(pr.surface, 2) : null,
     wayTypes: pr.wayTypes ? scaleBreakdown(pr.wayTypes, 2) : null,
     wayCategories: pr.wayCategories ? scaleWayCategories(pr.wayCategories, 2) : null,
+    networkEvidence: pr.networkEvidence,
   };
 }
 
-function buildCandidate(ctx: Ctx, raw: ProviderRoute, plan: Plan): Candidate {
-  const pr = plan.mirror ? mirrorRoute(raw) : raw;
+/** Concatenate two routed legs; metrics come from both legs (null if either leg lacks them). */
+export function joinLegs(out: ProviderRoute, back: ProviderRoute): ProviderRoute {
+  const add = (a: number | null, b: number | null) => (a === null || b === null ? null : a + b);
+  return {
+    geometry: [...out.geometry, ...back.geometry.slice(1)],
+    distanceM: add(out.distanceM, back.distanceM),
+    durationS: add(out.durationS, back.durationS),
+    ascentM: add(out.ascentM, back.ascentM),
+    descentM: add(out.descentM, back.descentM),
+    surface: addBreakdowns(out.surface, back.surface),
+    wayTypes: addBreakdowns(out.wayTypes, back.wayTypes),
+    wayCategories: addWayCategories(out.wayCategories, back.wayCategories),
+    networkEvidence: out.networkEvidence === "routed" && back.networkEvidence === "routed" ? "routed" : "unknown",
+  };
+}
+
+function buildCandidate(ctx: Ctx, out: PlanOutput, plan: Plan): Candidate {
+  const pr = plan.mirror ? mirrorRoute(out.route) : out.route;
   const geometry = pr.geometry;
   const distanceM = polylineLengthM(geometry);
-  const issues = validateRoute(
-    { geometry, distanceM, providerDistanceM: pr.distanceM, wayTypes: pr.wayTypes, wayCategories: pr.wayCategories },
+  const { issues: vIssues, metrics } = validateRouteDetailed(
+    { geometry, distanceM, providerDistanceM: pr.distanceM, wayTypes: pr.wayTypes, wayCategories: pr.wayCategories, networkEvidence: pr.networkEvidence },
     {
       shape: ctx.req.shape,
       profile: ctx.cfg,
       start: ctx.req.start,
       end: ctx.req.end,
+      waypoints: ctx.req.waypoints,
       targetDistanceM: ctx.req.targetDistanceM,
       tolerance: ctx.req.tolerance,
       ...(ctx.validationRules ? { rules: ctx.validationRules } : {}),
     },
   );
+  const issues = [...vIssues, ...out.extraIssues];
   const summary = buildRouteSummary({
     geometry,
     distanceM,
@@ -173,6 +215,7 @@ function buildCandidate(ctx: Ctx, raw: ProviderRoute, plan: Plan): Candidate {
     issues,
     profile: ctx.cfg,
   });
+  // Reuse validation measurements; never re-run heavy geometry work for scoring.
   const score = scoreCandidate({
     shape: ctx.req.shape,
     profile: ctx.cfg,
@@ -180,9 +223,9 @@ function buildCandidate(ctx: Ctx, raw: ProviderRoute, plan: Plan): Candidate {
     targetDistanceM: ctx.req.targetDistanceM,
     summary,
     pointCount: geometry.length,
-    closureGapM: geometry.length >= 2 ? closureGapM(geometry) : 0,
-    repetition: ctx.req.shape === "loop" && geometry.length >= 2 ? repetitionRatio(geometry) : 0,
-    geometryForArea: geometry,
+    closureGapM: metrics.closureGapM ?? (geometry.length >= 2 ? closureGapM(geometry) : 0),
+    repetition: metrics.repetition ?? 0,
+    geometryForArea: metrics.aborted ? [] : geometry,
   });
   return { plan, geometry, distanceM, summary, issues, score };
 }
@@ -191,45 +234,104 @@ function buildCandidate(ctx: Ctx, raw: ProviderRoute, plan: Plan): Candidate {
 // Execution with budget, concurrency and fatal-error abort
 // ---------------------------------------------------------------------------
 
-function roleOfOffNetwork(err: OffNetworkError, plan: Plan): CoordRole | null {
-  if (err.coordinateIndex === null) return plan.roles.every((r) => r !== "generated") ? "start" : null;
-  return plan.roles[err.coordinateIndex] ?? null;
+/** Coordinate roles of the provider query that produced an error (return legs differ from the plan). */
+const errorRoles = new WeakMap<object, CoordRole[]>();
+
+function roleOfOffNetwork(err: OffNetworkError, roles: CoordRole[]): CoordRole | null {
+  if (err.coordinateIndex === null) return roles.every((r) => r !== "generated") ? "start" : null;
+  return roles[err.coordinateIndex] ?? null;
+}
+
+function isFatalError(e: unknown, roles: CoordRole[]): boolean {
+  if (e instanceof QuotaExceededError || e instanceof ProviderAuthError) return true;
+  if (e instanceof OffNetworkError) {
+    const role = roleOfOffNetwork(e, roles);
+    return role !== null && role !== "generated";
+  }
+  return false;
+}
+
+async function callProvider(ctx: Ctx, coordinates: LatLng[], roles: CoordRole[], plan: Plan, signal: AbortSignal, withExtras: boolean): Promise<ProviderRoute[]> {
+  const query: DirectionsQuery = {
+    profile: ctx.req.profile,
+    coordinates,
+    elevation: ctx.req.elevation,
+    snapRadiiM: roles.map((r) => (r === "generated" ? GENERATION_RULES.generatedSnapRadiusM : GENERATION_RULES.userSnapRadiusM)),
+    signal,
+    ...(withExtras && plan.roundTrip ? { roundTrip: plan.roundTrip } : {}),
+    ...(withExtras && plan.alternatives ? { alternatives: plan.alternatives } : {}),
+  };
+  try {
+    return await ctx.provider.directions(query);
+  } catch (e) {
+    if (e && typeof e === "object") errorRoles.set(e, roles);
+    throw e;
+  }
+}
+
+/** Execute one plan (1 or 2 provider calls). */
+async function executePlan(ctx: Ctx, plan: Plan, signal: AbortSignal): Promise<PlanOutput[]> {
+  const first = await callProvider(ctx, plan.coordinates, plan.roles, plan, signal, true);
+  if (!plan.routedReturn) return first.map((route) => ({ route, extraIssues: [] }));
+  const outbound = first[0];
+  if (!outbound) return [];
+  const turnaround = outbound.geometry[outbound.geometry.length - 1]!;
+  const backRoutes = await callProvider(ctx, [turnaround, ctx.req.start], ["generated", "start"], plan, signal, false);
+  const back = backRoutes[0];
+  if (!back) return [];
+  const rules = { ...VALIDATION_RULES, ...(ctx.validationRules ?? {}) };
+  const share = corridorShare(back.geometry, outbound.geometry, rules.returnCorridorM, ctx.frame);
+  const extraIssues: ValidationIssue[] =
+    share < rules.minReturnCorridorShare
+      ? [{ code: "return_leg_diverges", severity: "error", message: "The legal return leg does not follow the outbound route.", value: share, threshold: rules.minReturnCorridorShare }]
+      : [];
+  return [{ route: joinLegs(outbound, back), extraIssues }];
+}
+
+/** Rejects when `signal` aborts or after `ms`, so a provider that never settles cannot hold a batch. */
+function guard<T>(p: Promise<T>, signal: AbortSignal, ms: number): Promise<T> {
+  p.catch(() => undefined); // observe late rejections
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new ProviderUnavailableError("timeout")), ms);
+    const onAbort = () => { clearTimeout(timer); reject(new AbortedError()); };
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); resolve(v); },
+      (e: unknown) => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); reject(e); },
+    );
+  });
 }
 
 async function runPlans(ctx: Ctx, plans: Plan[]): Promise<Candidate[]> {
   const produced: Candidate[] = [];
   let i = 0;
-  while (i < plans.length && remaining(ctx) > 0) {
+  while (i < plans.length && remaining(ctx) > 0 && !ctx.breakerOpen) {
     if (ctx.signal?.aborted) throw new AbortedError();
-    const batch = plans.slice(i, i + Math.min(ctx.concurrency, remaining(ctx)));
-    i += batch.length;
-    ctx.used += batch.length;
+    // Fill a batch up to `concurrency` plans without exceeding the remaining request budget.
+    const batch: Plan[] = [];
+    let cost = 0;
+    while (i < plans.length && batch.length < ctx.concurrency && cost + planCost(plans[i]!) <= remaining(ctx)) {
+      cost += planCost(plans[i]!);
+      batch.push(plans[i]!);
+      i += 1;
+    }
+    if (batch.length === 0) break; // next plan does not fit the budget
+    ctx.used += cost;
 
     const batchController = new AbortController();
     const onOuterAbort = () => batchController.abort();
     ctx.signal?.addEventListener("abort", onOuterAbort, { once: true });
-    let fatal: RoutingError | null = null;
+    let fatal: { error: RoutingError; roles: CoordRole[] } | null = null;
 
     const settled = await Promise.allSettled(
       batch.map(async (plan) => {
-        const query: DirectionsQuery = {
-          profile: ctx.req.profile,
-          coordinates: plan.coordinates,
-          elevation: ctx.req.elevation,
-          snapRadiiM: plan.roles.map((r) => (r === "generated" ? GENERATION_RULES.generatedSnapRadiusM : GENERATION_RULES.userSnapRadiusM)),
-          signal: batchController.signal,
-          ...(plan.roundTrip ? { roundTrip: plan.roundTrip } : {}),
-          ...(plan.alternatives ? { alternatives: plan.alternatives } : {}),
-        };
         try {
-          return await ctx.provider.directions(query);
+          return await guard(executePlan(ctx, plan, batchController.signal), batchController.signal, ctx.planDeadlineMs * planCost(plan));
         } catch (e) {
-          const isFatal =
-            e instanceof QuotaExceededError ||
-            e instanceof ProviderAuthError ||
-            (e instanceof OffNetworkError && roleOfOffNetwork(e, plan) !== null && roleOfOffNetwork(e, plan) !== "generated");
-          if (isFatal && !fatal) {
-            fatal = e as RoutingError;
+          const roles: CoordRole[] = (e !== null && typeof e === "object" ? errorRoles.get(e) : undefined) ?? plan.roles;
+          if (!fatal && isFatalError(e, roles)) {
+            fatal = { error: e as RoutingError, roles };
             batchController.abort(); // stop sibling requests immediately (e.g. on 429)
           }
           throw e;
@@ -240,39 +342,44 @@ async function runPlans(ctx: Ctx, plans: Plan[]): Promise<Candidate[]> {
 
     if (ctx.signal?.aborted) throw new AbortedError();
     if (fatal) {
-      const f = fatal as RoutingError;
+      const { error: f, roles } = fatal as { error: RoutingError; roles: CoordRole[] };
       ctx.onEvent?.({ type: "fatal_provider_error", code: f.code });
       if (f instanceof OffNetworkError) {
-        const plan = batch.find((_, k) => settled[k]?.status === "rejected" && (settled[k] as PromiseRejectedResult).reason === f)!;
-        const role = roleOfOffNetwork(f, plan);
+        const role = roleOfOffNetwork(f, roles);
         throw new OffNetworkError(f.coordinateIndex, role === "start" || role === "end" || role === "waypoint" ? role : undefined);
       }
       throw f;
     }
 
+    let anySuccess = false;
+    let unavailable = 0;
     settled.forEach((s, k) => {
       const plan = batch[k]!;
       if (s.status === "fulfilled") {
-        ctx.consecutiveProviderFailures = 0;
+        anySuccess = true;
         if (s.value.length === 0) bump(ctx.rejected, "provider_empty");
-        for (const pr of s.value) produced.push(buildCandidate(ctx, pr, plan));
+        for (const out of s.value) produced.push(buildCandidate(ctx, out, plan));
         ctx.onEvent?.({ type: "plan_done", strategy: plan.strategy, routes: s.value.length });
         return;
       }
       const e = s.reason as unknown;
-      const err = e instanceof RoutingError ? e : new ProviderUnavailableError("bad_response", undefined, e);
+      const err = e instanceof RoutingError ? e : new ProviderUnavailableError("bad_response"); // raw errors dropped
       ctx.providerErrors.push(err);
       ctx.onEvent?.({ type: "plan_failed", strategy: plan.strategy, code: err.code });
       if (err instanceof ProviderUnavailableError) {
-        ctx.consecutiveProviderFailures += 1;
+        unavailable += 1;
         bump(ctx.rejected, "provider_unavailable");
       } else {
-        ctx.consecutiveProviderFailures = 0;
         bump(ctx.rejected, err instanceof OffNetworkError ? "provider_off_network_anchor" : "provider_no_route");
       }
     });
+    // Circuit breaker, order-independent within a batch: any success resets it; otherwise
+    // provider-down failures accumulate. Once open, no further work is scheduled, but candidates
+    // already produced are kept (the caller decides whether that is enough).
+    ctx.consecutiveProviderFailures = anySuccess ? 0 : ctx.consecutiveProviderFailures + unavailable;
     if (ctx.consecutiveProviderFailures >= GENERATION_RULES.maxConsecutiveProviderFailures) {
-      throw ctx.providerErrors[ctx.providerErrors.length - 1]!;
+      ctx.breakerOpen = true;
+      ctx.onEvent?.({ type: "breaker_open" });
     }
   }
   ctx.candidates.push(...produced);
@@ -388,7 +495,7 @@ function detourRadius(legM: number, extraM: number): number {
  * legacy buildWaypointDistanceCandidates: insert detour anchors perpendicular to the longest legs
  * so the route through required points approaches the target distance. Excludes the base plan.
  */
-function detourPlans(ctx: Ctx, required: LatLng[], roles: CoordRole[], targetM: number, mirror: boolean): Plan[] {
+function detourPlans(ctx: Ctx, required: LatLng[], roles: CoordRole[], targetM: number, mode: Pick<Plan, "mirror" | "routedReturn">): Plan[] {
   if (required.length < 2 || targetM <= 0) return [];
   const legs = required
     .slice(0, -1)
@@ -433,13 +540,16 @@ function detourPlans(ctx: Ctx, required: LatLng[], roles: CoordRole[], targetM: 
       const a = anchors.get(k);
       if (a) { coords.push(a); rs.push("generated"); }
     });
-    out.push({ coordinates: coords, roles: rs, strategy: "detour", mirror, meta: {} });
+    out.push({ coordinates: coords, roles: rs, strategy: "detour", ...mode, meta: {} });
     if (out.length >= GENERATION_RULES.detourMaxVariants) break;
   }
   return out;
 }
 
 /** legacy generateCandidateEndpoints (ring of endpoints), for the outbound leg of an out-and-back. */
+const returnMode = (ctx: Ctx): Pick<Plan, "mirror" | "routedReturn"> =>
+  GENERATION_RULES.routedReturnFamilies.includes(ctx.cfg.family) ? { mirror: false, routedReturn: true } : { mirror: true };
+
 function outAndBackPlans(ctx: Ctx, count: number): Plan[] {
   const legTarget = ctx.req.targetDistanceM! / 2;
   const radius = Math.max(300, legTarget / ctx.cfg.detourFactor);
@@ -450,7 +560,7 @@ function outAndBackPlans(ctx: Ctx, count: number): Plan[] {
       coordinates: [ctx.req.start, offsetPoint(ctx.req.start, radius, bearing)],
       roles: ["start", "generated"] as CoordRole[],
       strategy: "out_and_back" as const,
-      mirror: true,
+      ...returnMode(ctx),
       meta: { bearingDeg: bearing, radiusM: radius },
     };
   });
@@ -471,7 +581,7 @@ function outAndBackRefinementPlans(ctx: Ctx, from: Candidate[]): Plan[] {
         coordinates: [ctx.req.start, offsetPoint(ctx.req.start, r * s, bearing)],
         roles: ["start", "generated"],
         strategy: "out_and_back",
-        mirror: true,
+        ...returnMode(ctx),
         meta: { bearingDeg: bearing, radiusM: r * s },
       });
     }
@@ -485,14 +595,15 @@ function outAndBackRefinementPlans(ctx: Ctx, from: Candidate[]): Plan[] {
 
 const isValid = (c: Candidate) => !hasErrors(c.issues);
 
-function cellsOf(c: Candidate): Set<string> {
-  c.cells ??= routeCells(c.geometry);
+/** Cells in the request-wide shared frame (so all candidates are comparable). */
+function cellsOf(ctx: Ctx, c: Candidate): Set<string> {
+  c.cells ??= routeCells(c.geometry, undefined, undefined, ctx.frame);
   return c.cells;
 }
 
 function distinctValidCount(ctx: Ctx, threshold: number): number {
   const valid = ctx.candidates.filter(isValid);
-  return pickDiverse(valid, ctx.req.alternatives, (c) => c.score, (a, b) => jaccard(cellsOf(a), cellsOf(b)), {
+  return pickDiverse(valid, ctx.req.alternatives, (c) => c.score, (a, b) => jaccard(cellsOf(ctx, a), cellsOf(ctx, b)), {
     targetDistanceM: ctx.req.targetDistanceM,
     duplicateThreshold: threshold,
   }).picked.length;
@@ -503,7 +614,7 @@ async function generateLoop(ctx: Ctx, dupThreshold: number): Promise<void> {
   if (req.waypoints.length > 0) {
     const required = [req.start, ...req.waypoints, req.start];
     const roles: CoordRole[] = ["start", ...req.waypoints.map(() => "waypoint" as const), "start"];
-    await runPlans(ctx, [{ coordinates: required, roles, strategy: "directions", mirror: false, meta: {} }, ...detourPlans(ctx, required, roles, req.targetDistanceM!, false)]);
+    await runPlans(ctx, [{ coordinates: required, roles, strategy: "directions", mirror: false, meta: {} }, ...detourPlans(ctx, required, roles, req.targetDistanceM!, { mirror: false })]);
     return;
   }
   if (ctx.provider.capabilities.roundTrip) {
@@ -524,10 +635,14 @@ async function generateOutAndBack(ctx: Ctx): Promise<void> {
   if (req.waypoints.length > 0) {
     const required = [req.start, ...req.waypoints];
     const roles: CoordRole[] = ["start", ...req.waypoints.map(() => "waypoint" as const)];
-    await runPlans(ctx, [{ coordinates: required, roles, strategy: "out_and_back", mirror: true, meta: {} }, ...detourPlans(ctx, required, roles, req.targetDistanceM! / 2, true)]);
+    await runPlans(ctx, [
+      { coordinates: required, roles, strategy: "out_and_back", ...returnMode(ctx), meta: {} },
+      ...detourPlans(ctx, required, roles, req.targetDistanceM! / 2, returnMode(ctx)),
+    ]);
     return;
   }
-  const n = Math.min(GENERATION_RULES.outAndBackBearings, Math.max(1, remaining(ctx) - 2));
+  const perPlan = returnMode(ctx).routedReturn ? 2 : 1;
+  const n = Math.min(GENERATION_RULES.outAndBackBearings, Math.max(1, Math.floor((remaining(ctx) - 2 * perPlan) / perPlan)));
   const first = await runPlans(ctx, outAndBackPlans(ctx, n));
   if (remaining(ctx) > 0) await runPlans(ctx, outAndBackRefinementPlans(ctx, first));
 }
@@ -538,15 +653,17 @@ async function generatePointToPoint(ctx: Ctx): Promise<void> {
   const required = [req.start, ...req.waypoints, end];
   const roles: CoordRole[] = ["start", ...req.waypoints.map(() => "waypoint" as const), "end"];
   const caps = ctx.provider.capabilities;
-  const directM = polylineLengthM(required) * ctx.cfg.detourFactor;
+  // ORS checks its alternatives limit on the input legs (straight-line sum), not on a detour estimate.
+  const inputLegsM = polylineLengthM(required);
   const alternatives =
-    req.waypoints.length === 0 && caps.alternatives && directM <= caps.maxRoundTripM ? Math.min(req.alternatives, caps.maxAlternatives) : 1;
-  const base = await runPlans(ctx, [{ coordinates: required, roles, strategy: "directions", mirror: false, alternatives, meta: {} }]);
+    req.waypoints.length === 0 && caps.alternatives && inputLegsM <= caps.maxRoundTripM ? Math.min(req.alternatives, caps.maxAlternatives) : 1;
+  const base = await runPlans(ctx, [{ coordinates: required, roles, strategy: "directions", mirror: false, ...(alternatives > 1 ? { alternatives } : {}), meta: {} }]);
   const target = req.targetDistanceM;
-  if (target === null || base.length === 0 || remaining(ctx) <= 0) return;
-  const shortest = Math.min(...base.map((c) => c.distanceM));
-  if (shortest < target * (1 - req.tolerance)) {
-    await runPlans(ctx, detourPlans(ctx, required, roles, target, false));
+  if (target === null || remaining(ctx) <= 0) return;
+  // Detour when the direct routes are too short, or when the base query produced nothing (non-fatal).
+  const shortest = base.length > 0 ? Math.min(...base.map((c) => c.distanceM)) : null;
+  if (shortest === null || shortest < target * (1 - req.tolerance)) {
+    await runPlans(ctx, detourPlans(ctx, required, roles, target, { mirror: false }));
   }
 }
 
@@ -599,7 +716,19 @@ function failureFromCandidates(ctx: Ctx): RoutingError {
  * SERVER-SIDE ONLY: pass `deps.apiKey` from server env (or an already-built provider).
  * Throws a RoutingError subclass on failure (use `err.httpStatus` + `err.toJSON()`).
  */
+function intOption(name: string, v: number | undefined, def: number, min: number, max: number): number {
+  if (v === undefined) return def;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max) throw new InvalidConfigError(name, `must be an integer between ${min} and ${max}`);
+  return v;
+}
+
 export async function generateRoutes(request: RouteRequest | unknown, deps: GenerateDeps): Promise<GenerateRoutesResult> {
+  // Execution options are validated BEFORE any provider is built or called.
+  const maxRequests = intOption("maxRequests", deps.maxRequests, GENERATION_RULES.defaultMaxRequests, 1, 50);
+  const concurrency = intOption("concurrency", deps.concurrency, GENERATION_RULES.defaultConcurrency, 1, 6);
+  if (deps.timeoutMs !== undefined && !(typeof deps.timeoutMs === "number" && Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0)) {
+    throw new InvalidConfigError("timeoutMs", "must be a positive finite number");
+  }
   const req = normalizeRouteRequest(request, deps.profiles);
   const cfg = resolveProfile(req.profile, deps.profiles);
   const provider =
@@ -617,10 +746,13 @@ export async function generateRoutes(request: RouteRequest | unknown, deps: Gene
     cfg,
     provider,
     signal: deps.signal,
-    maxRequests: Math.max(1, Math.min(50, deps.maxRequests ?? GENERATION_RULES.defaultMaxRequests)),
-    concurrency: Math.max(1, Math.min(6, deps.concurrency ?? GENERATION_RULES.defaultConcurrency)),
+    maxRequests,
+    concurrency,
+    planDeadlineMs: (deps.timeoutMs ?? 12_000) + GENERATION_RULES.planDeadlineMarginMs,
     used: 0,
     consecutiveProviderFailures: 0,
+    breakerOpen: false,
+    frame: { refLat: req.start.lat, refLng: req.start.lng },
     rejected: {},
     providerErrors: [],
     candidates: [],
@@ -638,7 +770,7 @@ export async function generateRoutes(request: RouteRequest | unknown, deps: Gene
     for (const code of new Set(c.issues.filter((i) => i.severity === "error").map((i) => i.code))) bump(ctx.rejected, code);
   }
   const valid = ctx.candidates.filter(isValid);
-  const { picked, duplicates, belowQuality } = pickDiverse(valid, req.alternatives, (c) => c.score, (a, b) => jaccard(cellsOf(a), cellsOf(b)), {
+  const { picked, duplicates, belowQuality } = pickDiverse(valid, req.alternatives, (c) => c.score, (a, b) => jaccard(cellsOf(ctx, a), cellsOf(ctx, b)), {
     targetDistanceM: req.targetDistanceM,
     duplicateThreshold: dupThreshold,
   });

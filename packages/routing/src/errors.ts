@@ -1,6 +1,10 @@
 /**
  * Typed errors. Every error carries a stable `code`, a suggested HTTP status for the
- * route handler and whether retrying later can help. Messages never contain API keys.
+ * route handler and whether retrying later can help.
+ *
+ * Sanitized by construction: errors NEVER carry a raw `cause`, URL, headers, request body,
+ * upstream response text or coordinates. Only allowlisted metadata (failure class, HTTP status,
+ * provider error code, coordinate INDEX/role) is kept in `details`.
  */
 
 export type RoutingErrorCode =
@@ -22,9 +26,9 @@ export class RoutingError extends Error {
   constructor(
     code: RoutingErrorCode,
     message: string,
-    opts: { httpStatus: number; retryable: boolean; details?: Record<string, unknown>; cause?: unknown },
+    opts: { httpStatus: number; retryable: boolean; details?: Record<string, unknown> },
   ) {
-    super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined);
+    super(message);
     this.name = "RoutingError";
     this.code = code;
     this.httpStatus = opts.httpStatus;
@@ -46,6 +50,18 @@ export class RoutingError extends Error {
 export interface RequestIssue {
   field: string;
   message: string;
+}
+
+/** Deps / configuration problem on the server side (e.g. invalid `maxRequests`). */
+export class InvalidConfigError extends RoutingError {
+  constructor(field: string, message: string) {
+    super("invalid_request", `Invalid routing configuration: ${field} ${message}`, {
+      httpStatus: 500,
+      retryable: false,
+      details: { field },
+    });
+    this.name = "InvalidConfigError";
+  }
 }
 
 export class InvalidRequestError extends RoutingError {
@@ -93,13 +109,22 @@ export class ProviderAuthError extends RoutingError {
 
 export class NoRouteError extends RoutingError {
   readonly reason: "not_found" | "limit_exceeded" | "rejected";
-  constructor(reason: "not_found" | "limit_exceeded" | "rejected", providerMessage?: string) {
+  /** `providerCode` is the numeric ORS error code only (never upstream text). */
+  constructor(reason: "not_found" | "limit_exceeded" | "rejected", providerCode?: number | null, providerStatus?: number) {
     super(
       "no_route",
       reason === "limit_exceeded"
         ? "The requested route exceeds the routing provider's limits (distance or waypoints)."
         : "No route could be found on the road/path network for these points.",
-      { httpStatus: 422, retryable: false, details: { reason, ...(providerMessage ? { providerMessage } : {}) } },
+      {
+        httpStatus: 422,
+        retryable: false,
+        details: {
+          reason,
+          ...(typeof providerCode === "number" ? { providerCode } : {}),
+          ...(providerStatus !== undefined ? { providerStatus } : {}),
+        },
+      },
     );
     this.name = "NoRouteError";
     this.reason = reason;
@@ -127,12 +152,11 @@ export class OffNetworkError extends RoutingError {
 
 export class ProviderUnavailableError extends RoutingError {
   readonly reason: "timeout" | "network" | "http_5xx" | "bad_response";
-  constructor(reason: "timeout" | "network" | "http_5xx" | "bad_response", status?: number, cause?: unknown) {
+  constructor(reason: "timeout" | "network" | "http_5xx" | "bad_response", status?: number) {
     super("provider_unavailable", "The routing provider is unavailable right now. Try again later.", {
       httpStatus: 503,
       retryable: true,
       details: { reason, ...(status !== undefined ? { providerStatus: status } : {}) },
-      cause,
     });
     this.name = "ProviderUnavailableError";
     this.reason = reason;
