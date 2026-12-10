@@ -1,0 +1,46 @@
+export const ENGINE_VERSION = '1.0.0';
+
+export const DEFAULT_IMPORT_RULES = Object.freeze({
+  movingSpeedThresholdMps: 0.5,
+  elevationSmoothingWindow: 3,
+  elevationThresholdM: 2,
+  duplicateTimeWindowS: 300,
+  duplicateDistanceFraction: 0.03,
+});
+
+export type SportType = 'run' | 'trail_run' | 'ride' | 'walk' | 'hike' | 'swim' | 'strength' | 'other';
+
+export interface ActivityLap {
+  distanceM: number | null;
+  movingTimeS: number | null;
+  elapsedTimeS: number | null;
+  avgHr: number | null;
+  maxHr: number | null;
+}
+
+export interface NormalizedActivityInput extends ActivityLap {
+  source: 'file';
+  externalId: string;
+  startTime: string | null;
+  timezone: string;
+  sportType: SportType;
+  elevationGainM: number | null;
+  avgCadenceRpm: number | null;
+  laps: ActivityLap[] | null;
+  rpe: number | { min: number; max: number } | null;
+  notes: string | null;
+}
+
+export interface ImportOptions {
+  timezone?: string;
+  /** Fallback when the format does not supply a recognized sport. */
+  sportType?: SportType;
+}
+
+export interface TrackImportOptions extends ImportOptions {
+  rules?: Partial<{
+    movingSpeedThresholdMps: number;
+    elevationSmoothingWindow: number;
+    elevationThresholdM: number;
+  }>;
+}
