@@ -1,0 +1,292 @@
+import type { RuleDescriptor, RulesConfig } from './types';
+import { DEFAULT_TIMEZONE } from './dates';
+import { RULES_VERSION } from './version';
+
+export type DeepPartial<T> = T extends Array<infer U>
+  ? Array<U>
+  : T extends object
+    ? { [K in keyof T]?: DeepPartial<T[K]> }
+    : T;
+
+/**
+ * Stable rule identifiers, aligned with `docs/training-rules.md` (rules v0.2.0).
+ * SAFE = safety, HEUR = configurable heuristic, PREF = user preference.
+ * Ids ≥ 100 are engine-local rules not (yet) in the catalog.
+ */
+export const RULE_IDS = {
+  // SAFE-001 Pain / red-flag stop rule
+  redFlagStop: 'SAFE-001',
+  painNoHard: 'SAFE-001',
+  // SAFE-002 Session-distance spike alert
+  sessionSpike: 'SAFE-002',
+  // SAFE-003 ACWR is not used as an injury predictor
+  noAcwr: 'SAFE-003',
+  // SAFE-004 No consecutive hard days; spacing after high intensity
+  noConsecutiveHard: 'SAFE-004',
+  recoveryAfterTest: 'SAFE-004',
+  // SAFE-005 No max test or key quality right after heavy legs
+  noTestAfterLegs: 'SAFE-005',
+  heavyLegsBeforeHard: 'SAFE-005',
+  // SAFE-006 No massive compensation of missed sessions
+  noCompensation: 'SAFE-006',
+  // SAFE-007 Missing data ≠ rest; coverage per metric
+  missingData: 'SAFE-007',
+  // SAFE-008 Illness, heat illness and overdrinking
+  illnessHold: 'SAFE-008',
+  // engine-local safety
+  availability: 'SAFE-101',
+  raceWeekPriority: 'SAFE-102',
+  // prediction
+  riegel: 'HEUR-001',
+  predictionSource: 'HEUR-002',
+  predictionConfidence: 'HEUR-003',
+  predictionScenarios: 'HEUR-004',
+  // training structure
+  intensityDistribution: 'HEUR-010',
+  oneQualityPerWeek: 'HEUR-011',
+  longRunEasy: 'HEUR-012',
+  realRestDay: 'HEUR-013',
+  weeklyIncrement: 'HEUR-014',
+  longRunCeiling: 'HEUR-015',
+  taper: 'HEUR-020',
+  rebaseline: 'HEUR-022',
+  // load and recovery
+  sessionRpe: 'HEUR-030',
+  subjectiveTrends: 'HEUR-031',
+  strengthDosing: 'HEUR-040',
+  sameDayOrdering: 'HEUR-041',
+  // engine-local heuristics
+  classification: 'HEUR-101',
+  paceRanges: 'HEUR-102',
+  phases: 'HEUR-103',
+  // preferences
+  weeklyTemplate: 'PREF-001',
+  longRunWeekday: 'PREF-001',
+  gymSessions: 'PREF-001',
+  muscleFrequency: 'PREF-001',
+  runDays: 'PREF-001',
+  lockedPreserved: 'PREF-002',
+  pastImmutable: 'PREF-002',
+  volumeOrientation: 'PREF-020',
+} as const;
+
+const RULE_LIST: RuleDescriptor[] = [
+  { id: 'SAFE-001', category: 'safety', title: 'Pain / red-flag stop rule', basis: 'Prudence (D) + research definition of persistence (B). Not a diagnosis or validated triage.' },
+  { id: 'SAFE-002', category: 'safety', title: 'Session-distance spike alert (>10 % vs longest run in last 30 days)', basis: 'Single large observational cohort (B). Alert, not a prohibition; not universal.' },
+  { id: 'SAFE-003', category: 'safety', title: 'ACWR is not used as an injury predictor', basis: 'Governance: 7/28-day figures are descriptive trends only.' },
+  { id: 'SAFE-004', category: 'safety', title: 'No consecutive hard days; spacing after high intensity', basis: 'Recovery-time studies and practice (C).' },
+  { id: 'SAFE-005', category: 'safety', title: 'No max test or key quality right after heavy legs', basis: 'Narrative review and acute studies (C).' },
+  { id: 'SAFE-006', category: 'safety', title: 'No massive compensation of missed sessions', basis: 'Indirect (B) / practice (D).' },
+  { id: 'SAFE-007', category: 'safety', title: 'Missing-data handling (null, never 0; no penalty for skipped check-ins)', basis: 'Data-integrity design (D).' },
+  { id: 'SAFE-008', category: 'safety', title: 'Illness, heat illness and overdrinking: stop and return', basis: 'Consensus recognition principles (B/A−); return parameters are product defaults (D).' },
+  { id: 'SAFE-101', category: 'safety', title: 'Sessions respect availability windows, gym closures and durations (engine-local)', basis: 'Calendar feasibility.' },
+  { id: 'SAFE-102', category: 'safety', title: 'Race-week priority: nothing else on race day, no hard sessions or strength right before it (engine-local)', basis: 'Taper practice; complements HEUR-020.' },
+  { id: 'HEUR-001', category: 'heuristic', title: 'Riegel baseline prediction, k = 1.06 configurable', basis: 'Well calibrated up to half marathon (B); optimistic for many recreational runners at longer distances.' },
+  { id: 'HEUR-002', category: 'heuristic', title: 'Prediction source selection and extrapolation limits', basis: 'Calibration ≤ HM (B); specific limits are design choices (D).' },
+  { id: 'HEUR-003', category: 'heuristic', title: 'Prediction confidence = data-coverage criteria (not probability)', basis: 'Design (D).' },
+  { id: 'HEUR-004', category: 'heuristic', title: 'Prediction scenarios without probabilities', basis: 'k 1.05–1.08 across populations (C/D).' },
+  { id: 'HEUR-010', category: 'heuristic', title: '~80/15/5 pyramidal intensity distribution by time (hypothesis); ≥70 % low floor note', basis: 'Low intensity predominant (B); exact split weak.' },
+  { id: 'HEUR-011', category: 'heuristic', title: 'One main quality session per week by default', basis: 'Practice (C/D).' },
+  { id: 'HEUR-012', category: 'heuristic', title: 'Long run is easy by default', basis: 'Practice (C/D).' },
+  { id: 'HEUR-013', category: 'heuristic', title: 'Real rest; never delay rest to force a test', basis: 'Practice (C/D).' },
+  { id: 'HEUR-014', category: 'heuristic', title: 'Weekly volume change note (no universal 10 % rule)', basis: '10 %-rule RCT null (B); 30 % note (C).' },
+  { id: 'HEUR-015', category: 'heuristic', title: 'Long-run progression step: planning ceiling from completed runs', basis: 'Product scheduling choice inspired by the cohort reference category (D).' },
+  { id: 'HEUR-020', category: 'heuristic', title: 'Taper 10–14 days (allowed 7–21)', basis: 'Meta-analyses (A).' },
+  { id: 'HEUR-022', category: 'heuristic', title: 'Re-baseline after disruption of 7 days or more', basis: 'Detraining evidence (B/C); return percentages are D.' },
+  { id: 'HEUR-030', category: 'heuristic', title: 'Session-RPE internal load (duration × RPE, only when RPE present)', basis: 'B.' },
+  { id: 'HEUR-031', category: 'heuristic', title: 'Subjective trends, never diagnoses', basis: 'A−/C.' },
+  { id: 'HEUR-040', category: 'heuristic', title: 'Strength dosing for runners (no routine failure on legs; no injury-prevention claim)', basis: 'A/B.' },
+  { id: 'HEUR-041', category: 'heuristic', title: 'Same-day run and strength ordering (run first)', basis: 'A/C.' },
+  { id: 'HEUR-101', category: 'heuristic', title: 'Activity classification thresholds (pace vs threshold, HR vs observed max, RPE) (engine-local)', basis: 'Heuristic; asks the user only when material.' },
+  { id: 'HEUR-102', category: 'heuristic', title: 'Revisable pace/RPE ranges from best recent efforts (engine-local)', basis: 'No age-formula HR zones; observed HRmax is not true HRmax.' },
+  { id: 'HEUR-103', category: 'heuristic', title: 'Phases computed backwards from race date (engine-local)', basis: 'Periodisation practice.' },
+  { id: 'PREF-001', category: 'preference', title: 'Weekly template (long-run day, quality day, strength split, running days)', basis: 'User preference.' },
+  { id: 'PREF-002', category: 'preference', title: 'Locked sessions and change acceptance; the past is never rewritten', basis: 'UX governance.' },
+  { id: 'PREF-020', category: 'preference', title: 'Eventual weekly volume orientation range (never forces a spike)', basis: 'Anchor only (C).' },
+];
+
+/** Default rule parameters, v0.2.0. Everything here is configurable; none of it is clinically validated. */
+export const DEFAULT_RULES: RulesConfig = {
+  version: RULES_VERSION,
+  timezone: DEFAULT_TIMEZONE,
+  fitness: {
+    plausibility: {
+      minRunPaceSPerKm: 150,
+      maxRunPaceSPerKm: 900,
+      minHrBpm: 30,
+      maxHrBpm: 230,
+      longPauseRatio: 0.2,
+    },
+    classification: {
+      trailGainMPerKm: 40,
+      hikeTrailGainMPerKm: 60,
+      hardRpeMin: 7,
+      testRpeMin: 9,
+      qualityPaceFactorMax: 1.06,
+      easyPaceFactorMin: 1.18,
+      qualityHrFractionMin: 0.88,
+      easyHrFractionMax: 0.8,
+      longRunMinMin: 75,
+      longRunShareOfLongest: 0.9,
+      materialWindowDays: 28,
+      confirmBelowConfidence: 0.6,
+    },
+    zones: {
+      bestEffortWindowDays: 90,
+      thresholdEffortSeconds: 3600,
+      easyFactor: { min: 1.2, max: 1.4 },
+      steadyFactor: { min: 1.08, max: 1.18 },
+      thresholdFactor: { min: 0.98, max: 1.04 },
+      intervalFactor: { min: 0.97, max: 1.02 },
+      hmFactor: { min: 0.99, max: 1.03 },
+      rpe: {
+        easy: { min: 2, max: 4 },
+        steady: { min: 5, max: 6 },
+        threshold: { min: 6, max: 7 },
+        hm: { min: 6, max: 7 },
+        interval: { min: 8, max: 9 },
+        test: { min: 9, max: 10 },
+      },
+    },
+  },
+  prediction: {
+    riegelK: 1.06,
+    kLow: 1.05,
+    kHigh: 1.08,
+    kRange: { min: 1.01, max: 1.15 },
+    maxAgeDays: 120,
+    recencyHalfLifeDays: 42,
+    minSourceDistanceM: 3000,
+    maxDistanceRatio: 4.5,
+    qualityWeights: { max_test: 1, controlled: 0.6, estimate: 0.3 },
+    dayToDayVariationPct: 0,
+    measuredDistanceTolerancePct: 0.02,
+    disagreementPct: 3,
+    confidence: {
+      highMaxAgeDays: 60,
+      highMaxRatio: 2.2,
+      highWeeksWithData: 6,
+      highLongRunPct: 75,
+      mediumMaxAgeDays: 120,
+      mediumWeeksWithData: 4,
+    },
+    intermediateDistancesM: [5000, 10000],
+  },
+  load: {
+    hardRpeMin: 7,
+    sessionSpike: { windowDays: 30, thresholdPct: 10, bandUpperPct: [30, 100], staleRefDays: 21 },
+    starterMaxSessionM: 5000,
+    checkInLookbackDays: 7,
+    pain: {
+      redFlagSymptoms: ['chest_pain', 'fainting', 'collapse', 'confusion', 'seizure', 'unusual_breathlessness', 'palpitations', 'dizziness'],
+      acutePainNrs: 4,
+      stopReviewHours: 48,
+      returnTestRunMin: 20,
+      returnMaxPainNrs: 2,
+      returnPainFreeRuns: 3,
+      persistentDays: 5,
+      persistentSessions: 3,
+      emergencyNumber: '112',
+    },
+    illness: { illnessSymptomFreeHours: 24, illnessReturnDays: 3, illnessReturnDurationPct: 50, hotTempC: 25 },
+    data: { minCoverage: 0.5, gapDays: 7 },
+    poorRecoveryFatigueMin: 4,
+    poorRecoveryLegFatigueMin: 4,
+    poorRecoverySleepHoursMax: 5,
+    poorRecoveryNoHardDays: 2,
+    cautionVolumeFactor: 0.8,
+  },
+  training: {
+    horizonDays: 14,
+    weeklyGrowthTargetPct: 0.1,
+    return: { disruptionDays: 7, returnWeekPct: 70, noQualityDays: 7, minKnownWeeks: 2, sparseStartRunsPerWeek: 3, sparseStartRunMin: 30 },
+    spacing: { minHoursBetweenHard: 36, minHoursAfterHighIntensity: 48 },
+    longRun: { stepPct: 10 },
+    starterWeeklyM: 9000,
+    minRunM: 2000,
+    minRunMinutes: 15,
+    maxLongRunMinutes: 150,
+    longRunShare: { threeRuns: 0.4, fourRuns: 0.34 },
+    easyVsLongMaxShare: 0.8,
+    fallbackEasyPaceSPerKm: 400,
+    fallbackPaceRatios: { easy: 1, steady: 0.88, hm: 0.82, threshold: 0.79, interval: 0.73, test: 0.72 },
+    phases: { taperMinDays: 10, taperMaxDays: 14, specificDays: 28, aerobicDays: 35 },
+    taper: {
+      longTaperWeeklyM: 40000,
+      midTaperWeeklyM: 25000,
+      earlyFactor: 0.75,
+      finalWeekFactor: 0.5,
+      longRunShareOfLongest: 0.7,
+    },
+    postRace: { restDays: 2, volumeFactor: 0.4 },
+    quality: { perWeek: 1, minWeeklyM: 15000, minRunsIn28d: 6, maxNonLowShare: 0.25 },
+    intensityTarget: { low: 0.8, moderate: 0.15, high: 0.05 },
+    tests: { intervalDays: 42, distanceM: 5000, recoveryDays: 2 },
+    runDays: { toleranceRunsIn28dPerDay: 3.5 },
+    strength: {
+      defaultMinutes: 60,
+      minMinutes: 30,
+      maxDoublesPerWeek: 2,
+      noStrengthDaysBeforeRace: 2,
+      noLegsDaysBeforeRace: 7,
+      keyAfterHeavyLegsHours: 48,
+      legMinRir: 2,
+      controlledLegRir: 3,
+      sameDayMinGapHours: 3,
+    },
+    raceWeek: { noHardDaysBeforeRace: 3, restDaysBeforeRace: 1, noTestDaysBeforeRace: 7 },
+  },
+  validator: {
+    weeklyNotePct: 0.3,
+    intensityLowShareMin: 0.7,
+    maxWeeklyVolumeVsPlanned: 1,
+    distanceToleranceM: 50,
+    maxQualityPerWeek: 1,
+  },
+  rules: RULE_LIST,
+};
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function merge<T>(base: T, patch: unknown): T {
+  if (!isPlainObject(base) || !isPlainObject(patch)) return (patch === undefined ? base : patch) as T;
+  const out: Record<string, unknown> = { ...base };
+  for (const key of Object.keys(patch)) {
+    const p = patch[key];
+    if (p === undefined) continue;
+    out[key] = merge((base as Record<string, unknown>)[key], p);
+  }
+  return out as T;
+}
+
+/** Joint validation of settings the catalog declares inconsistent. Returns the list of problems. */
+export function validateRules(rules: RulesConfig): string[] {
+  const out: string[] = [];
+  const p = rules.prediction;
+  for (const [name, k] of [['riegelK', p.riegelK], ['kLow', p.kLow], ['kHigh', p.kHigh]] as const) {
+    if (!(k >= p.kRange.min && k <= p.kRange.max)) out.push(`${name} ${k} outside ${p.kRange.min}–${p.kRange.max}`);
+  }
+  if (!(p.kLow <= p.riegelK && p.riegelK <= p.kHigh)) out.push('kLow ≤ riegelK ≤ kHigh must hold');
+  if (p.confidence.mediumMaxAgeDays > p.maxAgeDays) out.push('confidence.mediumMaxAgeDays must be ≤ maxAgeDays');
+  const sp = rules.load.sessionSpike;
+  if (!(sp.bandUpperPct[0] > sp.thresholdPct)) out.push('sessionSpike.bandUpperPct[0] must be > thresholdPct');
+  if (!(sp.bandUpperPct[1] > sp.bandUpperPct[0])) out.push('sessionSpike.bandUpperPct must be ascending');
+  const sc = rules.training.spacing;
+  if (sc.minHoursAfterHighIntensity < sc.minHoursBetweenHard) out.push('spacing.minHoursAfterHighIntensity must be ≥ minHoursBetweenHard');
+  const t = rules.training.phases;
+  if (t.taperMinDays > t.taperMaxDays) out.push('phases.taperMinDays must be ≤ taperMaxDays');
+  return out;
+}
+
+/**
+ * Returns a new rules object with `patch` deep-merged over `base` (arrays replaced).
+ * Throws when the result fails joint validation (e.g. kLow > riegelK).
+ */
+export function mergeRules(patch: DeepPartial<RulesConfig>, base: RulesConfig = DEFAULT_RULES): RulesConfig {
+  const merged = merge(base, patch);
+  const problems = validateRules(merged);
+  if (problems.length > 0) throw new Error(`Invalid rules config: ${problems.join('; ')}`);
+  return merged;
+}
