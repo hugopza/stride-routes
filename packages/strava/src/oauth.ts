@@ -9,6 +9,7 @@ import { parseRateLimitHeaders, parseRetryAfter } from "./rate-limits.ts";
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const REFRESH_WINDOW_MS = 5 * 60 * 1000;
+const TOKEN_WRITE_ATTEMPTS = 3;
 const READ_SCOPE = "activity:read";
 const PRIVATE_SCOPE = "activity:read_all";
 
@@ -188,6 +189,13 @@ export async function refreshToken(config: OAuthConfig, currentRefreshToken: str
 }
 
 export interface LockedTokenStore {
+  /**
+   * Serialize refreshes for this connection across workers. Keep the lock across write retries.
+   * Replace must be idempotent and resolve only after the whole pair and expiry are durably
+   * stored. It must support another attempt after a failed or unacknowledged write.
+   * Handle reauthorization_required under the lock by marking the connection needs_reauth
+   * before propagating the error. See the README for recovery if the store is unavailable.
+   */
   withLockedTokens(
     userId: string,
     run: (current: StravaTokens, replace: (next: StravaTokens) => Promise<void>) => Promise<StravaTokens>,
@@ -201,11 +209,30 @@ export function refreshStoredTokens(
   options: { nowMs?: number; signal?: AbortSignal } = {},
 ): Promise<StravaTokens> {
   return store.withLockedTokens(userId, async (current, replace) => {
+    if (options.signal?.aborted) throw new StravaError("aborted");
     const nowMs = options.nowMs ?? Date.now();
     if (current.expiresAt * 1000 - nowMs >= REFRESH_WINDOW_MS) return current;
-    const next = await refreshToken(config, current.refreshToken, options.signal);
-    await replace(next);
-    return next;
+
+    // Let an in-flight rotation receive and persist its result even if the caller cancels.
+    let next: StravaTokens;
+    try {
+      next = await refreshToken(config, current.refreshToken);
+    } catch (error) {
+      if (error instanceof StravaError && (error.code === "network" || error.code === "invalid_response")) {
+        throw new StravaError("reauthorization_required");
+      }
+      throw error;
+    }
+
+    for (let attempt = 0; attempt < TOKEN_WRITE_ATTEMPTS; attempt++) {
+      try {
+        await replace(next);
+        return next;
+      } catch {
+        // The same pair can be written again even if the previous write committed.
+      }
+    }
+    throw new StravaError("reauthorization_required");
   });
 }
 

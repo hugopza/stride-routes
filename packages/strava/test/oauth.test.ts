@@ -155,6 +155,61 @@ describe("OAuth refresh and revocation", () => {
     expect(current.refreshToken).toBe(newRefreshCredential);
   });
 
+  it("retries persistence of the same pair under the lock after an in-flight cancellation", async () => {
+    const { fetch, config } = setupFetch();
+    const controller = new AbortController();
+    fetch.mockImplementationOnce(async (_url, init) => {
+      controller.abort();
+      expect(init.signal).toBeNull();
+      return Response.json(tokenJson);
+    });
+    const current = { accessToken, refreshToken: refreshCredential, expiresAt: nowMs / 1000 };
+    const next = { accessToken, refreshToken: newRefreshCredential, expiresAt: tokenJson.expires_at };
+    const replace = vi.fn<(tokens: StravaTokens) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("synthetic write failure"))
+      .mockResolvedValueOnce(undefined);
+    const store: LockedTokenStore = {
+      withLockedTokens: async (_userId, run) => {
+        const result = await run(current, replace);
+        expect(replace.mock.calls).toEqual([[next], [next]]);
+        return result;
+      },
+    };
+
+    await expect(refreshStoredTokens(config, store, "user-A", { nowMs, signal: controller.signal })).resolves.toEqual(next);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("signals reauthorization if all persistence attempts fail without returning the pair", async () => {
+    const { fetch, config } = setupFetch();
+    const current = { accessToken, refreshToken: refreshCredential, expiresAt: nowMs / 1000 };
+    const replace = vi.fn<(tokens: StravaTokens) => Promise<void>>()
+      .mockRejectedValue(new Error(newRefreshCredential));
+    const store: LockedTokenStore = { withLockedTokens: (_userId, run) => run(current, replace) };
+
+    const result = refreshStoredTokens(config, store, "user-A", { nowMs });
+    await expect(result).rejects.toMatchObject({ code: "reauthorization_required" });
+    await expect(result).rejects.not.toThrow(newRefreshCredential);
+    expect(replace).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("honors preflight cancellation and signals reauthorization for a lost refresh response", async () => {
+    const { fetch, config } = setupFetch();
+    fetch.mockRejectedValueOnce(new Error("synthetic connection loss"));
+    const current = { accessToken, refreshToken: refreshCredential, expiresAt: nowMs / 1000 };
+    const replace = vi.fn();
+    const store: LockedTokenStore = { withLockedTokens: (_userId, run) => run(current, replace) };
+
+    await expect(refreshStoredTokens(config, store, "user-A", { nowMs, signal: AbortSignal.abort() }))
+      .rejects.toMatchObject({ code: "aborted" });
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(refreshStoredTokens(config, store, "user-A", { nowMs }))
+      .rejects.toMatchObject({ code: "reauthorization_required" });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(replace).not.toHaveBeenCalled();
+  });
+
   it("deauthorizes using Basic auth and a form body, accepting an empty success", async () => {
     const fetch = vi.fn<StravaFetch>().mockResolvedValue(new Response(null, { status: 200 }));
     await expect(revokeToken({ clientId, clientSecret, fetch }, refreshCredential)).resolves.toBeUndefined();

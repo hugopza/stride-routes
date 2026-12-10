@@ -130,6 +130,32 @@ describe('manual CSV', () => {
   });
 });
 
+describe('sport and heart rate validation', () => {
+  const csv = 'date,distance_km,duration\n2026-04-04,10,50:00';
+  const gpx = segmentedGpx.replace('<type>Running</type>', '');
+  const tcx = activityTcx.replace('Sport="Running"', 'Sport="Unfamiliar"');
+
+  it('keeps unspecified or unrecognized sports unknown and accepts an explicit sport', () => {
+    expect(parseGpx(gpx).sportType).toBe('unknown');
+    expect(parseTcx(tcx)[0]?.sportType).toBe('unknown');
+    expect(parseCsv(csv).activities[0]?.sportType).toBe('unknown');
+    expect(parseGpx(gpx, { sportType: 'ride' }).sportType).toBe('ride');
+    expect(parseGpx(segmentedGpx, { sportType: 'ride' }).sportType).toBe('run');
+    expect(parseTcx(tcx, { sportType: 'ride' })[0]?.sportType).toBe('ride');
+    expect(parseCsv(csv, { sportType: 'ride' }).activities[0]?.sportType).toBe('ride');
+  });
+
+  it('rejects excessive CSV heart rates and ignores excessive track and lap readings', () => {
+    const result = parseCsv('date,distance_km,duration,avg_hr\n2026-04-04,10,50:00,250\n2026-04-05,10,50:00,900');
+    expect(result.activities[0]?.avgHr).toBe(250);
+    expect(result.errors).toMatchObject([{ row: 3, field: 'avg_hr' }]);
+    expect(parseGpx(gpx.replace(/<gar:hr>\d+/g, '<gar:hr>255'))).toMatchObject({ avgHr: null, maxHr: null });
+    const invalidHrTcx = tcx.replace(/<Value>\d+/g, '<Value>900')
+      .replace('</AverageHeartRateBpm>', '</AverageHeartRateBpm><MaximumHeartRateBpm><Value>255</Value></MaximumHeartRateBpm>');
+    expect(parseTcx(invalidHrTcx)[0]).toMatchObject({ avgHr: null, maxHr: null });
+  });
+});
+
 describe('deduplication', () => {
   const incoming = {
     source: 'file', externalId: 'original', sportType: 'run',
@@ -154,6 +180,46 @@ describe('deduplication', () => {
       { ...close, startTime: null, distanceM: null },
     ]);
     expect(matches).toEqual([{ incoming, existing: close, reason: 'time-distance-sport' }]);
+  });
+
+  it.each([
+    ['Run', 'run'], ['TrailRun', 'trail_run'], ['Ride', 'ride'], ['MountainBikeRide', 'ride'],
+    ['Walk', 'walk'], ['Hike', 'hike'], ['Swim', 'swim'], ['WeightTraining', 'strength'],
+  ] as const)('matches Strava %s to file sport %s', (providerSport, fileSport) => {
+    const file = { ...incoming, sportType: fileSport };
+    const provider = { ...close, source: 'strava', sportType: providerSport };
+    expect(findDuplicates([file], [provider])).toEqual([{ incoming: file, existing: provider, reason: 'time-distance-sport' }]);
+  });
+
+  it('compares a date-only row in its own timezone in either import order', () => {
+    const gpx = parseGpx(segmentedGpx.replaceAll('2026-04-04T08:', '2026-04-03T22:'), { timezone: 'UTC' });
+    const [row] = parseCsv('date,distance_km,duration\n2026-04-04,1.334,11:00', { sportType: 'run' }).activities;
+    expect(row).toMatchObject({ startTimePrecision: 'date', timezone: 'Europe/Madrid' });
+    expect(findDuplicates([row!], [gpx])).toEqual([{ incoming: row, existing: gpx, reason: 'date-distance-sport' }]);
+    expect(findDuplicates([gpx], [row!])).toEqual([{ incoming: gpx, existing: row, reason: 'date-distance-sport' }]);
+    expect(findDuplicates([row!], [
+      { ...gpx, startTime: '2026-04-03T21:59:59Z' },
+      { ...gpx, sportType: 'ride' },
+      { ...gpx, distanceM: 2000 },
+    ])).toEqual([]);
+  });
+
+  it.each([
+    ['2026-04-04', 'date-distance'],
+    ['2026-04-04T08:00:00Z', 'time-distance'],
+  ] as const)('flags edited CSV notes for %s without an exact ID match', (date, reason) => {
+    const header = 'date,distance_km,duration,notes\n';
+    const [saved] = parseCsv(`${header}${date},10,50:00,Original note`).activities;
+    const [edited] = parseCsv(`${header}${date},10,50:00,Updated note`).activities;
+    expect(edited!.externalId).not.toBe(saved!.externalId);
+    expect(findDuplicates([edited!], [saved!])).toEqual([{ incoming: edited, existing: saved, reason }]);
+    const legacy = { startTime: saved!.startTime, distanceM: saved!.distanceM, sportType: 'run' };
+    expect(findDuplicates([edited!], [legacy])).toEqual([{ incoming: edited, existing: legacy, reason }]);
+  });
+
+  it('flags an unclassified date-only CSV row against a timed run', () => {
+    const [row] = parseCsv('date,distance_km,duration\n2026-04-04,1,11:00').activities;
+    expect(findDuplicates([row!], [close])).toEqual([{ incoming: row, existing: close, reason: 'date-distance' }]);
   });
 });
 

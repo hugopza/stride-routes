@@ -1,4 +1,4 @@
-import { assertInputSize, average, contentHash, dateContext, maximum, numeric, parseDate, sportFromText, trackRules } from './shared.js';
+import { assertInputSize, average, contentHash, dateContext, heartRate, maximum, numeric, parseDate, sportFromText, trackRules } from './shared.js';
 import { measureTrack, sumKnown } from './track.js';
 import type { TrackPoint } from './track.js';
 import type { ActivityLap, NormalizedActivityInput, TrackImportOptions } from './types.js';
@@ -25,7 +25,7 @@ export function parseTcx(xml: string, options: TrackImportOptions = {}): Normali
           distance: numeric(value(point, 'DistanceMeters'), 0),
           time: parseDate(value(point, 'Time'), formatter),
           elevation: numeric(value(point, 'AltitudeMeters'), -Infinity),
-          hr: numeric(value(child(point, 'HeartRateBpm'), 'Value'), 1),
+          hr: heartRate(value(child(point, 'HeartRateBpm'), 'Value')),
           cadence: numeric(value(point, 'Cadence'), 0),
         };
       }),
@@ -44,8 +44,8 @@ export function parseTcx(xml: string, options: TrackImportOptions = {}): Normali
         distanceM: numeric(value(lap, 'DistanceMeters'), 0) ?? measured.distanceM,
         movingTimeS: timer ?? measured.movingTimeS,
         elapsedTimeS: pointSpan === null ? timer : Math.max(pointSpan, timer ?? pointSpan),
-        avgHr: numeric(value(child(lap, 'AverageHeartRateBpm'), 'Value'), 1) ?? measured.avgHr,
-        maxHr: maximum([numeric(value(child(lap, 'MaximumHeartRateBpm'), 'Value'), 1), measured.maxHr]
+        avgHr: heartRate(value(child(lap, 'AverageHeartRateBpm'), 'Value')) ?? measured.avgHr,
+        maxHr: maximum([heartRate(value(child(lap, 'MaximumHeartRateBpm'), 'Value')), measured.maxHr]
           .filter(hr => hr !== null)),
       };
     });
@@ -65,8 +65,9 @@ export function parseTcx(xml: string, options: TrackImportOptions = {}): Normali
       source: 'file',
       externalId: activities.length === 1 ? fileHash : `${fileHash}:${index + 1}`,
       startTime: start === null ? null : new Date(start).toISOString(),
+      startTimePrecision: start === null ? null : 'instant',
       timezone,
-      sportType: sportFromText(activity.attributes.get('Sport')) ?? options.sportType ?? 'run',
+      sportType: sportFromText(activity.attributes.get('Sport')) ?? options.sportType ?? 'unknown',
       distanceM: sumKnown(laps.map(lap => lap.distanceM)),
       movingTimeS: sumKnown(laps.map(lap => lap.movingTimeS)),
       elapsedTimeS: span === null ? summedElapsed : Math.max(span, summedElapsed ?? span),

@@ -118,7 +118,7 @@ export function createStravaClient(config: StravaClientConfig): StravaClient {
       if (!Array.isArray(body)) throw new StravaError("invalid_response");
       return {
         activities: body.map(mapActivity),
-        nextPage: body.length > 0 ? page + 1 : null,
+        nextPage: body.length < per_page ? null : page + 1,
         rateLimits,
       };
     },

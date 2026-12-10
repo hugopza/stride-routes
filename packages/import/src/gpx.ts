@@ -1,4 +1,4 @@
-import { assertInputSize, contentHash, dateContext, numeric, parseDate, sportFromText, trackRules } from './shared.js';
+import { assertInputSize, contentHash, dateContext, heartRate, numeric, parseDate, sportFromText, trackRules } from './shared.js';
 import { kilometreSplits, measureTrack } from './track.js';
 import type { TrackPoint } from './track.js';
 import type { NormalizedActivityInput, TrackImportOptions } from './types.js';
@@ -30,7 +30,7 @@ export function parseGpx(xml: string, options: TrackImportOptions = {}): Normali
         position: { lat, lon },
         time: parseDate(value(point, 'time'), formatter),
         elevation: numeric(value(point, 'ele'), -Infinity),
-        hr: numeric(value(extension, 'hr'), 1),
+        hr: heartRate(value(extension, 'hr')),
         cadence: numeric(value(extension, 'cad'), 0),
       };
     }),
@@ -46,8 +46,9 @@ export function parseGpx(xml: string, options: TrackImportOptions = {}): Normali
     source: 'file',
     externalId: contentHash(xml),
     startTime: start === null ? null : new Date(start).toISOString(),
+    startTimePrecision: start === null ? null : 'instant',
     timezone,
-    sportType: sports.size > 1 ? 'other' : [...sports][0] ?? options.sportType ?? 'run',
+    sportType: sports.size > 1 ? 'other' : [...sports][0] ?? options.sportType ?? 'unknown',
     laps: kilometreSplits(splitEdges, metrics.distanceM, rules.maxKilometreSplits),
     rpe: null,
     notes: null,

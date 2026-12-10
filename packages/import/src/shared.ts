@@ -3,6 +3,8 @@ import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { DEFAULT_IMPORT_RULES } from './types.js';
 import type { ImportOptions, SportType, TrackImportOptions } from './types.js';
 
+export const DEFAULT_TIMEZONE = 'Europe/Madrid';
+
 export function contentHash(content: string): string {
   return bytesToHex(sha256(utf8ToBytes(content)));
 }
@@ -13,15 +15,20 @@ export function numeric(value: string | undefined, min: number, max = Infinity):
   return Number.isFinite(parsed) && parsed >= min && parsed <= max ? parsed : null;
 }
 
-export function sportFromText(text: string | undefined): SportType | undefined {
-  switch (text?.trim().toLowerCase().replace(/[-_ ]+/g, ' ')) {
-    case 'run': case 'running': case 'cursa': return 'run';
-    case 'trailrunning': case 'trailrun': case 'trail running': case 'trail run': return 'trail_run';
-    case 'bike': case 'biking': case 'cycle': case 'cycling': case 'ride': case 'road cycling': case 'mountain biking': return 'ride';
+export function heartRate(value: string | undefined): number | null {
+  return numeric(value, 1, DEFAULT_IMPORT_RULES.maxHeartRateBpm);
+}
+
+export function sportFromText(text: string | null | undefined): SportType | undefined {
+  switch (text?.toLowerCase().replace(/[-_\s]+/g, '')) {
+    case 'run': case 'running': case 'cursa': case 'virtualrun': return 'run';
+    case 'trailrunning': case 'trailrun': return 'trail_run';
+    case 'bike': case 'biking': case 'cycle': case 'cycling': case 'ride': case 'roadcycling': case 'mountainbiking':
+    case 'mountainbikeride': case 'gravelride': case 'virtualride': case 'ebikeride': case 'emountainbikeride': return 'ride';
     case 'walk': case 'walking': case 'caminada': return 'walk';
     case 'hike': case 'hiking': case 'senderisme': return 'hike';
     case 'swim': case 'swimming': return 'swim';
-    case 'strength': case 'strength training': return 'strength';
+    case 'strength': case 'strengthtraining': case 'weighttraining': return 'strength';
     case 'other': return 'other';
     default: return undefined;
   }
@@ -57,7 +64,7 @@ export function assertInputSize(content: string, options: ImportOptions): void {
 }
 
 export function dateContext(options: ImportOptions) {
-  const timezone = options.timezone ?? 'Europe/Madrid';
+  const timezone = options.timezone ?? DEFAULT_TIMEZONE;
   const formatter = new Intl.DateTimeFormat('en-GB', {
     timeZone: timezone,
     timeZoneName: 'longOffset',

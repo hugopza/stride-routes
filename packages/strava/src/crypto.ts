@@ -12,9 +12,11 @@ export interface TokenCipherConfig {
   keys: Readonly<Record<string, Uint8Array>>;
 }
 
+export type TokenKind = "access" | "refresh";
+
 export interface TokenCipher {
-  encryptToken(token: string, userId: string): string;
-  decryptToken(envelope: string, userId: string): string;
+  encryptToken(token: string, userId: string, kind: TokenKind): string;
+  decryptToken(envelope: string, userId: string, kind: TokenKind): string;
 }
 
 function decodeBase64Url(value: string | undefined, byteLength?: number): Buffer {
@@ -26,8 +28,9 @@ function decodeBase64Url(value: string | undefined, byteLength?: number): Buffer
   return bytes;
 }
 
-function associatedData(userId: string, keyId: string): Buffer {
-  return Buffer.from(JSON.stringify([userId, keyId]), "utf8");
+function associatedData(userId: string, keyId: string, kind: TokenKind): Buffer {
+  if (kind !== "access" && kind !== "refresh") throw new StravaError("invalid_input");
+  return Buffer.from(JSON.stringify([userId, keyId, "strava", kind]), "utf8");
 }
 
 export function createTokenCipher({ activeKeyId, keys }: TokenCipherConfig): TokenCipher {
@@ -42,16 +45,16 @@ export function createTokenCipher({ activeKeyId, keys }: TokenCipherConfig): Tok
   if (!activeKey) throw new StravaError("invalid_key");
 
   return {
-    encryptToken(token, userId) {
+    encryptToken(token, userId, kind) {
       if (!nonEmptyString(token) || !nonEmptyString(userId)) throw new StravaError("invalid_input");
       const nonce = randomBytes(NONCE_BYTES);
       const cipher = createCipheriv("aes-256-gcm", activeKey, nonce, { authTagLength: TAG_BYTES });
-      cipher.setAAD(associatedData(userId, activeKeyId));
+      cipher.setAAD(associatedData(userId, activeKeyId, kind));
       const ciphertext = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
       return [activeKeyId, nonce.toString("base64url"), cipher.getAuthTag().toString("base64url"),
         ciphertext.toString("base64url")].join(":");
     },
-    decryptToken(envelope, userId) {
+    decryptToken(envelope, userId, kind) {
       if (!nonEmptyString(userId)) throw new StravaError("invalid_input");
       const [id, encodedNonce, encodedTag, encodedCiphertext, ...extra] = envelope.split(":");
       const key = id === undefined ? undefined : keyring.get(id);
@@ -59,9 +62,10 @@ export function createTokenCipher({ activeKeyId, keys }: TokenCipherConfig): Tok
       const nonce = decodeBase64Url(encodedNonce, NONCE_BYTES);
       const tag = decodeBase64Url(encodedTag, TAG_BYTES);
       const ciphertext = decodeBase64Url(encodedCiphertext);
+      const aad = associatedData(userId, id, kind);
       try {
         const decipher = createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: TAG_BYTES });
-        decipher.setAAD(associatedData(userId, id));
+        decipher.setAAD(aad);
         decipher.setAuthTag(tag);
         return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
       } catch {

@@ -6,6 +6,7 @@ const messages = {
   missing_scope: "Strava activity:read scope is required",
   network: "Strava request failed",
   aborted: "Strava request was aborted",
+  reauthorization_required: "Strava token rotation could not be confirmed; reconnect Strava",
   invalid_webhook: "Invalid Strava webhook",
   owner_mismatch: "Strava activity ownership could not be verified",
   invalid_key: "Invalid Strava token encryption key configuration",

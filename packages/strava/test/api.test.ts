@@ -4,18 +4,29 @@ import type { StravaFetch } from "../src/index.ts";
 import { accessToken, activityJson } from "./fixtures.ts";
 
 describe("Strava activity reads", () => {
-  it("uses the requested epoch bounds and page size, and continues after short pages", async () => {
+  it("uses the requested epoch bounds and stops after a short page", async () => {
     const fetch = vi.fn<StravaFetch>()
-      .mockResolvedValueOnce(Response.json([activityJson], { headers: { "X-RateLimit-Usage": "1, 5" } }))
+      .mockResolvedValueOnce(Response.json([activityJson], { headers: { "X-RateLimit-Usage": "1, 5" } }));
+    const client = createStravaClient({ fetch });
+    const page = await client.listActivities(accessToken, { after: 0, before: 12, page: 2, per_page: 50 });
+    expect(page.activities).toMatchObject([{ source: "strava", externalId: "501" }]);
+    expect(page.nextPage).toBeNull();
+    expect(page.rateLimits.overall.usage).toEqual({ fifteenMinute: 1, daily: 5 });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      "https://www.strava.com/api/v3/athlete/activities?page=2&per_page=50&after=0&before=12",
+      expect.objectContaining({ method: "GET", headers: { Authorization: `Bearer ${accessToken}` }, cache: "no-store" }),
+    );
+  });
+
+  it("continues after a full page and stops on an empty page", async () => {
+    const fetch = vi.fn<StravaFetch>()
+      .mockResolvedValueOnce(Response.json([activityJson]))
       .mockResolvedValueOnce(Response.json([]));
     const client = createStravaClient({ fetch });
-    const first = await client.listActivities(accessToken, { after: 0, before: 12, page: 2, per_page: 50 });
-    expect(first.activities).toMatchObject([{ source: "strava", externalId: "501" }]);
-    expect(first.nextPage).toBe(3);
-    expect(first.rateLimits.overall.usage).toEqual({ fifteenMinute: 1, daily: 5 });
-    expect(fetch).toHaveBeenNthCalledWith(1, "https://www.strava.com/api/v3/athlete/activities?page=2&per_page=50&after=0&before=12",
-      expect.objectContaining({ method: "GET", headers: { Authorization: `Bearer ${accessToken}` }, cache: "no-store" }));
-    await expect(client.listActivities(accessToken, { page: 3 })).resolves.toMatchObject({ activities: [], nextPage: null });
+    await expect(client.listActivities(accessToken, { per_page: 1 })).resolves.toMatchObject({ nextPage: 2 });
+    await expect(client.listActivities(accessToken, { page: 2, per_page: 1 })).resolves.toMatchObject({
+      activities: [], nextPage: null,
+    });
   });
 
   it("fetches a detailed activity by 64-bit ID and checks the response identity", async () => {

@@ -1,4 +1,5 @@
 import { contentHash, dateContext, inputLimit, numeric, parseDate } from './shared.js';
+import { DEFAULT_IMPORT_RULES } from './types.js';
 import type { ImportOptions, NormalizedActivityInput } from './types.js';
 
 const REQUIRED = ['date', 'distance_km', 'duration'] as const;
@@ -132,27 +133,29 @@ export function parseCsv(csv: string, options: ImportOptions = {}): CsvImportRes
       continue;
     }
     const get = (field: Column) => cells[indices.get(field) ?? -1]?.trim() ?? '';
-    const date = parseDate(get('date'), formatter, true);
+    const dateText = get('date');
+    const date = parseDate(dateText, formatter, true);
     const distanceKm = decimal(get('distance_km'), 0, Number.MAX_SAFE_INTEGER / 1000);
     const elapsedTimeS = duration(get('duration'));
-    const avgHr = decimal(get('avg_hr'), 1);
+    const avgHr = decimal(get('avg_hr'), 1, DEFAULT_IMPORT_RULES.maxHeartRateBpm);
     const rpe = parseRpe(get('rpe'));
     const notes = get('notes') || null;
     const previousErrorCount = errors.length;
     if (date === null) errors.push({ row, field: 'date', message: 'Expected a valid ISO date or unambiguous ISO timestamp' });
     if (distanceKm === null) errors.push({ row, field: 'distance_km', message: 'Expected a nonnegative distance in kilometres' });
     if (elapsedTimeS === null) errors.push({ row, field: 'duration', message: 'Expected a positive duration in h:mm:ss or mm:ss' });
-    if (get('avg_hr') && avgHr === null) errors.push({ row, field: 'avg_hr', message: 'Expected a positive heart rate in bpm' });
+    if (get('avg_hr') && avgHr === null) errors.push({ row, field: 'avg_hr', message: `Expected heart rate from 1 to ${DEFAULT_IMPORT_RULES.maxHeartRateBpm} bpm` });
     if (get('rpe') && rpe === null) errors.push({ row, field: 'rpe', message: 'Expected an RPE from 1 to 10 or an ordered range' });
     if (errors.length !== previousErrorCount || date === null || distanceKm === null || elapsedTimeS === null) continue;
 
     const startTime = new Date(date).toISOString();
-    const sportType = options.sportType ?? 'run';
+    const sportType = options.sportType ?? 'unknown';
     const distanceM = distanceKm * 1000;
     activities.push({
       source: 'file',
       externalId: contentHash(JSON.stringify(['csv', startTime, sportType, distanceM, elapsedTimeS, avgHr, rpe, notes])),
       startTime,
+      startTimePrecision: dateText.length === 10 ? 'date' : 'instant',
       timezone,
       sportType,
       distanceM,
