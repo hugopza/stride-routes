@@ -7,6 +7,7 @@ import type { PlanItem, PlanItemStatus, SessionType } from "@/lib/types";
 import { formatDuration, formatKm, formatPace } from "@/lib/format";
 
 export const TYPE_STYLE: Record<SessionType, string> = {
+  race: "bg-primary text-primary-foreground",
   easy: "bg-sky-100 text-sky-950 dark:bg-sky-950 dark:text-sky-100",
   recovery: "bg-sky-50 text-sky-900 dark:bg-sky-900/40 dark:text-sky-100",
   long: "bg-violet-100 text-violet-950 dark:bg-violet-950 dark:text-violet-100",
@@ -38,10 +39,19 @@ export function StatusBadge({ status }: { status: PlanItemStatus }) {
   );
 }
 
+export function SafetyBadge({ item }: { item: PlanItem }) {
+  if (!item.blockedBySafety) return null;
+  return (
+    <Badge variant="outline" className="border-destructive/40 text-destructive" data-testid="blocked-by-safety">
+      {t.plan.blocked}
+    </Badge>
+  );
+}
+
 export function sessionTargets(item: PlanItem): string {
   const parts: string[] = [];
   if (item.targetDistanceM != null) parts.push(formatKm(item.targetDistanceM));
-  if (item.targetDurationSec != null && item.targetDistanceM == null) parts.push(formatDuration(item.targetDurationSec));
+  if (item.targetDurationSec != null && (item.targetDistanceM == null || item.type === "gym")) parts.push(formatDuration(item.targetDurationSec));
   if (item.paceMinSecPerKm != null && item.paceMaxSecPerKm != null)
     parts.push(`${formatPace(item.paceMinSecPerKm).replace(" /km", "")}–${formatPace(item.paceMaxSecPerKm)}`);
   return parts.join(" · ");
@@ -53,8 +63,9 @@ export function SessionSummary({ item, showReason = false }: { item: PlanItem; s
       <div className="flex flex-wrap items-center gap-2">
         <TypeBadge type={item.type} />
         <StatusBadge status={item.status} />
+        <SafetyBadge item={item} />
       </div>
-      <p className={cn("text-base font-semibold", item.status === "skipped" && "line-through opacity-70")}>{item.title}</p>
+      <p className={cn("text-base font-semibold", (item.status === "skipped" || item.blockedBySafety) && "line-through opacity-70")}>{item.title}</p>
       {sessionTargets(item) && <p className="text-sm tabular text-muted-foreground">{sessionTargets(item)}</p>}
       {showReason && <p className="text-sm text-muted-foreground">{item.reason}</p>}
     </div>

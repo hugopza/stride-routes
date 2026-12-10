@@ -1,41 +1,30 @@
 import { describe, expect, it } from "vitest";
-import { adaptationIssues, planIssues } from "./plan-safety";
-import { previewMove } from "./engine";
-import type { Availability, PlanItem, SessionType, Weekday } from "./types";
+import type { ValidationResult, Violation } from "@stride/core";
+import { canApply, previewChecks, violationText } from "./plan-safety";
 
-const allAvail: Availability = Array.from({ length: 7 }, (_, i) => ({ weekday: i as Weekday, available: true, maxMinutes: null, gym: false }));
-const item = (date: string, type: SessionType): PlanItem => ({
-  id: `pi_${date}`, date, type, title: type, targetDistanceM: type === "rest" ? null : 8000, targetDurationSec: null,
-  paceMinSecPerKm: null, paceMaxSecPerKm: null, description: "", reason: "r", phase: "build", status: "planned", key: type !== "easy",
+const v = (over: Partial<Violation> = {}): Violation => ({
+  ruleId: "SAFE-004", severity: "error", category: "safety", date: "2027-01-14", itemIds: ["x"], message: "Dues sessions exigents seguides.", explanation: "Cal separació.", ...over,
 });
-// Week 2027-01-04 (Mon) … 2027-01-10 (Sun): Mon tempo, Sun long
-const week = [
-  item("2027-01-04", "tempo"), item("2027-01-05", "rest"), item("2027-01-06", "easy"), item("2027-01-07", "rest"),
-  item("2027-01-08", "easy"), item("2027-01-09", "rest"), item("2027-01-10", "long"),
-];
+const result = (over: Partial<ValidationResult> = {}): ValidationResult => ({
+  ok: true, violations: [], errors: [], warnings: [], infos: [], blockedBySafety: [], rulesVersion: "0.2.0", ...over,
+});
 
-describe("plan safety", () => {
-  it("regression: moving Monday tempo to Saturday (before Sunday long) is flagged", () => {
-    const p = previewMove(week, "pi_2027-01-04", "2027-01-09");
-    const issues = adaptationIssues(week, p.items, allAvail, "2027-01-04");
-    expect(issues.map((i) => i.code)).toContain("consecutive_hard");
+describe("plan safety (delegated to core validatePlan)", () => {
+  it("introduced errors block apply; warnings never do", () => {
+    expect(canApply(previewChecks(result({ warnings: [v({ severity: "warning" })] }), []), true)).toBe(true);
+    expect(canApply(previewChecks(result({ errors: [v()] }), [v()]), true)).toBe(false);
   });
 
-  it("flags a session moved onto an unavailable day", () => {
-    const avail = allAvail.map((a) => (a.weekday === 5 ? { ...a, available: false } : a)); // Saturday off
-    const moved = week.map((i) => (i.date === "2027-01-08" ? { ...i, date: "2027-01-09" } : i.date === "2027-01-09" ? { ...i, date: "2027-01-08" } : i));
-    expect(planIssues(moved, avail).map((i) => i.code)).toContain("unavailable_day");
+  it("pre-existing errors (not introduced by the change) do not block it", () => {
+    expect(canApply(previewChecks(result({ ok: false, errors: [v()] }), []), true)).toBe(true);
   });
 
-  it("flags lost rest days and changes to past days", () => {
-    const noRest = week.map((i) => (i.date === "2027-01-05" ? { ...i, type: "easy" as const } : i));
-    expect(adaptationIssues(week, noRest, allAvail, "2027-01-04").map((i) => i.code)).toContain("rest_lost");
-    const pastEdit = week.map((i) => (i.date === "2027-01-04" ? { ...i, status: "skipped" as const } : i));
-    expect(adaptationIssues(week, pastEdit, allAvail, "2027-01-06").map((i) => i.code)).toContain("past_change");
+  it("items blocked by safety can never be accepted; empty changes cannot be applied", () => {
+    expect(canApply(previewChecks(result({ blockedBySafety: ["2027-01-14:run"] }), []), true)).toBe(false);
+    expect(canApply(previewChecks(result(), []), false)).toBe(false);
   });
 
-  it("accepts a safe swap (easy ↔ easy)", () => {
-    const p = previewMove(week, "pi_2027-01-06", "2027-01-08");
-    expect(adaptationIssues(week, p.items, allAvail, "2027-01-04")).toEqual([]);
+  it("explains a violation with core's Catalan text", () => {
+    expect(violationText(v())).toBe("Dues sessions exigents seguides. Cal separació.");
   });
 });

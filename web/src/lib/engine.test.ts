@@ -1,223 +1,235 @@
 import { describe, expect, it } from "vitest";
 import {
   HALF_MARATHON_M,
-  dataCoverage,
-  generatePlan,
-  predictRace,
-  previewCantDo,
-  previewMove,
-  previewSoften,
-  riegel,
-  splitTable,
-  weeklyVolume,
+  computeEngineState,
+  coverageRows,
+  createInitialPlan,
   gpsAdjustedPace,
-  type PlanInput,
+  previewAdaptation,
+  refreshPlan,
+  restrictionLifted,
+  riegel,
+  snapshotIfChanged,
+  splitTable,
+  weekDoneDistanceM,
+  weeklyVolume,
+  type EngineInputs,
 } from "./engine";
-import type { Activity, Availability, Weekday } from "./types";
-import { addDays, weekdayOf } from "./time";
-import { prng } from "./demo/seed";
+import { seedDemo } from "./demo/seed";
+import type { CheckIn, PlanVersion } from "./types";
+import { addDays } from "./time";
 
-const run = (date: string, km: number, sec: number, extra: Partial<Activity> = {}): Activity => ({
-  id: `a_${date}_${km}`, provenance: "demo", externalId: `d-${date}-${km}`, startLocal: `${date}T08:00`,
-  distanceM: km * 1000, movingTimeSec: sec, elapsedTimeSec: null, avgHr: null, rpeMin: null, rpeMax: null,
-  notes: null, sport: "run", createdAt: `${date}T09:00:00Z`, ...extra,
+const TODAY = "2027-01-13"; // Wednesday
+const NOW = "2027-01-13T10:00:00.000Z";
+
+function inputs(over: Partial<EngineInputs> = {}): EngineInputs {
+  const db = seedDemo(TODAY, NOW);
+  return {
+    today: TODAY,
+    nowIso: NOW,
+    timezone: "Europe/Madrid",
+    race: db.race,
+    availability: db.availability,
+    preferences: db.preferences,
+    activities: db.activities,
+    checkins: db.checkins,
+    ...over,
+  };
+}
+
+const ci = (date: string, over: Partial<CheckIn>): CheckIn => ({
+  id: `ci_${date}_${Math.random().toString(36).slice(2, 7)}`, date, kind: "pre", feeling: null, reasons: [], pain: false,
+  painNote: null, rpe: null, activityId: null, createdAt: `${date}T07:00:00Z`, ...over,
 });
 
-const allAvailable: Availability = Array.from({ length: 7 }, (_, i) => ({ weekday: i as Weekday, available: true, maxMinutes: null, gym: false }));
+/** Persisted-version stand-in (what a repository returns). */
+function asVersion(next: ReturnType<typeof createInitialPlan>["next"], version = 1, basedOnId: string | null = null): PlanVersion {
+  return { id: next.core.id, version, createdAt: next.core.createdAt, engineVersion: "test", revertedAt: null, basedOnId, ...next };
+}
 
-describe("riegel / predictRace", () => {
-  it("matches the Riegel formula", () => {
-    // 10 km in 45:00 → HM = 2700 × 2.10975^1.06 ≈ 5957 s (1:39:17)
+describe("riegel / Race Center (web-only helpers)", () => {
+  it("delegates Riegel to core", () => {
     expect(Math.round(riegel(10000, 2700, HALF_MARATHON_M))).toBe(5957);
   });
-
-  it("returns null without usable data (absence ≠ 0)", () => {
-    expect(predictRace([], HALF_MARATHON_M, "2027-01-31")).toBeNull();
-    expect(predictRace([run("2027-01-20", 2, 600)], HALF_MARATHON_M, "2027-01-31")).toBeNull(); // too short
-    expect(predictRace([run("2026-10-01", 10, 2700)], HALF_MARATHON_M, "2027-01-31")).toBeNull(); // too old
-    expect(predictRace([run("2027-01-20", 10, 2700, { movingTimeSec: null })], HALF_MARATHON_M, "2027-01-31")).toBeNull();
-  });
-
-  it("produces a range around the estimate whose width shrinks with more data", () => {
-    const one = predictRace([run("2027-01-20", 10, 2700)], HALF_MARATHON_M, "2027-01-31")!;
-    const three = predictRace(
-      [run("2027-01-10", 12, 3300), run("2027-01-17", 10, 2700), run("2027-01-24", 15, 4200)],
-      HALF_MARATHON_M,
-      "2027-01-31",
-    )!;
-    expect(one.lowSec).toBeLessThan(one.estimateSec);
-    expect(one.highSec).toBeGreaterThan(one.estimateSec);
-    expect(three.highSec - three.lowSec).toBeLessThan(one.highSec - one.lowSec);
-    expect(one.confidence).toBe("low");
-    expect(three.confidence).toBe("high");
-  });
-});
-
-describe("splitTable", () => {
   it.each(["even", "negative"] as const)("%s splits sum exactly to the goal", (s) => {
     const rows = splitTable(5399, HALF_MARATHON_M, s);
     expect(rows).toHaveLength(22);
     expect(rows.at(-1)!.cumulativeSec).toBe(5399);
     expect(rows.reduce((sum, r) => sum + r.splitSec, 0)).toBe(5399);
-    expect(rows.at(-1)!.km).toBeCloseTo(21.098, 3);
   });
-
-  it("negative split runs the second half faster", () => {
-    const rows = splitTable(6000, HALF_MARATHON_M, "negative");
-    expect(rows[19].paceSecPerKm).toBeLessThan(rows[1].paceSecPerKm);
-    const even = splitTable(6000, HALF_MARATHON_M, "even");
-    expect(new Set(even.slice(0, 20).map((r) => r.paceSecPerKm)).size).toBeLessThanOrEqual(2); // rounding only
-  });
-
   it("GPS-adjusted watch pace is slightly faster than the official pace", () => {
-    const official = 5399 / (HALF_MARATHON_M / 1000);
-    expect(gpsAdjustedPace(5399, HALF_MARATHON_M)).toBeLessThan(official);
+    expect(gpsAdjustedPace(5399, HALF_MARATHON_M)).toBeLessThan(5399 / (HALF_MARATHON_M / 1000));
   });
 });
 
-describe("weeklyVolume / coverage", () => {
-  it("marks weeks before the first record as null, and later empty weeks as 0", () => {
-    const weeks = weeklyVolume([run("2027-01-18", 10, 3000)], "2027-02-03", 4);
-    expect(weeks.map((w) => w.distanceKm)).toEqual([null, 10, 0, 0]);
+describe("missing data is never 0", () => {
+  it("weeks without runs are null ('sense dades'), not 0 km", () => {
+    const weeks = weeklyVolume(inputs().activities.filter((a) => a.startLocal < "2026-12-28"), TODAY, 4);
+    expect(weeks.at(-1)!.distanceKm).toBeNull();
+    expect(weeks.at(-2)!.distanceKm).toBeNull();
+    expect(weeks.every((w) => w.distanceKm !== 0)).toBe(true);
   });
-  it("reports null percentages when there are no activities", () => {
-    expect(dataCoverage([], [], "2027-01-31")).toEqual({ activities: 0, withHrPct: null, withRpePct: null, checkinDays14: 0 });
+  it("this week's done distance is null when nothing is logged", () => {
+    expect(weekDoneDistanceM([], TODAY)).toBeNull();
+  });
+  it("coverage is reported per metric with core labels", () => {
+    const rows = coverageRows(computeEngineState(inputs()));
+    expect(rows.map((r) => r.key)).toEqual(["rpe7", "rpe28", "hr28", "checkins"]);
+    for (const r of rows) expect(r.coverage.label).toMatch(/\d+\/\d+|sense dades/);
+    const empty = coverageRows(computeEngineState(inputs({ activities: [], checkins: [] })));
+    expect(empty.find((r) => r.key === "rpe28")!.coverage.status).toBe("none");
   });
 });
 
-function planInput(over: Partial<PlanInput> = {}): PlanInput {
-  return {
-    today: "2027-01-04",
-    race: {
-      id: "r", name: "Cursa fictícia", startLocal: "2027-03-21T09:00", timezone: "Europe/Madrid",
-      distanceM: HALF_MARATHON_M, goalTimeSec: 6300, notes: null, isPrimary: true,
-    },
-    availability: allAvailable,
-    preferences: { longRunWeekday: 6, gymSessionsPerWeek: 1, runDaysPerWeek: 4, theme: "system" },
-    recentWeeklyM: 30000,
-    racePaceSecPerKm: 6300 / 21.0975,
-    ...over,
+describe("engine state (core classify / load / recovery / predict)", () => {
+  it("demo data: ok prediction with three scenarios and assumptions", () => {
+    const s = computeEngineState(inputs());
+    expect(s.recovery.status).toBe("ok");
+    expect(s.safetyKey).toBe("ok");
+    expect(s.prediction?.status).toBe("ok");
+    expect(s.prediction?.scenarios.map((x) => x.bound).sort()).toEqual(["expected", "faster", "slower"]);
+    expect(s.prediction?.scenarios.every((x) => x.assumptions.length > 0)).toBe(true);
+  });
+
+  it("no qualifying efforts → insufficient with intermediate targets, no time", () => {
+    const s = computeEngineState(inputs({ activities: [] }));
+    expect(s.prediction?.status).toBe("insufficient");
+    expect(s.prediction?.expectedTimeS).toBeNull();
+    expect(s.prediction?.intermediateTargets.length).toBeGreaterThan(0);
+    expect(s.load.weeklyAvgRunDistanceM).toBe(0);
+    expect(s.load.lastRunDate).toBeNull();
+  });
+
+  it("snapshots are immutable and only stored on material change", () => {
+    const s = computeEngineState(inputs());
+    const first = snapshotIfChanged(s, undefined, NOW)!;
+    expect(first.status).toBe("ok");
+    expect(Object.isFrozen(first.core)).toBe(true);
+    expect(first.lowSec! <= first.estimateSec! && first.estimateSec! <= first.highSec!).toBe(true);
+    expect(snapshotIfChanged(s, first, "2027-01-13T11:00:00.000Z")).toBeNull();
+    const insufficient = snapshotIfChanged(computeEngineState(inputs({ activities: [] })), first, NOW)!;
+    expect(insufficient).toMatchObject({ status: "insufficient", estimateSec: null, lowSec: null, highSec: null });
+  });
+});
+
+describe("safety hold flow", () => {
+  const raceSoon = () => {
+    const race = inputs().race!;
+    return { ...race, startLocal: `${addDays(TODAY, 9)}T09:00` };
   };
-}
 
-const HARD = new Set(["long", "tempo", "intervals"]);
+  it("illness → hold: every session suspended, race blocked, prediction on hold; symptom-free next day lifts it", () => {
+    const race = raceSoon();
+    const base = computeEngineState(inputs({ race }));
+    const v1 = asVersion(createInitialPlan(base, NOW).next);
+    expect(v1.items.some((i) => i.kind === "run")).toBe(true);
 
-describe("generatePlan", () => {
-  it("is deterministic and covers 14 days", () => {
-    const a = generatePlan(planInput());
-    const b = generatePlan(planInput());
-    expect(a).toEqual(b);
-    expect(a).toHaveLength(14);
-    expect(a[0].date).toBe("2027-01-04");
-    expect(a[13].date).toBe("2027-01-17");
+    const ill = computeEngineState(inputs({ race, checkins: [ci(TODAY, { illness: ["fever"] })] }));
+    expect(ill.recovery.hold).toMatchObject({ active: true, kind: "illness" });
+    expect(ill.prediction?.onHold).toBe(true);
+    const up = refreshPlan(ill, v1, [v1], "2027-01-13T12:00:00.000Z")!;
+    expect(up.next.source).toBe("auto");
+    const future = up.next.items.filter((i) => i.date >= TODAY);
+    expect(future.filter((i) => i.kind === "run" || i.kind === "strength")).toEqual([]);
+    expect(future.find((i) => i.kind === "race")?.blockedBySafety).toBe(true);
+    const v2 = asVersion(up.next, 2, v1.id);
+
+    // next day, attested symptom-free: hold lifted, future rebuilt (core replan alone would keep it all rest)
+    const d2 = addDays(TODAY, 1);
+    const ok = computeEngineState(inputs({ race, today: d2, nowIso: `${d2}T08:00:00.000Z`, checkins: [ci(TODAY, { illness: ["fever"] }), ci(d2, { symptomFree: true })] }));
+    expect(ok.recovery.hold.active).toBe(false);
+    expect(restrictionLifted(v2.safetyKey, ok.safetyKey)).toBe(true);
+    const up2 = refreshPlan(ok, v2, [v1, v2], `${d2}T08:00:00.000Z`)!;
+    expect(up2.next.items.some((i) => i.date >= d2 && i.kind === "run")).toBe(true);
+    expect(up2.next.items.find((i) => i.kind === "race")?.blockedBySafety).toBeFalsy();
+    expect(up2.validation.errors).toEqual([]);
   });
 
-  it("puts the long run on the preferred weekday and explains every session", () => {
-    const plan = generatePlan(planInput());
-    const longs = plan.filter((i) => i.type === "long");
-    expect(longs.length).toBe(2);
-    longs.forEach((l) => expect(weekdayOf(l.date)).toBe(6));
-    plan.forEach((i) => expect(i.reason.length).toBeGreaterThan(0));
+  it("red flag → hold until attested medical clearance", () => {
+    const s = computeEngineState(inputs({ checkins: [ci(TODAY, { symptoms: ["chest_pain"] })] }));
+    expect(s.recovery.hold).toMatchObject({ active: true, kind: "red_flag" });
+    expect(s.recovery.advice.some((a) => a.text.includes("112"))).toBe(true);
+    const cleared = computeEngineState(inputs({ checkins: [ci(TODAY, { symptoms: ["chest_pain"] }), ci(TODAY, { medicalClearance: true })] }));
+    expect(cleared.recovery.hold.active).toBe(false);
   });
 
-  it("caps the long run at the race distance and uses null paces without a pace reference", () => {
-    const plan = generatePlan(planInput({ recentWeeklyM: 200000, racePaceSecPerKm: null }));
-    plan.forEach((i) => {
-      if (i.targetDistanceM != null) expect(i.targetDistanceM).toBeLessThanOrEqual(HALF_MARATHON_M + 500);
-      expect(i.paceMinSecPerKm).toBeNull();
-    });
+  it("pain without a score suspends running (Tier S) until a pain-free walking re-check", () => {
+    const s = computeEngineState(inputs({ checkins: [ci(TODAY, { pain: true })] }));
+    expect(s.recovery.runningSuspended).toBe(true);
+    const v1 = asVersion(createInitialPlan(computeEngineState(inputs()), NOW).next);
+    const up = refreshPlan(s, v1, [v1], "2027-01-13T12:00:00.000Z")!;
+    expect(up.next.items.filter((i) => i.date >= TODAY && i.kind === "run")).toEqual([]);
   });
 
-  it("enters taper near the race and marks race day", () => {
-    const plan = generatePlan(planInput({ today: "2027-03-10" }));
-    expect(plan.find((i) => i.date === "2027-03-21")?.phase).toBe("race");
-    expect(plan.find((i) => i.date === "2027-03-15")?.phase).toBe("taper");
-  });
-
-  // Property test: random availability/preferences never break hard constraints.
-  it("property: respects availability, run-day cap and no consecutive hard days", () => {
-    const rnd = prng(42);
-    for (let c = 0; c < 300; c++) {
-      const availability: Availability = Array.from({ length: 7 }, (_, i) => ({
-        weekday: i as Weekday,
-        available: rnd() < 0.65,
-        maxMinutes: null,
-        gym: rnd() < 0.4,
-      }));
-      const prefs = {
-        longRunWeekday: Math.floor(rnd() * 7) as Weekday,
-        gymSessionsPerWeek: Math.floor(rnd() * 3),
-        runDaysPerWeek: 2 + Math.floor(rnd() * 5),
-        theme: "system" as const,
-      };
-      const today = addDays("2027-01-04", Math.floor(rnd() * 40));
-      const plan = generatePlan(planInput({ today, availability, preferences: prefs, recentWeeklyM: rnd() < 0.2 ? null : 10000 + rnd() * 50000 }));
-      expect(plan).toHaveLength(14);
-      for (const item of plan) {
-        const avail = availability[weekdayOf(item.date)].available;
-        if (!avail && item.phase !== "race") expect(item.type).toBe("rest");
-      }
-      for (let i = 1; i < plan.length; i++) {
-        const bothHard = HARD.has(plan[i].type) && HARD.has(plan[i - 1].type);
-        expect(bothHard, `consecutive hard days ${plan[i - 1].date}/${plan[i].date}`).toBe(false);
-      }
-      // weekly run-day cap (per ISO week)
-      const perWeek = new Map<string, number>();
-      for (const item of plan) {
-        if (item.type === "gym" || item.type === "rest") continue;
-        const k = addDays(item.date, -weekdayOf(item.date));
-        perWeek.set(k, (perWeek.get(k) ?? 0) + 1);
-      }
-      perWeek.forEach((n) => expect(n).toBeLessThanOrEqual(prefs.runDaysPerWeek));
-    }
+  it("heat symptoms: no exercise today", () => {
+    const s = computeEngineState(inputs({ checkins: [ci(TODAY, { heat: true })] }));
+    expect(s.recovery.noExerciseUntil).toBe(TODAY);
   });
 });
 
-describe("adaptations", () => {
-  const plan = generatePlan(planInput());
+describe("plan refresh and user adaptations (core replan + validatePlan)", () => {
+  const state = computeEngineState(inputs());
+  const v1 = asVersion(createInitialPlan(state, NOW).next);
 
-  it("'no puc' on a key session moves it to a safe day and skips the original", () => {
-    const key = plan.find((i) => i.type === "tempo" || i.type === "intervals")!;
-    const p = previewCantDo(plan, key.id, allAvailable);
-    expect(p.items.find((i) => i.id === key.id)?.status).toBe("skipped");
-    expect(p.changes.length).toBeGreaterThanOrEqual(2);
-    const moved = p.items.find((i) => i.status === "rescheduled");
-    if (moved) {
-      expect(moved.date > key.date).toBe(true);
-      const idx = p.items.findIndex((i) => i.id === moved.id);
-      expect(HARD.has(p.items[idx - 1]?.type ?? "rest") && p.items[idx - 1].status !== "skipped").toBe(false);
+  it("an up-to-date plan is left untouched", () => {
+    expect(refreshPlan(state, v1, [v1], NOW)).toBeNull();
+  });
+
+  it("rolls forward the next day and records missed sessions without compensating", () => {
+    const d2 = addDays(TODAY, 1);
+    const s2 = computeEngineState(inputs({ today: d2, nowIso: `${d2}T08:00:00.000Z` }));
+    const up = refreshPlan(s2, v1, [v1], `${d2}T08:00:00.000Z`)!;
+    expect(up.next.core.startDate).toBe(d2);
+    expect(up.next.core.parentId).toBe(v1.core!.id);
+    const todayRun = v1.core!.items.find((i) => i.date === TODAY && i.kind === "run");
+    if (todayRun) {
+      expect(up.next.core.events).toContainEqual(expect.objectContaining({ type: "missed", itemId: todayRun.id }));
+      expect(up.next.items.find((i) => i.id === todayRun.id)?.status).toBe("missed");
     }
+    // the past is carried verbatim
+    expect(up.next.core.items.filter((i) => i.date < d2)).toEqual(v1.core!.items.filter((i) => i.date < d2));
   });
 
-  it("'no puc' on an easy session simply skips it", () => {
-    const easy = plan.find((i) => i.type === "easy")!;
-    const p = previewCantDo(plan, easy.id, allAvailable);
-    expect(p.items.filter((i) => i.status !== "planned").map((i) => i.id)).toEqual([easy.id]);
+  it("'no puc' → preview: the session is removed, nothing compensated, validated by core", () => {
+    const run = v1.items.find((i) => i.kind === "run" && i.date >= TODAY)!;
+    const p = previewAdaptation(state, v1, [v1], { type: "cant_do", itemId: run.id }, NOW)!;
+    expect(p.diff.changes).toContainEqual(expect.objectContaining({ type: "removed", itemId: run.id }));
+    expect(p.issues).toEqual([]);
+    expect(p.next.source).toBe("user");
+    const before = v1.core!.items.filter((i) => i.kind === "run").reduce((s, i) => s + (i.distanceM ?? 0), 0);
+    const after = p.next.core.items.filter((i) => i.kind === "run").reduce((s, i) => s + (i.distanceM ?? 0), 0);
+    expect(after).toBeLessThan(before); // SAFE-006: missed volume is never added elsewhere
+    // preview is side-effect free
+    expect(v1.core!.items.some((i) => i.id === run.id)).toBe(true);
   });
 
-  it("softening reduces distance and drops quality paces", () => {
-    const key = plan.find((i) => i.type === "tempo" || i.type === "intervals")!;
-    const p = previewSoften(plan, key.id);
-    const s = p.items.find((i) => i.id === key.id)!;
-    expect(s.type).toBe("easy");
-    expect(s.status).toBe("modified");
-    expect(s.targetDistanceM!).toBeLessThan(key.targetDistanceM!);
+  it("'més suau' makes a hard run easy and shorter", () => {
+    const hard = v1.core!.items.find((i) => i.kind === "run" && i.isHard && i.date >= TODAY)!;
+    const p = previewAdaptation(state, v1, [v1], { type: "soften", itemId: hard.id }, NOW)!;
+    const after = p.next.core.items.find((i) => i.id === hard.id);
+    if (after) {
+      expect(after.isHard).toBe(false);
+      expect(after.distanceM!).toBeLessThan(hard.distanceM!);
+    }
+    expect(p.issues).toEqual([]);
   });
 
-  it("moving swaps two dates and keeps the plan sorted", () => {
-    const a = plan[1];
-    const b = plan[3];
-    const p = previewMove(plan, a.id, b.date);
-    expect(p.items.find((i) => i.id === a.id)?.date).toBe(b.date);
-    expect(p.items.find((i) => i.id === b.id)?.date).toBe(a.date);
-    expect(p.items.map((i) => i.date)).toEqual([...p.items.map((i) => i.date)].sort());
+  it("moving a hard session next to another hard one is blocked by the core validator", () => {
+    const hard = v1.core!.items.filter((i) => i.kind === "run" && i.isHard && i.date >= TODAY);
+    const results = hard.flatMap((h) =>
+      [-1, 1].map((k) => {
+        const other = hard.find((x) => x.id !== h.id)!;
+        const to = addDays(other.date, k);
+        return to >= TODAY && to !== h.date ? previewAdaptation(state, v1, [v1], { type: "move", itemId: h.id, toDate: to }, NOW) : null;
+      }),
+    );
+    const blocked = results.filter((r) => r && r.issues.length > 0);
+    expect(blocked.length).toBeGreaterThan(0);
+    expect(blocked.some((r) => r!.issues.some((v) => v.ruleId.startsWith("SAFE")))).toBe(true);
   });
 
-  it("never mutates the input plan (preview is side-effect free)", () => {
-    const snapshot = JSON.stringify(plan);
-    previewCantDo(plan, plan[2].id, allAvailable);
-    previewSoften(plan, plan[2].id);
-    previewMove(plan, plan[2].id, plan[5].date);
-    expect(JSON.stringify(plan)).toBe(snapshot);
+  it("no adaptation is offered for rest or past days", () => {
+    const rest = v1.items.find((i) => i.kind === "rest")!;
+    expect(previewAdaptation(state, v1, [v1], { type: "cant_do", itemId: rest.id }, NOW)).toBeNull();
   });
 });

@@ -4,7 +4,7 @@ import type {
   CheckIn,
   ExportBundle,
   NewActivityInput,
-  PlanItem,
+  NewPlanVersion,
   PlanItemStatus,
   PlanVersion,
   Preferences,
@@ -51,12 +51,15 @@ export interface StrideRepository {
 
   listPlanVersions(): Promise<PlanVersion[]>;
   getActivePlan(): Promise<PlanVersion | null>;
-  savePlanVersion(items: PlanItem[], reason: string): Promise<PlanVersion>;
+  /** Append a version (core `appendVersion`): it becomes current and the redo stack is cleared. */
+  savePlanVersion(version: NewPlanVersion): Promise<PlanVersion>;
   /**
-   * Undo the active version's change as a NEW version: past days (< today)
-   * and completed sessions are preserved; only today/future revert.
+   * Core `undo`: the parent becomes current again; nothing is deleted. Only for
+   * user changes that touch no past day (see plan-history). null = not allowed.
    */
-  undoLastPlanVersion(today: string): Promise<PlanVersion | null>;
+  undoPlanVersion(today: string): Promise<PlanVersion | null>;
+  /** Core `redo` of the most recently undone version (only with the same safety state). */
+  redoPlanVersion(today: string, safetyKey: string | null): Promise<PlanVersion | null>;
   setPlanItemStatus(itemId: string, status: PlanItemStatus): Promise<void>;
 
   listPredictions(): Promise<PredictionSnapshot[]>;

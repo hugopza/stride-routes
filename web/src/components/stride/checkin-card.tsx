@@ -1,13 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import type { Activity, CheckIn, Feeling, FeelingReason } from "@/lib/types";
+import type { Activity, CheckIn, Feeling, FeelingReason, IllnessSymptom, RedFlagSymptom } from "@/lib/types";
+import type { NewCheckIn } from "@/lib/repo/types";
 import { addDays } from "@/lib/time";
 import { formatKm } from "@/lib/format";
 import { useStride } from "./stride-provider";
@@ -21,22 +22,46 @@ const FEELING_STYLE: Record<Feeling, string> = {
 };
 
 const REASONS: FeelingReason[] = ["legs", "tired", "sleep", "niggle", "other"];
+const ILLNESS: IllnessSymptom[] = ["fever", "chills", "body_aches", "vomiting_diarrhoea", "chest_cough", "head_cold"];
+const RED_FLAGS: RedFlagSymptom[] = ["chest_pain", "fainting", "unusual_breathlessness", "palpitations", "dizziness", "confusion"];
+const PAIN_FLAGS = ["altersGait", "cannotBearWeight", "swelling", "numbness", "worsening"] as const;
+
+function Chip({ pressed, onClick, disabled, children, testId }: { pressed: boolean; onClick: () => void; disabled?: boolean; children: ReactNode; testId?: string }) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-pressed={pressed}
+      onClick={onClick}
+      data-testid={testId}
+      className={cn(
+        "min-h-11 rounded-full border px-4 text-sm font-medium transition active:scale-95 disabled:opacity-60",
+        pressed ? "border-foreground bg-foreground text-background" : "bg-background",
+      )}
+    >
+      {children}
+    </button>
+  );
+}
 
 /**
  * Pre-session check-in. One tap on a feeling saves it. For feelings 1–2 optional
- * reason chips appear (second tap). "Dolor" is always one tap away. Skippable,
- * no nagging, no streaks.
+ * reason chips appear (second tap). Safety inputs are one or two taps away:
+ * "Dolor" (1 tap, then optional intensity), "Malalt/a" (1 tap + symptom),
+ * "Calor" (1 tap), and red-flag symptoms behind "Símptomes d'alerta".
+ * Skippable, no nagging, no streaks.
  */
 export function CheckinCard() {
   const { data, repo, reload } = useStride();
   const [skipped, setSkipped] = useState(false);
   const [editing, setEditing] = useState(false);
   const [painNote, setPainNote] = useState("");
+  const [panel, setPanel] = useState<"none" | "ill" | "alert">("none");
   const [busy, setBusy] = useState(false);
   if (!data || skipped) return null;
 
   const today = data.today;
-  const current: CheckIn | undefined = [...data.checkins].reverse().find((c) => c.date === today && c.kind === "pre");
+  const current: CheckIn | undefined = [...data.checkins].reverse().find((c) => c.date === today && c.kind === "pre" && !isAttestation(c));
 
   async function run(fn: () => Promise<unknown>, message?: string) {
     setBusy(true);
@@ -51,11 +76,15 @@ export function CheckinCard() {
     }
   }
 
+  /** Update today's check-in, creating it when missing. */
+  const upsert = (patch: Partial<NewCheckIn>) =>
+    current
+      ? repo.updateCheckin(current.id, patch)
+      : repo.addCheckin({ date: today, kind: "pre", feeling: null, reasons: [], pain: false, painNote: null, rpe: null, activityId: null, ...patch });
+
   const pickFeeling = (feeling: Feeling) =>
     run(async () => {
-      if (current) await repo.updateCheckin(current.id, { feeling, reasons: feeling <= 2 ? current.reasons : [] });
-      else
-        await repo.addCheckin({ date: today, kind: "pre", feeling, reasons: [], pain: false, painNote: null, rpe: null, activityId: null });
+      await upsert(current ? { feeling, reasons: feeling <= 2 ? current.reasons : [] } : { feeling });
       setEditing(false);
     }, t.checkin.done);
 
@@ -65,17 +94,30 @@ export function CheckinCard() {
     return run(() => repo.updateCheckin(current.id, { reasons }));
   };
 
-  const markPain = () =>
-    run(async () => {
-      if (current) await repo.updateCheckin(current.id, { pain: true });
-      else
-        await repo.addCheckin({ date: today, kind: "pre", feeling: null, reasons: [], pain: true, painNote: null, rpe: null, activityId: null });
-    }, t.checkin.painSaved);
+  const markPain = () => run(() => upsert({ pain: true }), t.checkin.painSaved);
+  const savePainNote = () => current && run(() => repo.updateCheckin(current.id, { painNote: painNote.trim() || null }), t.app.saved);
+  const setPainDetail = (patch: NonNullable<CheckIn["painDetails"]>) =>
+    current && run(() => repo.updateCheckin(current.id, { painDetails: { ...(current.painDetails ?? {}), ...patch } }));
 
-  const savePainNote = () =>
-    current && run(() => repo.updateCheckin(current.id, { painNote: painNote.trim() || null }), t.app.saved);
+  const toggleIllness = (s: IllnessSymptom) => {
+    const list = current?.illness ?? [];
+    const next = list.includes(s) ? list.filter((x) => x !== s) : [...list, s];
+    return run(() => upsert({ illness: next }), next.length > list.length ? t.checkin.illSaved : undefined);
+  };
+  const toggleRedFlag = (s: RedFlagSymptom) => {
+    const list = current?.symptoms ?? [];
+    const next = list.includes(s) ? list.filter((x) => x !== s) : [...list, s];
+    return run(() => upsert({ symptoms: next }), next.length > list.length ? t.checkin.alertSaved : undefined);
+  };
+  const markHeat = () => run(() => upsert({ heat: true }), t.checkin.heatSaved);
 
   const showPicker = !current || current.feeling == null || editing;
+  const summary = [
+    current?.feeling != null ? t.checkin.options[current.feeling - 1] : null,
+    current?.pain ? t.checkin.pain : null,
+    current?.illness?.length ? t.checkin.ill : null,
+    current?.heat ? t.checkin.heat : null,
+  ].filter(Boolean);
 
   return (
     <Card aria-labelledby="checkin-title" data-testid="checkin-card">
@@ -118,10 +160,7 @@ export function CheckinCard() {
             ))}
           </div>
         ) : (
-          <p className="text-sm text-muted-foreground">
-            {current?.feeling != null && t.checkin.options[current.feeling - 1]}
-            {current?.pain && ` · ${t.checkin.pain}`}
-          </p>
+          <p className="text-sm text-muted-foreground">{summary.join(" · ")}</p>
         )}
 
         {current && current.feeling != null && current.feeling <= 2 && !editing && (
@@ -129,37 +168,66 @@ export function CheckinCard() {
             <p className="mb-2 text-sm text-muted-foreground">{t.checkin.reasonTitle}</p>
             <div className="flex flex-wrap gap-2">
               {REASONS.map((r) => (
-                <button
-                  key={r}
-                  type="button"
-                  disabled={busy}
-                  aria-pressed={current.reasons.includes(r)}
-                  onClick={() => void toggleReason(r)}
-                  className={cn(
-                    "min-h-11 rounded-full border px-4 text-sm font-medium transition active:scale-95",
-                    current.reasons.includes(r) ? "border-foreground bg-foreground text-background" : "bg-background",
-                  )}
-                >
+                <Chip key={r} disabled={busy} pressed={current.reasons.includes(r)} onClick={() => void toggleReason(r)}>
                   {t.checkin.reasons[r]}
-                </button>
+                </Chip>
               ))}
             </div>
           </div>
         )}
 
-        <div className="flex flex-col gap-2">
+        <div className="grid grid-cols-3 gap-2">
           <Button
             type="button"
             variant="destructive"
             size="lg"
-            className="min-h-11 w-full"
+            className="min-h-11"
             disabled={busy || current?.pain === true}
             aria-pressed={current?.pain === true}
             onClick={() => void markPain()}
           >
             {t.checkin.pain}
           </Button>
-          {current?.pain && (
+          <Button
+            type="button"
+            variant="outline"
+            size="lg"
+            className="min-h-11"
+            disabled={busy}
+            aria-pressed={panel === "ill" || !!current?.illness?.length}
+            aria-expanded={panel === "ill"}
+            onClick={() => setPanel(panel === "ill" ? "none" : "ill")}
+          >
+            {t.checkin.ill}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="lg"
+            className="min-h-11"
+            disabled={busy || current?.heat === true}
+            aria-pressed={current?.heat === true}
+            onClick={() => void markHeat()}
+          >
+            {t.checkin.heat}
+          </Button>
+        </div>
+
+        {panel === "ill" && (
+          <div>
+            <p className="mb-2 text-sm text-muted-foreground">{t.checkin.illTitle}</p>
+            <div className="flex flex-wrap gap-2" role="group" aria-label={t.checkin.illTitle}>
+              {ILLNESS.map((s) => (
+                <Chip key={s} disabled={busy} pressed={!!current?.illness?.includes(s)} onClick={() => void toggleIllness(s)}>
+                  {t.checkin.illness[s]}
+                </Chip>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {current?.pain && (
+          <div className="space-y-3">
             <div className="flex gap-2">
               <label className="sr-only" htmlFor="pain-note">
                 {t.checkin.painTitle}
@@ -176,11 +244,69 @@ export function CheckinCard() {
                 {t.app.save}
               </Button>
             </div>
+            <div>
+              <p className="mb-2 text-sm text-muted-foreground">{t.checkin.painSeverity}</p>
+              <div className="grid grid-cols-6 gap-1.5" role="group" aria-label={t.checkin.painSeverity}>
+                {Array.from({ length: 11 }, (_, n) => n).map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    disabled={busy}
+                    aria-pressed={current.painDetails?.severity === n}
+                    aria-label={`Dolor ${n}`}
+                    onClick={() => void setPainDetail({ severity: n })}
+                    className={cn(
+                      "min-h-11 rounded-lg border text-sm font-semibold tabular transition active:scale-95",
+                      current.painDetails?.severity === n ? "border-foreground bg-foreground text-background" : "bg-background",
+                    )}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {PAIN_FLAGS.map((f) => (
+                <Chip key={f} disabled={busy} pressed={current.painDetails?.[f] === true} onClick={() => void setPainDetail({ [f]: !current.painDetails?.[f] })}>
+                  {t.checkin.painFlags[f]}
+                </Chip>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="text-destructive"
+            aria-expanded={panel === "alert"}
+            onClick={() => setPanel(panel === "alert" ? "none" : "alert")}
+          >
+            {t.checkin.alert}
+          </Button>
+          {panel === "alert" && (
+            <div className="mt-2">
+              <p className="mb-2 text-sm text-muted-foreground">{t.checkin.redFlagsTitle}</p>
+              <div className="flex flex-wrap gap-2" role="group" aria-label={t.checkin.alert}>
+                {RED_FLAGS.map((s) => (
+                  <Chip key={s} disabled={busy} pressed={!!current?.symptoms?.includes(s)} onClick={() => void toggleRedFlag(s)}>
+                    {t.checkin.redFlags[s]}
+                  </Chip>
+                ))}
+              </div>
+            </div>
           )}
         </div>
       </CardContent>
     </Card>
   );
+}
+
+/** Attestation-only check-ins (clearance, symptom-free, re-checks) are kept separate from the daily check-in. */
+function isAttestation(c: CheckIn): boolean {
+  return (c.medicalClearance || c.symptomFree || c.walkingPainFree || c.painFreeRun) === true && c.feeling == null && !c.pain;
 }
 
 /** Activity from today/yesterday still missing an effort rating. */

@@ -13,7 +13,8 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PageTitle, WithData } from "@/components/stride/states";
-import { buildPlan, useStride, type StrideData } from "@/components/stride/stride-provider";
+import { engineFor, useStride, type StrideData } from "@/components/stride/stride-provider";
+import { rebuildPlan } from "@/lib/engine";
 import { clearPrivateCaches } from "@/lib/pwa/cache";
 import type { Availability, Preferences, Profile, Weekday } from "@/lib/types";
 
@@ -54,14 +55,9 @@ function Settings({ data }: { data: StrideData }) {
     await repo.saveAvailability(availability);
     await repo.savePreferences(prefs);
     // Re-plan so the calendar respects the new availability/preferences.
-    await repo.savePlanVersion(
-      [
-        // past days are history: never rewritten
-        ...(data.plan?.items ?? []).filter((i) => i.date < data.today),
-        ...buildPlan({ today: data.today, race: data.race, availability, preferences: prefs, activities: data.activities }),
-      ],
-      "Disponibilitat o preferències actualitzades",
-    );
+    // Past days are history: core keeps them verbatim; today/future are rebuilt.
+    const engine = engineFor({ ...data, availability, preferences: prefs });
+    await repo.savePlanVersion(rebuildPlan(engine, data.plan, data.history, new Date().toISOString(), "Disponibilitat o preferències actualitzades").next);
     setTheme(prefs.theme);
     await reload();
     toast.success(t.plan.applied);

@@ -2,6 +2,9 @@
 
 import Link from "next/link";
 import { ChevronRight, Flag } from "lucide-react";
+import { SafetyBanner } from "@/components/stride/safety-banner";
+import { PredictionCard } from "@/components/stride/prediction-card";
+import { weekDoneDistanceM } from "@/lib/engine";
 import { t } from "@/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
@@ -46,48 +49,24 @@ function Countdown({ data }: { data: StrideData }) {
   );
 }
 
-function Estimate({ data }: { data: StrideData }) {
-  const p = data.prediction;
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>{t.home.estimate}</CardTitle>
-      </CardHeader>
-      <CardContent>
-        {p ? (
-          <Link href="/rendiment" className="flex items-center justify-between gap-3">
-            <div>
-              <p className="text-2xl font-semibold tabular">{formatDuration(p.estimateSec)}</p>
-              <p className="text-sm text-muted-foreground tabular">
-                {t.performance.range} {formatDuration(p.lowSec)}–{formatDuration(p.highSec)} · {t.home.confidence[p.confidence]}
-              </p>
-            </div>
-            <ChevronRight className="size-5 text-muted-foreground" aria-hidden />
-          </Link>
-        ) : (
-          <p className="text-sm text-muted-foreground">{t.home.noEstimate}</p>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
 function TodayAndNext({ data }: { data: StrideData }) {
   const items = data.plan?.items ?? [];
-  const today = items.find((i) => i.date === data.today);
-  const next = items.find((i) => i.date > data.today && i.type !== "rest" && i.status !== "skipped");
+  const todays = items.filter((i) => i.date === data.today);
+  const next = items.find((i) => i.date > data.today && i.type !== "rest" && i.status !== "skipped" && !i.blockedBySafety);
   return (
     <div className="grid gap-3">
-      {today && (
+      {todays.length > 0 && (
         <Card>
           <CardHeader>
             <CardTitle>{t.home.today}</CardTitle>
           </CardHeader>
-          <CardContent>
-            <Link href={`/pla?dia=${today.date}`} className="flex items-center justify-between gap-3" data-testid="today-session">
-              <SessionSummary item={today} showReason />
-              <ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden />
-            </Link>
+          <CardContent className="space-y-3">
+            {todays.map((today) => (
+              <Link key={today.id} href={`/pla?dia=${today.date}`} className="flex items-center justify-between gap-3" data-testid="today-session">
+                <SessionSummary item={today} showReason />
+                <ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden />
+              </Link>
+            ))}
           </CardContent>
         </Card>
       )}
@@ -113,19 +92,21 @@ function TodayAndNext({ data }: { data: StrideData }) {
 function WeekProgress({ data }: { data: StrideData }) {
   const ws = weekStart(data.today);
   const we = addDays(ws, 6);
-  const planned = (data.plan?.items ?? [])
-    .filter((i) => i.date >= ws && i.date <= we && i.targetDistanceM != null && i.status !== "skipped")
-    .reduce((s, i) => s + (i.targetDistanceM ?? 0), 0);
-  const done = data.activities
-    .filter((a) => a.sport === "run" && a.distanceM != null && a.startLocal.slice(0, 10) >= ws && a.startLocal.slice(0, 10) <= we)
-    .reduce((s, a) => s + (a.distanceM ?? 0), 0);
-  const pct = planned > 0 ? Math.min(100, Math.round((done / planned) * 100)) : 0;
+  const plannedItems = (data.plan?.items ?? []).filter(
+    (i) => i.date >= ws && i.date <= we && i.targetDistanceM != null && i.status !== "skipped" && !i.blockedBySafety && i.type !== "race",
+  );
+  const planned = plannedItems.length ? plannedItems.reduce((s, i) => s + (i.targetDistanceM ?? 0), 0) : null;
+  // Nothing logged this week is unknown, never "0 km done".
+  const done = weekDoneDistanceM(data.activities, data.today);
+  const pct = planned != null && planned > 0 && done != null ? Math.min(100, Math.round((done / planned) * 100)) : 0;
   return (
     <Card size="sm">
       <CardContent className="space-y-2">
         <div className="flex items-baseline justify-between">
           <p className="font-medium">{t.home.weekProgress}</p>
-          <p className="text-sm tabular text-muted-foreground">{t.home.plannedVsDone(formatKm(done), formatKm(planned))}</p>
+          <p className="text-sm tabular text-muted-foreground" data-testid="week-progress">
+            {done == null ? t.home.noDataDone(planned == null ? t.performance.noDataWeek : formatKm(planned)) : t.home.plannedVsDone(formatKm(done), planned == null ? t.performance.noDataWeek : formatKm(planned))}
+          </p>
         </div>
         <Progress value={pct} aria-label={t.home.weekProgress} />
       </CardContent>
@@ -143,12 +124,13 @@ export default function HomePage() {
             {t.home.greeting}
             {data.profile?.displayName ? `, ${data.profile.displayName.split(" ")[0]}` : ""}
           </p>
+          <SafetyBanner />
           <Countdown data={data} />
           <CheckinCard />
           <RpeCard />
           <TodayAndNext data={data} />
           <WeekProgress data={data} />
-          <Estimate data={data} />
+          <PredictionCard data={data} compact />
         </div>
       )}
     </WithData>

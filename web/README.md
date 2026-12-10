@@ -52,7 +52,8 @@ Never put the service-role key, Strava secrets or encryption keys in `NEXT_PUBLI
 
 ## Supabase
 
-Schema: `supabase/migrations/0001_init.sql` — profiles, races, availability,
+Schema: `supabase/migrations/0001_init.sql` + `0002_core_integration.sql` (core plan
+versions, safety check-in fields, declared efforts, insufficient prediction snapshots) — profiles, races, availability,
 preferences, source_connections (encrypted-token placeholder columns, not
 readable/writable by client roles), activities (provenance `manual|strava|demo`,
 unique `(user_id, provenance, external_id)` for dedupe), activity_laps,
@@ -138,7 +139,9 @@ src/app/            routes: / (Avui), /pla, /activitats, /rendiment, /mes, /curs
 src/components/ui   shadcn/ui primitives
 src/components/stride  app components (provider, nav, check-in, charts…)
 src/i18n            ca.ts (source of truth), es.ts / en.ts (partial, fall back to ca)
-src/lib/engine.ts   engine adapter (delegates to @stride/core where APIs match)
+src/lib/engine.ts   engine adapter: orchestrates @stride/core (plan, replan, validate, predict, load, recovery)
+src/lib/core-mapping.ts  web ↔ core type mapping (all bridging assumptions documented there)
+src/lib/plan-history.ts  core undo/redo over persisted versions
 src/lib/repo/       StrideRepository interface + demo (localStorage) + Supabase impls
 src/lib/demo/seed.ts  synthetic demo data (fictional only)
 supabase/           migrations + RLS tests
@@ -147,9 +150,10 @@ e2e/                Playwright mobile specs
 
 ## Status / known gaps
 
-- Plan generation, adaptation and predictions currently use the adapter's
-  deterministic fallbacks; migrating to core `generatePlan` / `replan` / `predict`
-  / `validatePlan` needs a type mapping (see header of `src/lib/engine.ts`).
+- Plans, adaptations ("no puc", "més suau", "moure"), missed/extra events, safety holds,
+  predictions (immutable snapshots), load and data coverage come from `@stride/core`
+  0.2.0. Every preview is checked by core `validatePlan`. Core gaps and web workarounds:
+  `docs/reviews/integration-notes.md`.
 - Route favourites (saving a route and its start) are not implemented yet.
 - Strava is disabled ("pendent de verificació de política").
 - The Supabase repository is implemented but has not been exercised against a live project;

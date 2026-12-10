@@ -16,14 +16,10 @@ import type {
   Profile,
   Race,
 } from "@/lib/types";
-import { dateInTz, diffDays, DEFAULT_TZ } from "@/lib/time";
-import {
-  generatePlan,
-  predictRace,
-  recentWeeklyM,
-  toPredictionSnapshot,
-  type Prediction,
-} from "@/lib/engine";
+import { dateInTz, DEFAULT_TZ } from "@/lib/time";
+import { computeEngineState, lastChange, refreshPlan, snapshotIfChanged, type EngineState } from "@/lib/engine";
+import { planRedo, planUndo } from "@/lib/plan-history";
+import type { PlanDiff } from "@stride/core";
 
 export interface StrideData {
   today: ISODate;
@@ -34,9 +30,15 @@ export interface StrideData {
   activities: Activity[];
   checkins: CheckIn[];
   plan: PlanVersion | null;
+  /** All plan versions (history is never deleted). */
+  history: PlanVersion[];
   canUndo: boolean;
+  canRedo: boolean;
+  /** What the active version changed vs its parent (from today), when it was an automatic change made today. */
+  autoChange: { reason: string; diff: PlanDiff } | null;
   predictions: PredictionSnapshot[];
-  prediction: Prediction | null;
+  /** @stride/core state: classification, load, recovery (safety), fitness, prediction. */
+  engine: EngineState;
   lastSync: string | null;
   /** True when shown from the per-user offline cache. */
   fromCache?: boolean;
@@ -54,22 +56,22 @@ interface Ctx {
 
 const StrideContext = createContext<Ctx | null>(null);
 
-/** Build a fresh plan from current inputs (engine adapter). */
-export function buildPlan(d: Pick<StrideData, "today" | "race" | "availability" | "preferences" | "activities">) {
-  const goalPace = d.race?.goalTimeSec != null ? d.race.goalTimeSec / (d.race.distanceM / 1000) : null;
-  const predicted = d.race ? predictRace(d.activities, d.race.distanceM, d.today) : null;
-  return generatePlan({
+function currentDate(tz: string | undefined): ISODate {
+  return dateInTz(new Date(), tz ?? DEFAULT_TZ);
+}
+
+/** Inputs needed to (re)compute engine state for the current data. */
+export function engineFor(d: Pick<StrideData, "today" | "profile" | "race" | "availability" | "preferences" | "activities" | "checkins">): EngineState {
+  return computeEngineState({
     today: d.today,
+    nowIso: new Date().toISOString(),
+    timezone: d.profile?.timezone ?? DEFAULT_TZ,
     race: d.race,
     availability: d.availability,
     preferences: d.preferences,
-    recentWeeklyM: recentWeeklyM(d.activities, d.today),
-    racePaceSecPerKm: goalPace ?? (predicted && d.race ? predicted.estimateSec / (d.race.distanceM / 1000) : null),
+    activities: d.activities,
+    checkins: d.checkins,
   });
-}
-
-function currentDate(tz: string | undefined): ISODate {
-  return dateInTz(new Date(), tz ?? DEFAULT_TZ);
 }
 
 async function load(repo: StrideRepository): Promise<StrideData> {
@@ -83,26 +85,27 @@ async function load(repo: StrideRepository): Promise<StrideData> {
     repo.listPredictions(),
   ]);
   const today = currentDate(profile?.timezone);
-  let plan = await repo.getActivePlan();
+  const nowIso = new Date().toISOString();
+  const engine = engineFor({ today, profile, race, availability, preferences, activities, checkins });
 
-  // Keep the 14-day window current: regenerate when missing or a week stale.
-  const first = plan?.items[0]?.date;
-  if (!plan || !first || diffDays(first, today) >= 7) {
-    const fresh = buildPlan({ today, race, availability, preferences, activities });
-    // Past days of the previous plan are kept verbatim (history is never rewritten).
-    const past = plan ? plan.items.filter((i) => i.date < today) : [];
-    plan = await repo.savePlanVersion([...past, ...fresh], plan ? "Actualització automàtica de la finestra de 14 dies" : "Pla inicial");
+  let plan = await repo.getActivePlan();
+  let history = await repo.listPlanVersions();
+  // Rolling window, safety changes (applied without asking: safety wins), missed / extra sessions.
+  const update = refreshPlan(engine, plan, history, nowIso);
+  if (update) {
+    plan = await repo.savePlanVersion(update.next);
+    history = await repo.listPlanVersions();
   }
 
-  const prediction = race ? predictRace(activities, race.distanceM, today) : null;
+  // Immutable prediction snapshots: only on material change or periodically.
   let preds = predictions;
-  const lastPred = predictions.at(-1);
-  if (prediction && (!lastPred || diffDays(lastPred.createdAt.slice(0, 10), today) >= 7)) {
-    const snap = toPredictionSnapshot(prediction, `pred_${today}`, new Date().toISOString());
+  const snap = snapshotIfChanged(engine, predictions.at(-1), nowIso);
+  if (snap) {
     await repo.addPrediction(snap);
     preds = [...predictions, snap];
   }
 
+  const diff = plan?.source === "auto" && plan.createdAt.slice(0, 10) === nowIso.slice(0, 10) ? lastChange(plan, history, today) : null;
   return {
     today,
     profile,
@@ -112,9 +115,12 @@ async function load(repo: StrideRepository): Promise<StrideData> {
     activities,
     checkins,
     plan,
-    canUndo: plan?.basedOnId != null,
+    history,
+    canUndo: planUndo(history, today) != null,
+    canRedo: planRedo(history, today, engine.safetyKey) != null,
+    autoChange: plan && diff && diff.changes.length > 0 ? { reason: plan.reason, diff } : null,
     predictions: preds,
-    prediction,
+    engine,
     lastSync: await repo.getLastSync(),
   };
 }

@@ -1,7 +1,7 @@
 import type { AddActivityResult, NewCheckIn, StrideRepository } from "./types";
 import { STORAGE_PREFIX, type KeyValueStore } from "./storage";
 import { DEMO_USER_ID, seedDemo, type DemoDB } from "../demo/seed";
-import { composeUndo } from "../plan-history";
+import { activeVersion, carryStatuses, planRedo, planUndo, type HistoryMove } from "../plan-history";
 import { findDuplicate } from "../duplicates";
 import { ENGINE_VERSION } from "../engine";
 import { dateInTz } from "../time";
@@ -11,7 +11,7 @@ import type {
   CheckIn,
   ExportBundle,
   NewActivityInput,
-  PlanItem,
+  NewPlanVersion,
   PlanItemStatus,
   PlanVersion,
   Preferences,
@@ -21,6 +21,8 @@ import type {
 } from "../types";
 
 export const DEMO_KEY = `${STORAGE_PREFIX}demo:v1`;
+/** Bumped when the stored shape changes (2 = @stride/core plan versions and snapshots). */
+export const DEMO_SCHEMA = 2;
 
 function uid(prefix: string) {
   const rand =
@@ -50,7 +52,7 @@ export class DemoRepository implements StrideRepository {
     if (raw) {
       try {
         const db = JSON.parse(raw) as DemoDB;
-        if (db.schema === 1) return db;
+        if (db.schema === DEMO_SCHEMA) return db;
       } catch {
         /* fall through to reseed */
       }
@@ -118,6 +120,8 @@ export class DemoRepository implements StrideRepository {
       notes: input.notes,
       sport: input.sport ?? "run",
       createdAt: this.now().toISOString(),
+      maxHr: input.maxHr ?? null,
+      effort: input.effort ?? null,
     };
     this.write((d) => void d.activities.push(activity));
     return { status: "saved", activity: clone(activity) };
@@ -147,51 +151,52 @@ export class DemoRepository implements StrideRepository {
     return clone(this.read().planVersions);
   }
   async getActivePlan(): Promise<PlanVersion | null> {
-    const versions = this.read().planVersions.filter((v) => v.revertedAt == null);
-    return versions.length ? clone(versions[versions.length - 1]) : null;
+    const a = activeVersion(this.read().planVersions);
+    return a ? clone(a) : null;
   }
-  async savePlanVersion(items: PlanItem[], reason: string): Promise<PlanVersion> {
+  async savePlanVersion(input: NewPlanVersion): Promise<PlanVersion> {
     const db = this.read();
-    const activeNow = db.planVersions.filter((x) => x.revertedAt == null).at(-1);
+    const activeNow = activeVersion(db.planVersions);
     const v: PlanVersion = {
-      id: uid("plan"),
-      version: db.planVersions.length + 1,
+      id: input.core.id,
+      version: db.planVersions.reduce((m, x) => Math.max(m, x.version), 0) + 1,
       createdAt: this.now().toISOString(),
-      reason,
+      reason: input.reason,
       engineVersion: ENGINE_VERSION,
       revertedAt: null,
       basedOnId: activeNow?.id ?? null,
-      items: clone(items),
+      items: clone(input.items),
+      core: clone(input.core),
+      source: input.source,
+      safetyKey: input.safetyKey,
     };
+    // Same core id twice (e.g. a retried save) must not duplicate history.
+    if (db.planVersions.some((x) => x.id === v.id)) v.id = `${v.id}_${v.version}`;
     this.write((d) => void d.planVersions.push(v));
     return clone(v);
   }
-  async undoLastPlanVersion(today: string): Promise<PlanVersion | null> {
-    const db = this.read();
-    const current = db.planVersions.filter((v) => v.revertedAt == null).at(-1);
-    const target = current?.basedOnId ? db.planVersions.find((v) => v.id === current.basedOnId) : undefined;
-    if (!current || !target) return null; // nothing to undo (initial plan)
-    const undoVersion: PlanVersion = {
-      id: uid("plan"),
-      version: db.planVersions.length + 1,
-      createdAt: this.now().toISOString(),
-      reason: `Desfer: ${current.reason}`,
-      engineVersion: ENGINE_VERSION,
-      revertedAt: null,
-      // Next undo continues from where the restored version came from.
-      basedOnId: target.basedOnId ?? null,
-      items: composeUndo(current.items, target.items, today),
-    };
+  private move(m: HistoryMove | null, mark: "undo" | "redo"): PlanVersion | null {
+    if (!m) return null;
+    const at = this.now().toISOString();
     this.write((d) => {
-      const v = d.planVersions.find((x) => x.id === current.id);
-      if (v) v.revertedAt = this.now().toISOString(); // kept as history, never deleted
-      d.planVersions.push(undoVersion);
+      const from = d.planVersions.find((x) => x.id === m.from.id);
+      const to = d.planVersions.find((x) => x.id === m.to.id);
+      if (!from || !to) return;
+      if (mark === "undo") from.revertedAt = at; // kept as history, never deleted
+      else to.revertedAt = null;
+      to.items = carryStatuses(from.items, to.items);
     });
-    return clone(undoVersion);
+    return clone(activeVersion(this.read().planVersions));
+  }
+  async undoPlanVersion(today: string): Promise<PlanVersion | null> {
+    return this.move(planUndo(this.read().planVersions, today), "undo");
+  }
+  async redoPlanVersion(today: string, safetyKey: string | null): Promise<PlanVersion | null> {
+    return this.move(planRedo(this.read().planVersions, today, safetyKey), "redo");
   }
   async setPlanItemStatus(itemId: string, status: PlanItemStatus) {
     this.write((db) => {
-      const active = db.planVersions.filter((v) => v.revertedAt == null).at(-1);
+      const active = activeVersion(db.planVersions);
       const item = active?.items.find((i) => i.id === itemId);
       if (item) item.status = status;
     });

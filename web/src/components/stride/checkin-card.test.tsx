@@ -46,6 +46,34 @@ describe("CheckinCard", () => {
     await waitFor(() => expect(stored().checkins.at(-1)?.pain).toBe(true));
   });
 
+  it("'Malalt/a' + a symptom saves illness in TWO taps", async () => {
+    const user = await setup();
+    await user.click(screen.getByRole("button", { name: "Malalt/a" }));
+    await user.click(await screen.findByRole("button", { name: "Febre" }));
+    await waitFor(() => expect(stored().checkins.at(-1)?.illness).toEqual(["fever"]));
+  });
+
+  it("'Calor' saves heat symptoms with ONE tap", async () => {
+    const user = await setup();
+    await user.click(screen.getByRole("button", { name: "Calor" }));
+    await waitFor(() => expect(stored().checkins.at(-1)?.heat).toBe(true));
+  });
+
+  it("after 'Dolor', an optional intensity can be added (second tap)", async () => {
+    const user = await setup();
+    await user.click(screen.getByRole("button", { name: "Dolor" }));
+    await user.click(await screen.findByRole("button", { name: "Dolor 6" }));
+    await waitFor(() => expect(stored().checkins.at(-1)?.painDetails?.severity).toBe(6));
+  });
+
+  it("red-flag symptoms sit behind 'Símptomes d'alerta'", async () => {
+    const user = await setup();
+    expect(screen.queryByRole("button", { name: "Dolor al pit" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Símptomes d'alerta" }));
+    await user.click(await screen.findByRole("button", { name: "Dolor al pit" }));
+    await waitFor(() => expect(stored().checkins.at(-1)?.symptoms).toEqual(["chest_pain"]));
+  });
+
   it("is skippable", async () => {
     const user = await setup();
     await user.click(screen.getByRole("button", { name: "Ara no" }));

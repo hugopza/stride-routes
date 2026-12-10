@@ -2,16 +2,18 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { AddActivityResult, NewCheckIn, StrideRepository } from "./types";
 import { STORAGE_PREFIX, type KeyValueStore } from "./storage";
 import { findDuplicate } from "../duplicates";
-import { composeUndo } from "../plan-history";
+import { activeVersion, carryStatuses, planRedo, planUndo, type HistoryMove } from "../plan-history";
 import { isConnectivityError, isOnline, readCached, writeCached } from "../offline-cache";
 import { ENGINE_VERSION } from "../engine";
 import { demoAvailability, demoPreferences } from "../demo/seed";
+import type { PlanVersion as CorePlanVersion, PredictionSnapshot as CorePredictionSnapshot } from "@stride/core";
 import type {
   Activity,
   Availability,
   CheckIn,
   ExportBundle,
   NewActivityInput,
+  NewPlanVersion,
   PlanItem,
   PlanItemStatus,
   PlanVersion,
@@ -44,12 +46,15 @@ function toActivity(r: Row): Activity {
     notes: str(r.notes),
     sport: r.sport as Activity["sport"],
     createdAt: String(r.created_at),
+    maxHr: num(r.max_hr),
+    effort: (str(r.declared_effort) as Activity["effort"]) ?? null,
   };
 }
 
 function toPlanItem(r: Row): PlanItem {
   return {
-    id: String(r.id),
+    // The engine's stable key (core item id) is the identity the UI and engine use.
+    id: String(r.client_key ?? r.id),
     date: String(r.date),
     type: r.type as PlanItem["type"],
     title: String(r.title),
@@ -62,6 +67,8 @@ function toPlanItem(r: Row): PlanItem {
     phase: r.phase as PlanItem["phase"],
     status: r.status as PlanItem["status"],
     key: Boolean(r.is_key),
+    kind: (str(r.kind) as PlanItem["kind"]) ?? undefined,
+    blockedBySafety: Boolean(r.blocked_by_safety),
   };
 }
 
@@ -77,7 +84,29 @@ function toCheckin(r: Row): CheckIn {
     rpe: num(r.rpe),
     activityId: str(r.activity_id),
     createdAt: String(r.created_at),
+    painDetails: (r.pain_details as CheckIn["painDetails"]) ?? null,
+    symptoms: (r.symptoms as CheckIn["symptoms"]) ?? [],
+    illness: (r.illness as CheckIn["illness"]) ?? [],
+    heat: Boolean(r.heat),
+    symptomFree: Boolean(r.symptom_free),
+    medicalClearance: Boolean(r.medical_clearance),
+    walkingPainFree: Boolean(r.walking_pain_free),
+    painFreeRun: Boolean(r.pain_free_run),
   };
+}
+
+/** Safety columns of manual_checkins (migration 0002). Only keys present in `c` are written. */
+function checkinSafetyRow(c: Partial<NewCheckIn>): Row {
+  const row: Row = {};
+  if (c.painDetails !== undefined) row.pain_details = c.painDetails;
+  if (c.symptoms !== undefined) row.symptoms = c.symptoms;
+  if (c.illness !== undefined) row.illness = c.illness;
+  if (c.heat !== undefined) row.heat = c.heat;
+  if (c.symptomFree !== undefined) row.symptom_free = c.symptomFree;
+  if (c.medicalClearance !== undefined) row.medical_clearance = c.medicalClearance;
+  if (c.walkingPainFree !== undefined) row.walking_pain_free = c.walkingPainFree;
+  if (c.painFreeRun !== undefined) row.pain_free_run = c.painFreeRun;
+  return row;
 }
 
 function toPrediction(r: Row): PredictionSnapshot {
@@ -85,12 +114,15 @@ function toPrediction(r: Row): PredictionSnapshot {
     id: String(r.id),
     createdAt: String(r.created_at),
     distanceM: Number(r.distance_m),
-    estimateSec: Number(r.estimate_sec),
-    lowSec: Number(r.low_sec),
-    highSec: Number(r.high_sec),
+    status: (r.status as PredictionSnapshot["status"]) ?? "ok",
+    estimateSec: num(r.estimate_sec),
+    lowSec: num(r.low_sec),
+    highSec: num(r.high_sec),
     confidence: r.confidence as PredictionSnapshot["confidence"],
     basis: String(r.basis),
     engineVersion: String(r.engine_version),
+    inputHash: str(r.inputs_hash),
+    core: (r.core as CorePredictionSnapshot | null) ?? null,
   };
 }
 
@@ -259,6 +291,8 @@ export class SupabaseRepository implements StrideRepository {
           rpe_min: input.rpeMin,
           rpe_max: input.rpeMax,
           notes: input.notes,
+          max_hr: input.maxHr ?? null,
+          declared_effort: input.effort ?? null,
         })
         .select("*")
         .single(),
@@ -288,6 +322,7 @@ export class SupabaseRepository implements StrideRepository {
           pain_note: c.painNote,
           rpe: c.rpe,
           activity_id: c.activityId,
+          ...checkinSafetyRow(c),
         })
         .select("*")
         .single(),
@@ -302,6 +337,7 @@ export class SupabaseRepository implements StrideRepository {
     if (patch.pain !== undefined) row.pain = patch.pain;
     if (patch.painNote !== undefined) row.pain_note = patch.painNote;
     if (patch.rpe !== undefined) row.rpe = patch.rpe;
+    Object.assign(row, checkinSafetyRow(patch));
     this.check(await this.sb.from("manual_checkins").update(row).eq("id", id));
   }
 
@@ -319,6 +355,9 @@ export class SupabaseRepository implements StrideRepository {
       revertedAt: str(r.reverted_at),
       basedOnId: str(r.parent_version_id),
       items: items.filter((i) => i.plan_version_id === r.id).map(toPlanItem),
+      core: (r.core as CorePlanVersion | null) ?? null,
+      source: (r.source as PlanVersion["source"]) ?? "auto",
+      safetyKey: str(r.safety_key),
     }));
   }
 
@@ -352,7 +391,8 @@ export class SupabaseRepository implements StrideRepository {
    * insert fails the new version is deleted and the previous one stays active.
    * Not a DB transaction yet (TODO: move to an RPC with row locking).
    */
-  private async insertVersion(items: PlanItem[], reason: string, parentId: string | null): Promise<string> {
+  private async insertVersion(input: NewPlanVersion, parentId: string | null): Promise<string> {
+    const { items, reason } = input;
     const user_id = await this.uid();
     const last = this.check(
       await this.sb.from("plan_versions").select("version").order("version", { ascending: false }).limit(1),
@@ -367,6 +407,11 @@ export class SupabaseRepository implements StrideRepository {
           engine_version: ENGINE_VERSION,
           parent_version_id: parentId,
           status: "superseded",
+          core_id: input.core.id,
+          core: input.core,
+          source: input.source,
+          safety_key: input.safetyKey,
+          rules_version: input.core.rulesVersion,
         })
         .select("id")
         .single(),
@@ -389,6 +434,8 @@ export class SupabaseRepository implements StrideRepository {
         phase: i.phase,
         status: i.status,
         is_key: i.key,
+        kind: i.kind ?? null,
+        blocked_by_safety: i.blockedBySafety === true,
       })),
     );
     if (ins.error) {
@@ -410,30 +457,47 @@ export class SupabaseRepository implements StrideRepository {
     this.check(await this.sb.from("plan_versions").update({ status: "active" }).eq("id", newId));
   }
 
-  async savePlanVersion(items: PlanItem[], reason: string): Promise<PlanVersion> {
+  async savePlanVersion(input: NewPlanVersion): Promise<PlanVersion> {
     const active = this.check(await this.sb.from("plan_versions").select("id").eq("status", "active").limit(1)) as Row[];
     const prevId = (active[0]?.id as string | undefined) ?? null;
-    const vid = await this.insertVersion(items, reason, prevId);
+    const vid = await this.insertVersion(input, prevId);
     await this.activate(vid, prevId ? { id: prevId, status: "superseded" } : null);
     const plan = await this.getActivePlan();
     if (!plan) throw new Error("plan-save-failed");
     return plan;
   }
 
-  async undoLastPlanVersion(today: string): Promise<PlanVersion | null> {
-    const current = await this.getActivePlan();
-    if (!current?.basedOnId) return null;
-    const [target] = await this.versionsWithItems(
-      this.check(await this.sb.from("plan_versions").select("*").eq("id", current.basedOnId)) as Row[],
-    );
-    if (!target) return null;
-    const vid = await this.insertVersion(composeUndo(current.items, target.items, today), `Desfer: ${current.reason}`, target.basedOnId);
-    await this.activate(vid, { id: current.id, status: "reverted" });
+  /** Move the current pointer (core undo/redo). Not a DB transaction yet (TODO: RPC with row locking). */
+  private async move(m: HistoryMove | null, mark: "undo" | "redo"): Promise<PlanVersion | null> {
+    if (!m) return null;
+    if (mark === "undo") {
+      this.check(await this.sb.from("plan_versions").update({ status: "reverted", reverted_at: new Date().toISOString() }).eq("id", m.from.id));
+      this.check(await this.sb.from("plan_versions").update({ status: "active" }).eq("id", m.to.id));
+    } else {
+      this.check(await this.sb.from("plan_versions").update({ status: "superseded" }).eq("id", m.from.id));
+      this.check(await this.sb.from("plan_versions").update({ status: "active", reverted_at: null }).eq("id", m.to.id));
+    }
+    // User statuses are tracking data: carry them to the version that becomes current.
+    const carried = carryStatuses(m.from.items, m.to.items).filter((i, k) => i.status !== m.to.items[k]?.status);
+    for (const status of ["done", "missed"] as const) {
+      const keys = carried.filter((i) => i.status === status).map((i) => i.id);
+      if (keys.length) this.check(await this.sb.from("plan_items").update({ status }).eq("plan_version_id", m.to.id).in("client_key", keys));
+    }
     return this.getActivePlan();
   }
 
+  async undoPlanVersion(today: string): Promise<PlanVersion | null> {
+    return this.move(planUndo(await this.listPlanVersions(), today), "undo");
+  }
+
+  async redoPlanVersion(today: string, safetyKey: string | null): Promise<PlanVersion | null> {
+    return this.move(planRedo(await this.listPlanVersions(), today, safetyKey), "redo");
+  }
+
   async setPlanItemStatus(itemId: string, status: PlanItemStatus) {
-    this.check(await this.sb.from("plan_items").update({ status }).eq("id", itemId));
+    const active = activeVersion(await this.listPlanVersions());
+    if (!active) return;
+    this.check(await this.sb.from("plan_items").update({ status }).eq("plan_version_id", active.id).eq("client_key", itemId));
   }
 
   async listPredictions(): Promise<PredictionSnapshot[]> {
@@ -446,12 +510,17 @@ export class SupabaseRepository implements StrideRepository {
       await this.sb.from("prediction_snapshots").insert({
         user_id,
         distance_m: s.distanceM,
+        status: s.status,
         estimate_sec: s.estimateSec,
         low_sec: s.lowSec,
         high_sec: s.highSec,
         confidence: s.confidence,
         basis: s.basis,
         engine_version: s.engineVersion,
+        inputs_hash: s.inputHash,
+        core: s.core,
+        reason: s.core?.reason ?? null,
+        rules_version: s.core?.rulesVersion ?? null,
       }),
     );
   }

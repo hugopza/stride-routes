@@ -30,13 +30,15 @@ export function WeeklyVolumeChart({ weeks }: { weeks: WeekVolume[] }) {
 }
 
 export function PredictionHistoryChart({ snapshots }: { snapshots: PredictionSnapshot[] }) {
-  const rows = snapshots.map((s) => ({
+  // Insufficient snapshots have no times: they are not plotted (never as 0).
+  const ok = snapshots.filter((s) => s.estimateSec != null && s.lowSec != null && s.highSec != null);
+  const rows = ok.map((s) => ({
     label: formatShortDate(s.createdAt.slice(0, 10)),
-    estimate: s.estimateSec,
-    range: [s.lowSec, s.highSec] as [number, number],
+    estimate: s.estimateSec as number,
+    range: [s.lowSec as number, s.highSec as number] as [number, number],
   }));
-  const lows = snapshots.map((s) => s.lowSec);
-  const highs = snapshots.map((s) => s.highSec);
+  const lows = ok.map((s) => s.lowSec as number);
+  const highs = ok.map((s) => s.highSec as number);
   const domain: [number, number] = [Math.floor(Math.min(...lows) / 60 - 1) * 60, Math.ceil(Math.max(...highs) / 60 + 1) * 60];
   return (
     <div className="h-52 w-full" role="img" aria-label={`Historial d'estimacions: ${rows.map((r) => `${r.label} ${formatDuration(r.estimate)}`).join(", ")}`}>

@@ -5,8 +5,9 @@ import { t } from "@/i18n";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { EmptyState, LoadingState, PageTitle, WithData } from "@/components/stride/states";
 import type { StrideData } from "@/components/stride/stride-provider";
-import { dataCoverage, longestRun, weeklyVolume } from "@/lib/engine";
-import { DASH, formatDuration, formatKm, formatPace, paceSecPerKm } from "@/lib/format";
+import { coverageRows, longestRun, weeklyVolume } from "@/lib/engine";
+import { PredictionCard } from "@/components/stride/prediction-card";
+import { formatDuration, formatKm, formatPace, paceSecPerKm } from "@/lib/format";
 import { formatShortDate } from "@/lib/time";
 
 const WeeklyVolumeChart = dynamic(() => import("@/components/stride/charts").then((m) => m.WeeklyVolumeChart), {
@@ -21,10 +22,9 @@ const PredictionHistoryChart = dynamic(() => import("@/components/stride/charts"
 function Performance({ data }: { data: StrideData }) {
   const weeks = weeklyVolume(data.activities, data.today, 8);
   const longest = longestRun(data.activities);
-  const rated = new Set(data.checkins.filter((c) => c.kind === "post" && c.activityId && c.rpe != null).map((c) => c.activityId as string));
-  const coverage = dataCoverage(data.activities, data.checkins.map((c) => c.date), data.today, rated);
-  const p = data.prediction;
-  const pct = (v: number | null) => (v == null ? DASH : `${v}%`);
+  const coverage = coverageRows(data.engine);
+  const rpeLoad = data.engine.load.sessionRpe;
+  const history = data.predictions.filter((s) => s.status === "ok" && s.estimateSec != null && s.lowSec != null && s.highSec != null);
 
   return (
     <div className="space-y-3">
@@ -37,22 +37,15 @@ function Performance({ data }: { data: StrideData }) {
         </CardContent>
       </Card>
 
+      <PredictionCard data={data} />
+
       <Card>
         <CardHeader>
           <CardTitle>{t.performance.predictionHistory}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
-          {p && (
-            <div>
-              <p className="text-2xl font-semibold tabular">{formatDuration(p.estimateSec)}</p>
-              <p className="text-sm tabular text-muted-foreground">
-                {t.performance.range} {formatDuration(p.lowSec)}–{formatDuration(p.highSec)} · {t.home.confidence[p.confidence]}
-              </p>
-              <p className="mt-1 text-xs text-muted-foreground">{p.basis}</p>
-            </div>
-          )}
-          {data.predictions.length >= 2 ? (
-            <PredictionHistoryChart snapshots={data.predictions} />
+          {history.length >= 2 ? (
+            <PredictionHistoryChart snapshots={history} />
           ) : (
             <EmptyState>{t.home.noEstimate}</EmptyState>
           )}
@@ -84,22 +77,23 @@ function Performance({ data }: { data: StrideData }) {
           <CardTitle>{t.performance.coverage}</CardTitle>
         </CardHeader>
         <CardContent>
-          <dl className="grid grid-cols-2 gap-3 text-sm">
-            <div>
-              <dt className="text-muted-foreground">{t.performance.coverageActivities}</dt>
-              <dd className="text-lg font-semibold tabular">{coverage.activities}</dd>
-            </div>
-            <div>
-              <dt className="text-muted-foreground">{t.performance.coverageHr}</dt>
-              <dd className="text-lg font-semibold tabular">{pct(coverage.withHrPct)}</dd>
-            </div>
-            <div>
-              <dt className="text-muted-foreground">{t.performance.coverageRpe}</dt>
-              <dd className="text-lg font-semibold tabular">{pct(coverage.withRpePct)}</dd>
-            </div>
-            <div>
-              <dt className="text-muted-foreground">{t.performance.coverageCheckins}</dt>
-              <dd className="text-lg font-semibold tabular">{coverage.checkinDays14}/14</dd>
+          <dl className="grid grid-cols-2 gap-3 text-sm" data-testid="coverage">
+            {coverage.map((row) => (
+              <div key={row.key}>
+                <dt className="text-muted-foreground">{t.performance.coverageRows[row.key]}</dt>
+                <dd className="font-semibold tabular">
+                  {t.performance.coverageStatus[row.coverage.status]}
+                  {row.coverage.total > 0 && ` ${row.coverage.have}/${row.coverage.total}`}
+                </dd>
+              </div>
+            ))}
+            <div className="col-span-2">
+              <dt className="text-muted-foreground">{t.performance.load} · 7 / 28 dies</dt>
+              <dd className="font-semibold tabular" data-testid="load-srpe">
+                {rpeLoad.load7 != null ? Math.round(rpeLoad.load7) : rpeLoad.partial7 != null ? t.performance.loadPartial(String(Math.round(rpeLoad.partial7))) : t.performance.noData}
+                {" / "}
+                {rpeLoad.load28 != null ? Math.round(rpeLoad.load28) : rpeLoad.partial28 != null ? t.performance.loadPartial(String(Math.round(rpeLoad.partial28))) : t.performance.noData}
+              </dd>
             </div>
           </dl>
         </CardContent>

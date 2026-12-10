@@ -1,3 +1,10 @@
+import type {
+  IllnessSymptom as CoreIllnessSymptom,
+  PlanVersion as CorePlanVersion,
+  PredictionSnapshot as CorePredictionSnapshot,
+  RedFlagSymptom as CoreRedFlagSymptom,
+} from "@stride/core";
+
 /**
  * Web-side domain types. These mirror the Supabase schema
  * (web/supabase/migrations/0001_init.sql) and the inputs the deterministic
@@ -68,7 +75,13 @@ export interface Activity {
   notes: string | null;
   sport: "run" | "gym" | "other";
   createdAt: ISODateTime;
+  /** Highest HR of the activity (optional; column `max_hr`). */
+  maxHr?: number | null;
+  /** User-declared effort: official race, max test or controlled effort. null/undefined = not declared. */
+  effort?: ActivityEffort | null;
 }
+
+export type ActivityEffort = "race" | "test" | "controlled";
 
 export interface NewActivityInput {
   startLocal: string;
@@ -79,10 +92,26 @@ export interface NewActivityInput {
   rpeMax: number | null;
   notes: string | null;
   sport?: Activity["sport"];
+  maxHr?: number | null;
+  effort?: ActivityEffort | null;
 }
 
 export type Feeling = 1 | 2 | 3 | 4 | 5;
 export type FeelingReason = "legs" | "tired" | "sleep" | "niggle" | "other";
+
+export type RedFlagSymptom = CoreRedFlagSymptom;
+export type IllnessSymptom = CoreIllnessSymptom;
+
+/** Pain details (SAFE-001). Every field optional: unknown stays unknown. */
+export interface PainDetails {
+  /** 0–10 (NRS). null = not given (the engine treats it conservatively). */
+  severity?: number | null;
+  altersGait?: boolean;
+  cannotBearWeight?: boolean;
+  swelling?: boolean;
+  numbness?: boolean;
+  worsening?: boolean;
+}
 
 export interface CheckIn {
   id: string;
@@ -95,9 +124,26 @@ export interface CheckIn {
   rpe: number | null;
   activityId: string | null;
   createdAt: ISODateTime;
+  /* ---- safety fields (optional; absent = not reported) ---- */
+  painDetails?: PainDetails | null;
+  /** Red-flag symptoms (SAFE-001 Tier R / SAFE-008 Branch E). */
+  symptoms?: RedFlagSymptom[];
+  /** Systemic / mild illness symptoms (SAFE-008 Branch I). */
+  illness?: IllnessSymptom[];
+  /** Heat-exhaustion symptoms during exercise that day (SAFE-008 Branch H). */
+  heat?: boolean;
+  /** Attestation: free of systemic symptoms without fever-reducing medication. */
+  symptomFree?: boolean;
+  /** Attestation: a health professional assessed and cleared me. Only way to lift a red-flag hold. */
+  medicalClearance?: boolean;
+  /** Re-check after acute pain: walking and daily life pain-free, no limp. */
+  walkingPainFree?: boolean;
+  /** Completed a run today with pain ≤ the return threshold and no gait change. */
+  painFreeRun?: boolean;
 }
 
 export type SessionType =
+  | "race"
   | "easy"
   | "long"
   | "tempo"
@@ -114,7 +160,7 @@ export type PlanItemStatus =
   | "rescheduled"
   | "skipped";
 
-export type Phase = "base" | "build" | "specific" | "taper" | "race";
+export type Phase = "base" | "build" | "specific" | "taper" | "race" | "post_race";
 
 export interface PlanItem {
   id: string;
@@ -132,7 +178,14 @@ export interface PlanItem {
   phase: Phase;
   status: PlanItemStatus;
   key: boolean;
+  /** Core item kind (run / strength / rest / race). Absent on legacy items. */
+  kind?: "run" | "strength" | "rest" | "race";
+  /** Suspended by a safety hold: never presented as recommended. */
+  blockedBySafety?: boolean;
 }
+
+/** Who produced a plan version: the engine automatically (rolling update, safety, missed/extra) or the user. */
+export type PlanSource = "auto" | "user";
 
 export interface PlanVersion {
   id: string;
@@ -140,23 +193,45 @@ export interface PlanVersion {
   createdAt: ISODateTime;
   reason: string;
   engineVersion: string;
-  /** Set when the version was undone; the previous one becomes active again. */
+  /** Set while the version is undone (core history `undone` stack). Cleared on redo. */
   revertedAt: ISODateTime | null;
-  /** Version this one was derived from (undo target). null for an initial plan. */
+  /** Parent version id (undo target). null for an initial plan. */
   basedOnId: string | null;
+  /** Display items derived from `core.items` (+ user statuses). */
   items: PlanItem[];
+  /** Canonical @stride/core plan version. null only for legacy (pre-core) versions. */
+  core: CorePlanVersion | null;
+  source: PlanSource;
+  /** Safety state the version was built for (see engine `safetyKey`). */
+  safetyKey: string | null;
 }
 
+/** Input to persist a new plan version (the repository assigns ids / version numbers). */
+export interface NewPlanVersion {
+  core: CorePlanVersion;
+  items: PlanItem[];
+  reason: string;
+  source: PlanSource;
+  safetyKey: string | null;
+}
+
+/**
+ * Stored prediction (immutable). `core` is the full @stride/core snapshot.
+ * Flat fields are null when the prediction was insufficient (never 0).
+ */
 export interface PredictionSnapshot {
   id: string;
   createdAt: ISODateTime;
   distanceM: number;
-  estimateSec: number;
-  lowSec: number;
-  highSec: number;
+  status: "ok" | "insufficient";
+  estimateSec: number | null;
+  lowSec: number | null;
+  highSec: number | null;
   confidence: "low" | "medium" | "high";
   basis: string;
   engineVersion: string;
+  inputHash: string | null;
+  core: CorePredictionSnapshot | null;
 }
 
 export interface ExportBundle {

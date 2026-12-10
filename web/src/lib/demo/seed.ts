@@ -15,17 +15,10 @@ import type {
   Race,
 } from "../types";
 import { addDays, weekdayOf } from "../time";
-import {
-  ENGINE_VERSION,
-  HALF_MARATHON_M,
-  generatePlan,
-  predictRace,
-  recentWeeklyM,
-  toPredictionSnapshot,
-} from "../engine";
+import { ENGINE_VERSION, HALF_MARATHON_M, computeEngineState, createInitialPlan, snapshotIfChanged } from "../engine";
 
 export interface DemoDB {
-  schema: 1;
+  schema: 2;
   seededAt: string;
   lastWriteAt: string;
   profile: Profile;
@@ -144,6 +137,7 @@ export function seedDemo(today: ISODate, nowIso: string = new Date().toISOString
     const distanceM = Math.round(distanceKm * 1000);
     const moving = Math.round(distanceKm * pace);
     const hasHr = rnd() < 0.75;
+    const avgHr = hasHr ? Math.round(140 + (wd === 3 ? 20 : wd === 6 ? 8 : 0) + rnd() * 6) : null;
     const hasRpe = rnd() < 0.6;
     const rpeBase = wd === 3 ? 7 : wd === 6 ? 6 : 4;
     activities.push({
@@ -154,7 +148,8 @@ export function seedDemo(today: ISODate, nowIso: string = new Date().toISOString
       distanceM,
       movingTimeSec: moving,
       elapsedTimeSec: moving + Math.round(rnd() * 120),
-      avgHr: hasHr ? Math.round(140 + (wd === 3 ? 20 : wd === 6 ? 8 : 0) + rnd() * 6) : null,
+      avgHr,
+      maxHr: avgHr != null ? avgHr + 14 + Math.round(rnd() * 10) : null,
       rpeMin: hasRpe ? rpeBase : null,
       // Keep some RPEs as ranges to exercise range handling.
       rpeMax: hasRpe && rnd() < 0.3 ? rpeBase + 1 : null,
@@ -162,6 +157,22 @@ export function seedDemo(today: ISODate, nowIso: string = new Date().toISOString
       sport: "run",
       createdAt: nowIso,
     });
+  }
+
+  // One declared 5 km test (synthetic) about two and a half weeks ago, on the quality day.
+  const testIdx = activities.findIndex((a) => a.sport === "run" && weekdayOf(a.startLocal.slice(0, 10)) === 3 && a.startLocal.slice(0, 10) >= addDays(today, -21));
+  if (testIdx >= 0) {
+    const a = activities[testIdx];
+    activities[testIdx] = {
+      ...a,
+      distanceM: 5000,
+      movingTimeSec: 5 * 283,
+      elapsedTimeSec: 5 * 283 + 20,
+      rpeMin: 9,
+      rpeMax: null,
+      notes: "Test de 5 km (sintètic)",
+      effort: "test",
+    };
   }
 
   // Sparse check-ins.
@@ -184,39 +195,36 @@ export function seedDemo(today: ISODate, nowIso: string = new Date().toISOString
     });
   }
 
-  // Prediction history: one snapshot per week, using only data known at the time.
+  // Prediction history: one snapshot per week, using only data known at the time (core predict).
   const predictions: PredictionSnapshot[] = [];
   for (let w = 6; w >= 0; w--) {
     const asOf = addDays(today, -7 * w);
-    const known = activities.filter((a) => a.startLocal.slice(0, 10) < asOf);
-    const p = predictRace(known, HALF_MARATHON_M, asOf);
-    if (p) predictions.push(toPredictionSnapshot(p, `pred_demo_${asOf}`, `${asOf}T06:00:00.000Z`));
+    const known = activities.filter((x) => x.startLocal.slice(0, 10) < asOf);
+    const st = computeEngineState({ today: asOf, nowIso: `${asOf}T06:00:00.000Z`, race, availability, preferences, activities: known, checkins: [] });
+    const snap = snapshotIfChanged(st, undefined, `${asOf}T06:00:00.000Z`);
+    if (snap) predictions.push(snap);
   }
 
-  const goalPace = race.goalTimeSec != null ? race.goalTimeSec / (race.distanceM / 1000) : null;
-  const items = generatePlan({
-    today,
-    race,
-    availability,
-    preferences,
-    recentWeeklyM: recentWeeklyM(activities, today),
-    racePaceSecPerKm: goalPace,
-  });
+  const state = computeEngineState({ today, nowIso, race, availability, preferences, activities, checkins });
+  const initial = createInitialPlan(state, nowIso, "Pla inicial (demo)");
   const planVersions: PlanVersion[] = [
     {
-      id: "plan_demo_v1",
+      id: initial.next.core.id,
       version: 1,
       createdAt: nowIso,
-      reason: "Pla inicial (demo)",
+      reason: initial.next.reason,
       engineVersion: ENGINE_VERSION,
       revertedAt: null,
       basedOnId: null,
-      items,
+      items: initial.next.items,
+      core: initial.next.core,
+      source: "auto",
+      safetyKey: initial.next.safetyKey,
     },
   ];
 
   return {
-    schema: 1,
+    schema: 2,
     seededAt: nowIso,
     lastWriteAt: nowIso,
     profile,
