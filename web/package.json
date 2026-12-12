@@ -19,6 +19,7 @@
     "@base-ui/react": "^1.9.0",
     "@stride/core": "file:../packages/core",
     "@stride/routing": "file:../packages/routing",
+    "@stride/strava": "file:../packages/strava",
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.120.0",
     "class-variance-authority": "^0.7.1",

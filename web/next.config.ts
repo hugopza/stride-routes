@@ -6,7 +6,7 @@ const repoRoot = path.join(process.cwd(), "..");
 
 const nextConfig: NextConfig = {
   // The deterministic engines live in a sibling workspace package (TS source).
-  transpilePackages: ["@stride/core", "@stride/routing"],
+  transpilePackages: ["@stride/core", "@stride/routing", "@stride/strava"],
   outputFileTracingRoot: repoRoot,
   turbopack: {
     root: repoRoot,
