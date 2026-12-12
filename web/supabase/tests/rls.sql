@@ -4,7 +4,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(32);
+select plan(48);
 
 -- Catalog: explicit privileges (independent of project default grants) -------
 select is(
@@ -12,7 +12,7 @@ select is(
     where t.schemaname = 'public' and not t.rowsecurity
       and t.tablename in ('profiles','races','availability','preferences','source_connections','activities',
         'activity_laps','manual_checkins','gym_sessions','workouts','plan_versions','plan_items','activity_matches',
-        'fitness_snapshots','prediction_snapshots','rule_versions','change_log','routes','route_favorites','sync_jobs')),
+        'fitness_snapshots','prediction_snapshots','rule_versions','change_log','routes','route_favorites','sync_jobs','activity_splits')),
   0, 'RLS enabled on every private table');
 select ok(not has_table_privilege('anon', 'public.activities', 'SELECT'), 'anon cannot SELECT activities');
 select ok(not has_table_privilege('anon', 'public.profiles', 'INSERT'), 'anon cannot INSERT profiles');
@@ -57,6 +57,14 @@ select lives_ok($$
 $$, 'A can insert a lap on own activity');
 
 select lives_ok($$
+  insert into public.activity_splits (activity_id, user_id, status, version, source_key, detail)
+  values ('a1a1a1a1-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-00000000000a', 'ok', 1, '10000|3000|-', '{"splits":[]}')
+$$, 'A can store splits of own activity');
+select throws_ok($$
+  update public.activity_splits set status = 'no_data' where activity_id = 'a1a1a1a1-0000-4000-8000-000000000001'
+$$, '23514', null, 'splits without status ok cannot hold detail');
+
+select lives_ok($$
   insert into public.plan_versions (id, user_id, version, reason, engine_version)
   values ('a2a2a2a2-0000-4000-8000-000000000002', 'aaaaaaaa-0000-4000-8000-00000000000a', 1, 'init', 'test')
 $$, 'A can create a plan version');
@@ -82,6 +90,16 @@ select throws_ok($$
   insert into public.activities (user_id, provenance, external_id, start_local)
   values ('aaaaaaaa-0000-4000-8000-00000000000a', 'demo', 'ext-1', '2027-01-11 08:00')
 $$, '23505', null, 'duplicate external_id per user+source is rejected');
+
+-- Intervals.icu sync (0005): runs with the user's own session
+select lives_ok($$
+  insert into public.activities (user_id, provenance, external_id, start_local)
+  values ('aaaaaaaa-0000-4000-8000-00000000000a', 'intervals', 'i-synthetic-1', '2027-01-11 08:00')
+$$, 'A can store an intervals activity');
+select lives_ok($$
+  insert into public.activity_sync_state (user_id, provider, last_synced_at)
+  values ('aaaaaaaa-0000-4000-8000-00000000000a', 'intervals', now())
+$$, 'A can store own sync state');
 
 -- ---------------------------------------------------------------- user B ---
 select pg_temp.act_as('bbbbbbbb-0000-4000-8000-00000000000b');
@@ -111,6 +129,25 @@ $$, '23503', null, 'B cannot add items to A plan version (composite FK)');
 update public.activities set notes = 'hacked' where id = 'a1a1a1a1-0000-4000-8000-000000000001';
 delete from public.activities where id = 'a1a1a1a1-0000-4000-8000-000000000001';
 
+select is((select count(*)::int from public.activity_splits), 0, 'B cannot see A splits');
+select throws_ok($$
+  insert into public.activity_splits (activity_id, user_id, status, version, source_key)
+  values ('a1a1a1a1-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-00000000000a', 'no_data', 1, 'x')
+$$, '42501', null, 'B cannot write splits owned by A');
+-- 23505 would be as good: A's row already holds the key.
+select throws_ok($$
+  insert into public.activity_splits (activity_id, user_id, status, version, source_key)
+  values ('a9a9a9a9-0000-4000-8000-000000000009', 'bbbbbbbb-0000-4000-8000-00000000000b', 'no_data', 1, 'x')
+$$, '23503', null, 'splits need an activity of the same user');
+update public.activity_splits set source_key = 'hacked';
+delete from public.activity_splits;
+
+select is((select count(*)::int from public.activity_sync_state), 0, 'B cannot see A sync state');
+select throws_ok($$
+  insert into public.activity_sync_state (user_id, provider)
+  values ('aaaaaaaa-0000-4000-8000-00000000000a', 'intervals')
+$$, '42501', null, 'B cannot write A sync state');
+
 -- Source connection tokens are never readable by client roles
 select lives_ok($$
   select id, provider, status from public.source_connections
@@ -125,6 +162,15 @@ $$, '42501', null, 'clients cannot write source connections');
 
 -- ------------------------------------------------------------- back to A ---
 select pg_temp.act_as('aaaaaaaa-0000-4000-8000-00000000000a');
+select is((select count(*)::int from public.activity_sync_state), 1, 'A sees own sync state');
+select is((select source_key from public.activity_splits), '10000|3000|-', 'B changed nothing in A splits');
+insert into public.activities (id, user_id, provenance, start_local)
+  values ('a3a3a3a3-0000-4000-8000-000000000003', 'aaaaaaaa-0000-4000-8000-00000000000a', 'manual', '2027-01-11 08:30');
+insert into public.activity_splits (activity_id, user_id, status, version, source_key)
+  values ('a3a3a3a3-0000-4000-8000-000000000003', 'aaaaaaaa-0000-4000-8000-00000000000a', 'no_data', 1, 'x');
+select is((select count(*)::int from public.activity_splits), 2, 'A can store that a run has no recording');
+delete from public.activities where id = 'a3a3a3a3-0000-4000-8000-000000000003';
+select is((select count(*)::int from public.activity_splits), 1, 'splits go with their activity');
 select is(
   (select notes from public.activities where id = 'a1a1a1a1-0000-4000-8000-000000000001'),
   null, 'B update on A activity had no effect');
@@ -135,6 +181,9 @@ select is(
 -- ------------------------------------------------------------------ anon ---
 select set_config('role', 'anon', true);
 select set_config('request.jwt.claims', '{"role":"anon"}', true);
+select throws_ok($$ select count(*) from public.activity_sync_state $$, '42501', null, 'anon has no access to sync state');
+select throws_ok($$ select count(*) from public.activity_splits $$, '42501', null, 'anon has no access to splits');
+select ok(not has_table_privilege('authenticated', 'public.activity_splits', 'TRUNCATE'), 'authenticated has no TRUNCATE on splits');
 select throws_ok($$ select count(*) from public.activities $$, '42501', null, 'anon has no access to private tables');
 
 select * from finish();
