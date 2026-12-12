@@ -37,6 +37,33 @@ export const ROUTE_ERROR_MESSAGES: Record<string, string> = {
   internal: "Error intern en generar la ruta.",
 };
 
+const UNSUITED: Record<string, string> = {
+  too_hilly: "hi ha massa pujada",
+  many_turns: "hi ha massa girs",
+  no_clean_stretch: "no hi ha cap tram prou llarg sense escales ni carretera",
+  loose_surface: "el terra és massa irregular",
+  steps: "hi ha massa escales",
+  major_roads: "passen massa per carretera",
+  repeated: "repeteixen massa trams",
+};
+
+const km = (m: number) => `${(m / 1000).toLocaleString("ca-ES", { maximumFractionDigits: 1 })} km`;
+
+/** Plain explanation of "no valid route" from the engine's details (codes and distances only). */
+export function noRouteMessage(details: Record<string, unknown> | undefined): string {
+  const dominant = details?.dominant;
+  if (dominant === "unsuited_for_session") {
+    const why = (Array.isArray(details?.reasons) ? details.reasons : []).map((r) => UNSUITED[String(r)]).filter(Boolean).slice(0, 2);
+    return `Des d'aquest punt no he trobat cap ruta bona per a aquesta sessió${why.length ? `: ${why.join(" i ")}` : ""}. Prova de sortir d'un parc, un passeig o un camí pla.`;
+  }
+  if (dominant === "distance_deviation" && typeof details?.closestDistanceM === "number") {
+    return `No he trobat cap ruta d'aquesta distància des d'aquí. La que més s'hi acosta fa ${km(details.closestDistanceM)}. Prova un altre punt o una altra distància.`;
+  }
+  if (dominant === "loop_mostly_repeated" || dominant === "degenerate_loop") return "Des d'aquest punt no surt cap volta circular. Prova una anada i tornada o un altre punt.";
+  if (dominant === "unrouted_segment" || dominant === "straight_line_only") return "Hi ha massa pocs camins al voltant d'aquest punt. Prova un altre inici.";
+  return ROUTE_ERROR_MESSAGES.no_valid_route;
+}
+
 export interface DemoInfo {
   label: "ruta de demostració";
   park: string;
@@ -143,7 +170,7 @@ export async function handleRoutesRequest(req: Request, deps: RoutesHandlerDeps)
       return json(
         {
           code: isConfig ? "internal" : safe.code,
-          message: ROUTE_ERROR_MESSAGES[isConfig ? "internal" : safe.code] ?? ROUTE_ERROR_MESSAGES.internal,
+          message: !isConfig && safe.code === "no_valid_route" ? noRouteMessage(safe.details) : (ROUTE_ERROR_MESSAGES[isConfig ? "internal" : safe.code] ?? ROUTE_ERROR_MESSAGES.internal),
           retryable: safe.retryable,
           ...(safe.details && !isConfig ? { details: safe.details } : {}),
         },

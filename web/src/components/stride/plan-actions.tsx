@@ -9,9 +9,10 @@ import { t } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { useStride, type StrideData } from "@/components/stride/stride-provider";
 import { BottomSheet, SheetDescription, SheetFooter, SheetTitle } from "@/components/stride/bottom-sheet";
-import { SessionSummary, TYPE_COLOR } from "@/components/stride/session";
+import { SessionSummary, TYPE_COLOR, coreItemFor } from "@/components/stride/session";
 import { previewAdaptation, rebuildPlan, type Adaptation, type AdaptationPreview } from "@/lib/engine";
 import { toWebItem } from "@/lib/core-mapping";
+import { sessionRoute, sessionRouteHref } from "@/lib/routes/session-route";
 import { canApply, previewChecks, violationText } from "@/lib/plan-safety";
 import { formatShortDate, weekdayOf } from "@/lib/time";
 import type { PlanItem } from "@/lib/types";
@@ -135,7 +136,7 @@ export function SessionActions({ item, data, actions }: { item: PlanItem; data: 
   const moveTargets = [
     ...new Set(items.filter((i) => i.date >= data.today && i.date !== item.date && i.type !== "race" && !i.blockedBySafety).map((i) => i.date)),
   ].filter(isAvailable);
-  const showRoute = item.targetDistanceM != null && item.type !== "gym" && item.type !== "rest" && item.type !== "race" && !item.blockedBySafety;
+  const route = sessionRoute(item, coreItemFor(data.plan, item.id));
   const actionable = isActionable(item, hold);
 
   return (
@@ -194,14 +195,14 @@ export function SessionActions({ item, data, actions }: { item: PlanItem; data: 
           </Button>
         </div>
       )}
-      {showRoute && mode === "detail" && (
+      {route && mode === "detail" && (
         <Button
           variant="outline"
           size="lg"
           className="h-11 w-full"
           nativeButton={false}
           data-testid="generate-route-from-session"
-          render={<Link href={`/rutes?distancia=${Math.round(item.targetDistanceM as number)}&perfil=run_urban`} />}
+          render={<Link href={sessionRouteHref(route)} />}
         >
           <MapIcon aria-hidden /> {t.routes.generateFromSession}
         </Button>

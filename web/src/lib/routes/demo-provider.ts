@@ -39,7 +39,7 @@ function bearing(a: LatLng, b: LatLng): number {
 }
 
 function withElevation(points: LatLng[], hilly: boolean, phase: number): GeoPoint[] {
-  const amp = hilly ? 30 : 8;
+  const amp = hilly ? 30 : 4;
   let d = 0;
   return points.map((p, i) => {
     if (i > 0) d += haversineM(points[i - 1], p);
@@ -73,13 +73,13 @@ function loopAround(start: LatLng, lengthM: number, seed: number): LatLng[] {
   return pts;
 }
 
-/** Densify a leg with a sinusoidal wiggle (≈ road detour factor 1.2–1.3). */
+/** A gently winding path (long, shallow curves: no corners a runner would notice). */
 function wigglyLeg(a: LatLng, b: LatLng, variant: number): LatLng[] {
   const len = haversineM(a, b);
   const br = bearing(a, b);
   const steps = Math.max(2, Math.round(len / STEP_M));
-  const wavelength = 160 + variant * 20;
-  const amp = Math.min(25 + variant * 4, len / 8);
+  const wavelength = 600 + variant * 60;
+  const amp = Math.min(45 + variant * 6, len / 8);
   const out: LatLng[] = [];
   for (let i = 0; i <= steps; i++) {
     const s = (i / steps) * len;

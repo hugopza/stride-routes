@@ -116,13 +116,19 @@ Auth pages: `/auth/login` (magic link + email/password), `/auth/callback`.
 - Demo mode: no key used. A synthetic route is generated around a public park
   (Parc de la Ciutadella) by `DemoRouteProvider` and labelled
   "ruta de demostració"; the user's location is never sent.
-- UI: profile (7 activities), distance or duration + pace, loop / out-and-back /
-  point-to-point, elevation, 1–3 alternatives, start by map tap or explicit
-  "Fes servir la meva ubicació" (geolocation only after the tap; never stored).
-  MapLibre GL + OpenFreeMap style, attribution always visible, surface
-  breakdown, data-quality warnings, safety disclaimer, GPX download.
-  The MapLibre worker is copied to `public/maplibre/` by `predev`/`prebuild`.
-- From Pla → session detail → "Genera ruta" prefills the distance.
+- UI: what the run is for and its distance; everything else is folded under "Més opcions".
+  Each route says in one sentence why it suits the session, and fast sessions get the
+  best stretch marked on the map. When nothing suits, the app says why.
+- The start is set by tapping the map or the location button (the browser asks only after
+  that tap). It stays in memory unless the runner turns on "Recorda aquest inici", which
+  keeps it in `localStorage` on that device (`stride:route-start`), can be forgotten with
+  the same switch and is removed on logout. It is never sent to Supabase on its own.
+- Saved routes: table `kept_routes` (migration `0010_kept_routes.sql`, RLS). They contain the
+  start point. Until it is applied they are kept on the device (up to 20).
+- "Passa-la al rellotge" opens the share sheet on phones and downloads the GPX elsewhere.
+- MapLibre GL + OpenFreeMap style, attribution always visible under the map. The MapLibre worker is copied to `public/maplibre/` by `predev`/`prebuild`.
+- From Pla → session detail → "Genera ruta" passes the distance, purpose, longest fast bout and
+  warm-up in the URL. With a remembered start the route is searched on arrival.
 
 ## Deploy to Vercel (do not run automatically)
 
@@ -186,7 +192,8 @@ Good to know:
   predictions (immutable snapshots), load and data coverage come from `@stride/core`
   0.3.3. Every preview is checked by core `validatePlan`. Core gaps and web workarounds:
   `docs/reviews/integration-notes.md`.
-- Route favourites (saving a route and its start) are not implemented yet.
+- Route favourites are kept on the device until migration `0010_kept_routes.sql` is applied.
+- There is no data on traffic lights, crossings or the climb of the race, and the app says so.
 - Strava is an optional second source, off by default: see [Strava](#strava-optional). Tested with
   synthetic data only, never against Strava.
 - Automatic activities come from Intervals.icu (Apple Watch → Intervals Companion → Intervals.icu):

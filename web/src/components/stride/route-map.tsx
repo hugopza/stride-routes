@@ -8,6 +8,8 @@ import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 export const OPENFREEMAP_STYLE = "https://tiles.openfreemap.org/styles/liberty";
+/** Marks the fast part of a route on the map and in its card. */
+export const HIGHLIGHT_COLOR = "#e5484d";
 const DEFAULT_CENTER: LatLng = { lat: 41.3881, lng: 2.1873 }; // public park (demo anchor)
 
 export interface MapRoute {
@@ -20,6 +22,8 @@ interface Props {
   end: LatLng | null;
   routes: MapRoute[];
   selectedId: string | null;
+  /** Part of the selected route to mark (where the hard work goes). */
+  highlight?: LatLng[] | null;
   onPick?: (p: LatLng) => void;
   /** Extra classes for the map surface (e.g. full-bleed height). */
   className?: string;
@@ -38,9 +42,9 @@ function lineFeature(r: MapRoute, selected: boolean) {
 /**
  * MapLibre GL map with the OpenFreeMap style. Loaded only in the browser.
  * Attribution: the style's own (OpenFreeMap / OpenMapTiles / OSM) plus
- * openrouteservice, always visible (non-compact control).
+ * openrouteservice, always visible in the line under the map.
  */
-export function RouteMap({ start, end, routes, selectedId, onPick, className, children }: Props) {
+export function RouteMap({ start, end, routes, selectedId, highlight, onPick, className, children }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MlMap | null>(null);
   const markers = useRef<{ start?: MlMarker; end?: MlMarker }>({});
@@ -66,9 +70,8 @@ export function RouteMap({ start, end, routes, selectedId, onPick, className, ch
           style: OPENFREEMAP_STYLE,
           center: [DEFAULT_CENTER.lng, DEFAULT_CENTER.lat],
           zoom: 13,
-          attributionControl: { compact: false, customAttribution: ["Rutes: © openrouteservice.org by HeiGIT"] },
+          attributionControl: false, // shown in full, with links, right under the map
         });
-        map.addControl(new ml.NavigationControl({ showCompass: false }), "top-right");
         map.on("click", (e) => pickRef.current?.({ lat: e.lngLat.lat, lng: e.lngLat.lng }));
         map.on("load", () => {
           map.addSource("routes", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
@@ -77,7 +80,15 @@ export function RouteMap({ start, end, routes, selectedId, onPick, className, ch
             type: "line",
             source: "routes",
             filter: ["==", ["get", "selected"], 0],
-            paint: { "line-color": "#8a8a8a", "line-width": 4, "line-opacity": 0.7 },
+            paint: { "line-color": "#6b6b6b", "line-width": 3, "line-opacity": 0.55 },
+            layout: { "line-cap": "round", "line-join": "round" },
+          });
+          map.addLayer({
+            id: "routes-casing",
+            type: "line",
+            source: "routes",
+            filter: ["==", ["get", "selected"], 1],
+            paint: { "line-color": "#ffffff", "line-width": 9 },
             layout: { "line-cap": "round", "line-join": "round" },
           });
           map.addLayer({
@@ -85,7 +96,15 @@ export function RouteMap({ start, end, routes, selectedId, onPick, className, ch
             type: "line",
             source: "routes",
             filter: ["==", ["get", "selected"], 1],
-            paint: { "line-color": "#111111", "line-width": 6 },
+            paint: { "line-color": "#111111", "line-width": 5 },
+            layout: { "line-cap": "round", "line-join": "round" },
+          });
+          map.addSource("highlight", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+          map.addLayer({
+            id: "route-highlight",
+            type: "line",
+            source: "highlight",
+            paint: { "line-color": HIGHLIGHT_COLOR, "line-width": 5 },
             layout: { "line-cap": "round", "line-join": "round" },
           });
           setReady(true);
@@ -116,6 +135,11 @@ export function RouteMap({ start, end, routes, selectedId, onPick, className, ch
     }
   }, [routes, selectedId, ready]);
 
+  useEffect(() => {
+    const src = ready ? (mapRef.current?.getSource("highlight") as GeoJSONSource | undefined) : undefined;
+    src?.setData({ type: "FeatureCollection", features: highlight && highlight.length > 1 ? [lineFeature({ id: "highlight", geometry: highlight }, true)] : [] });
+  }, [highlight, ready]);
+
   // Start / end markers
   useEffect(() => {
     const map = mapRef.current;
@@ -134,6 +158,8 @@ export function RouteMap({ start, end, routes, selectedId, onPick, className, ch
       if (existing) existing.setLngLat([p.lng, p.lat]);
       else markers.current[k] = new ml.Marker({ color }).setLngLat([p.lng, p.lat]).addTo(map);
     }
+    // A new start that is out of sight (remembered or located): go there.
+    if (start && !map.getBounds().contains([start.lng, start.lat])) map.jumpTo({ center: [start.lng, start.lat], zoom: 14 });
   }, [start, end, ready]);
 
   return (
