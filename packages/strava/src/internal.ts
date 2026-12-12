@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { StravaError } from "./errors.ts";
+import { StravaError } from "./errors";
 
 export const STRAVA_ORIGIN = "https://www.strava.com";
 
@@ -18,7 +18,7 @@ export function isInteger(value: unknown, min: number, max = Number.MAX_SAFE_INT
 export function stravaId(value: unknown): string | null {
   if (isInteger(value, 1)) return String(value);
   if (typeof value !== "string" || !/^[1-9]\d{0,18}$/.test(value)) return null;
-  return BigInt(value) <= 9_223_372_036_854_775_807n ? value : null;
+  return BigInt(value) <= BigInt("9223372036854775807") ? value : null;
 }
 
 export function recordId(value: unknown): string | null {

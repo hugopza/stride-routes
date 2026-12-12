@@ -43,6 +43,19 @@ describe("Strava activity reads", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("reads the recording of a run without asking for its position", async () => {
+    const fetch = vi.fn<StravaFetch>()
+      .mockResolvedValueOnce(Response.json({ time: { data: [0, 1] }, distance: { data: [0, 3.1] }, heartrate: { data: "x" } }))
+      .mockResolvedValueOnce(Response.json([]));
+    const client = createStravaClient({ fetch });
+    await expect(client.getActivityStreams(accessToken, 501)).resolves.toEqual({ time: [0, 1], distance: [0, 3.1], heartrate: null, altitude: null, cadence: null });
+    const url = new URL(String(fetch.mock.calls[0]?.[0]));
+    expect(url.pathname).toBe("/api/v3/activities/501/streams");
+    expect(url.searchParams.get("keys")).toBe("time,distance,heartrate,altitude,cadence");
+    await expect(client.getActivityStreams(accessToken, 501)).rejects.toMatchObject({ code: "invalid_response" });
+    await expect(client.getActivityStreams(accessToken, "501/..")).rejects.toMatchObject({ code: "invalid_input" });
+  });
+
   it("can check which athlete the authenticated connection belongs to", async () => {
     const fetch = vi.fn<StravaFetch>().mockResolvedValueOnce(Response.json({ id: 101, email: "discard@example.test" }));
     const client = createStravaClient({ fetch });

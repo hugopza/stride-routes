@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { StravaError } from "./errors.ts";
-import { nonEmptyString } from "./internal.ts";
+import { StravaError } from "./errors";
+import { nonEmptyString } from "./internal";
 
 const KEY_BYTES = 32;
 const NONCE_BYTES = 12;

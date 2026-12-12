@@ -1,6 +1,6 @@
-import type { ActivityResult, StravaClient } from "./api.ts";
-import { StravaError, StravaHttpError } from "./errors.ts";
-import { constantTimeEqual, isInteger, isRecord, nonEmptyString, singleQueryValue, stravaId } from "./internal.ts";
+import type { ActivityResult, StravaClient } from "./api";
+import { StravaError, StravaHttpError } from "./errors";
+import { constantTimeEqual, isInteger, isRecord, nonEmptyString, singleQueryValue, stravaId } from "./internal";
 
 export function validateWebhookChallenge(
   query: URLSearchParams,

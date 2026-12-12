@@ -1,5 +1,5 @@
-import { StravaError } from "./errors.ts";
-import { isRecord, nonEmptyString, recordId } from "./internal.ts";
+import { StravaError } from "./errors";
+import { isRecord, nonEmptyString, recordId } from "./internal";
 
 export interface NormalizedActivityInput {
   source: "strava";

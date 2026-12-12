@@ -1,13 +1,15 @@
-export * from "./api.ts";
-export * from "./crypto.ts";
-export * from "./errors.ts";
-export type { StravaFetch } from "./http.ts";
-export * from "./mapping.ts";
-export * from "./oauth.ts";
-export { parseRateLimitHeaders } from "./rate-limits.ts";
-export type { RateLimitBucket, RateLimitPair, RateLimits } from "./rate-limits.ts";
-export * from "./retention.ts";
-export * from "./webhook.ts";
+export * from "./api";
+export * from "./crypto";
+export * from "./errors";
+export type { StravaFetch } from "./http";
+export * from "./mapping";
+export * from "./oauth";
+export { parseRateLimitHeaders } from "./rate-limits";
+export type { RateLimitBucket, RateLimitPair, RateLimits } from "./rate-limits";
+export * from "./retention";
+export * from "./webhook";
 
-// Keep disabled while the ASK-STRAVA items in docs/strava-compliance.md are open.
-export const STRAVA_ENABLED = false;
+/** Off unless the server sets STRAVA_ENABLED=1 (see docs/strava-compliance.md before enabling). */
+export function isStravaEnabled(env: Readonly<Record<string, string | undefined>>): boolean {
+  return env.STRAVA_ENABLED === "1" || env.STRAVA_ENABLED === "true";
+}

@@ -1,12 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { StravaError, StravaHttpError } from "./errors.ts";
-import { discardBody, fetchStrava, readJson } from "./http.ts";
-import type { StravaFetch } from "./http.ts";
-import { STRAVA_ORIGIN, isInteger, isRecord, nonEmptyString, recordId, stravaId } from "./internal.ts";
-import { mapActivity } from "./mapping.ts";
-import type { NormalizedActivityInput } from "./mapping.ts";
-import { parseRateLimitHeaders, parseRetryAfter, quotaResetAt } from "./rate-limits.ts";
-import type { RateLimits } from "./rate-limits.ts";
+import { StravaError, StravaHttpError } from "./errors";
+import { discardBody, fetchStrava, readJson } from "./http";
+import type { StravaFetch } from "./http";
+import { STRAVA_ORIGIN, isInteger, isRecord, nonEmptyString, recordId, stravaId } from "./internal";
+import { mapActivity } from "./mapping";
+import type { NormalizedActivityInput } from "./mapping";
+import { parseRateLimitHeaders, parseRetryAfter, quotaResetAt } from "./rate-limits";
+import type { RateLimits } from "./rate-limits";
 
 export interface ActivityQuery {
   after?: number;
@@ -43,9 +43,20 @@ export interface StravaClientConfig {
   apiHost?: "www.strava.com" | "api-v3.strava.com";
 }
 
+/** Per-second recording, as sent by Strava. Absent streams are null. Position is never requested. */
+export interface ActivityStreams {
+  time: unknown[] | null;
+  distance: unknown[] | null;
+  heartrate: unknown[] | null;
+  altitude: unknown[] | null;
+  /** Strides of one leg per minute. */
+  cadence: unknown[] | null;
+}
+
 export interface StravaClient {
   listActivities(accessToken: string, query?: ActivityQuery): Promise<ActivityPage>;
   getActivity(accessToken: string, activityId: string | number, signal?: AbortSignal): Promise<ActivityResult>;
+  getActivityStreams(accessToken: string, activityId: string | number, signal?: AbortSignal): Promise<ActivityStreams>;
   getAuthenticatedAthleteId(accessToken: string, signal?: AbortSignal): Promise<string>;
 }
 
@@ -131,6 +142,23 @@ export function createStravaClient(config: StravaClientConfig): StravaClient {
       const activity = mapActivity(body);
       if (activity.externalId !== id) throw new StravaError("invalid_response");
       return { activity, ownerId: recordId(body.athlete), rateLimits };
+    },
+    async getActivityStreams(accessToken, activityId, signal) {
+      const id = stravaId(activityId);
+      if (id === null) throw new StravaError("invalid_input");
+      const url = new URL(`activities/${id}/streams`, baseUrl);
+      url.searchParams.set("keys", "time,distance,heartrate,altitude,cadence");
+      url.searchParams.set("key_by_type", "true");
+      const { body } = await get(url, accessToken, signal);
+      if (!isRecord(body)) throw new StravaError("invalid_response");
+      const stream = (key: string) => {
+        const s = body[key];
+        return isRecord(s) && Array.isArray(s.data) ? s.data as unknown[] : null;
+      };
+      return {
+        time: stream("time"), distance: stream("distance"), heartrate: stream("heartrate"),
+        altitude: stream("altitude"), cadence: stream("cadence"),
+      };
     },
     async getAuthenticatedAthleteId(accessToken, signal) {
       const { body } = await get(new URL("athlete", baseUrl), accessToken, signal);

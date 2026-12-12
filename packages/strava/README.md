@@ -2,7 +2,7 @@
 
 Server-side TypeScript ESM for Stride v2. The package exports TypeScript source and uses Node built-ins and Fetch. Run it on a Node.js server or through the server build. Keep credentials, keys, access tokens, and provider responses out of browser code and logs.
 
-`STRAVA_ENABLED` defaults to `false`. Check it at the application's routes and jobs before processing live data. The open questions on storage and derived data are tracked in [Strava compliance](../../docs/strava-compliance.md). See the [security notes](../../docs/security.md) for credential storage and user isolation.
+`isStravaEnabled(process.env)` is false unless the server sets `STRAVA_ENABLED=1`. Check it at the application's routes and jobs before processing live data. The open questions on storage and derived data are tracked in [Strava compliance](../../docs/strava-compliance.md). See the [security notes](../../docs/security.md) for credential storage and user isolation.
 
 ## OAuth and tokens
 
@@ -22,7 +22,7 @@ A lost or unreadable refresh response or exhausted persistence retries produce a
 
 ## Activity reads
 
-`createStravaClient({ fetch })` requires an injected Fetch implementation. `listActivities(accessToken, { after, before, page, per_page })` takes Unix-second bounds and returns one page of neutral activities, quota metadata, and `nextPage`. A page with fewer than `per_page` activities returns `nextPage: null` and ends the backfill. Keep backfills bounded and persist the cursor. `getActivity` returns the normalized activity, its upstream owner ID when present, and quota metadata. The current API host is the default. The `apiHost` option also supports Strava's announced `api-v3.strava.com` host. [Strava API documentation](https://developers.strava.com/docs/), [API changelog](https://developers.strava.com/docs/changelog/)
+`createStravaClient({ fetch })` requires an injected Fetch implementation. `listActivities(accessToken, { after, before, page, per_page })` takes Unix-second bounds and returns one page of neutral activities, quota metadata, and `nextPage`. A page with fewer than `per_page` activities returns `nextPage: null` and ends the backfill. Keep backfills bounded and persist the cursor. `getActivityStreams` returns time, distance, heart rate, altitude and cadence of one activity, never its position. `getActivity` returns the normalized activity, its upstream owner ID when present, and quota metadata. The current API host is the default. The `apiHost` option also supports Strava's announced `api-v3.strava.com` host. [Strava API documentation](https://developers.strava.com/docs/), [API changelog](https://developers.strava.com/docs/changelog/)
 
 `mapActivity` takes an unknown JSON value. It requires a valid activity ID and a timestamp with an explicit UTC offset, normalizes the instant to ISO UTC, and uses the activity's timezone or `Europe/Madrid`. It prefers `id_str` for 64-bit IDs. Missing metrics, sport type, and privacy are `null`. Genuine zero distance, time, and elevation values are preserved. Treat unknown privacy as unresolved. Raw payloads and routes are discarded.
 

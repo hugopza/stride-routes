@@ -1,4 +1,4 @@
-import { StravaError } from "./errors.ts";
+import { StravaError } from "./errors";
 
 export type StravaFetch = (url: string, init: RequestInit & { cache: "no-store" }) => Promise<Response>;
 

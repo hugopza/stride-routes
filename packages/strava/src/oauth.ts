@@ -1,11 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { StravaError, StravaHttpError } from "./errors.ts";
-import { discardBody, fetchStrava, readJson } from "./http.ts";
-import type { StravaFetch } from "./http.ts";
+import { StravaError, StravaHttpError } from "./errors";
+import { discardBody, fetchStrava, readJson } from "./http";
+import type { StravaFetch } from "./http";
 import {
   STRAVA_ORIGIN, constantTimeEqual, isInteger, isRecord, nonEmptyString, recordId, singleQueryValue, stravaId,
-} from "./internal.ts";
-import { parseRateLimitHeaders, parseRetryAfter } from "./rate-limits.ts";
+} from "./internal";
+import { parseRateLimitHeaders, parseRetryAfter } from "./rate-limits";
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const REFRESH_WINDOW_MS = 5 * 60 * 1000;

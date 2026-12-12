@@ -25,7 +25,7 @@ export class StravaError extends Error {
     this.code = code;
   }
 }
-import type { RateLimits } from "./rate-limits.ts";
+import type { RateLimits } from "./rate-limits";
 
 
 export class StravaHttpError extends StravaError {

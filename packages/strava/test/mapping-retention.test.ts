@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getPurgeDeadline, mapActivity, shouldPurge, STRAVA_ENABLED } from "../src/index.ts";
+import { getPurgeDeadline, mapActivity, shouldPurge, isStravaEnabled } from "../src/index.ts";
 import { activityJson } from "./fixtures.ts";
 
 describe("activity mapping", () => {
@@ -79,6 +79,8 @@ describe("retention", () => {
   });
 
   it("keeps the integration disabled", () => {
-    expect(STRAVA_ENABLED).toBe(false);
+    expect(isStravaEnabled({})).toBe(false);
+    expect(isStravaEnabled({ STRAVA_ENABLED: "0" })).toBe(false);
+    expect(isStravaEnabled({ STRAVA_ENABLED: "1" })).toBe(true);
   });
 });

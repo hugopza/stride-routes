@@ -1,5 +1,5 @@
-import { StravaError } from "./errors.ts";
-import { isInteger } from "./internal.ts";
+import { StravaError } from "./errors";
+import { isInteger } from "./internal";
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
