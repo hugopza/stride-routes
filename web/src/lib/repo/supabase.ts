@@ -1,16 +1,19 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { AddActivityResult, NewCheckIn, StrideRepository } from "./types";
+import type { AddActivityResult, MergeResult, NewCheckIn, StrideRepository } from "./types";
+import { mergeBundle } from "./merge-bundle";
 import { STORAGE_PREFIX, type KeyValueStore } from "./storage";
 import { findDuplicate } from "../duplicates";
 import { activeVersion, carryStatuses, planRedo, planUndo, type HistoryMove } from "../plan-history";
 import { isConnectivityError, isOnline, readCached, writeCached } from "../offline-cache";
 import { ENGINE_VERSION } from "../engine";
+import { SYNCED_IN_ENGINE, hideSyncedDuplicates, isSynced } from "../sync/synced-activities";
 import { demoAvailability, demoPreferences } from "../demo/seed";
-import type { PlanVersion as CorePlanVersion, PredictionSnapshot as CorePredictionSnapshot } from "@stride/core";
+import { SPLITS_VERSION, type PlanVersion as CorePlanVersion, type PredictionSnapshot as CorePredictionSnapshot, type RunDetail } from "@stride/core";
 import type {
   Activity,
   Availability,
   CheckIn,
+  EffortPatch,
   ExportBundle,
   NewActivityInput,
   NewPlanVersion,
@@ -48,6 +51,8 @@ function toActivity(r: Row): Activity {
     createdAt: String(r.created_at),
     maxHr: num(r.max_hr),
     effort: (str(r.declared_effort) as Activity["effort"]) ?? null,
+    // Column of migration 0006: absent until it is applied, and then the option is not offered.
+    ...("stopped_early" in r ? { stoppedEarly: r.stopped_early === true } : {}),
   };
 }
 
@@ -268,10 +273,29 @@ export class SupabaseRepository implements StrideRepository {
 
   async listActivities(): Promise<Activity[]> {
     const rows = this.check(
-      await this.sb.from("activities").select("*").is("deleted_at", null).order("start_local", { ascending: false }).limit(500),
+      await this.sb.from("activities").select("*").order("start_local", { ascending: false }).limit(500),
     ) as Row[];
     await this.markSynced();
-    return rows.map(toActivity);
+    // Synced rows past their retention deadline are not shown; the sync renews or deletes them.
+    const now = Date.now();
+    const live = rows.filter((r) => r.expires_at == null || Date.parse(String(r.expires_at)) > now);
+    const details = await this.runDetails(now);
+    // Deleted copies are read only to hide the same workout from another source.
+    const deleted = live.filter((r) => r.deleted_at != null).map(toActivity);
+    const all = live.filter((r) => r.deleted_at == null).map(toActivity).map((a) => (details.has(a.id) ? { ...a, detail: details.get(a.id) } : a));
+    if (!all.some(isSynced)) return all;
+    const linked = this.check(await this.sb.from("manual_checkins").select("activity_id").not("activity_id", "is", null)) as Row[];
+    return hideSyncedDuplicates(all, new Set(linked.map((c) => String(c.activity_id))), deleted);
+  }
+  /** Splits by activity id. An extra: without migration 0007, or if it cannot be read, the app goes on without them. */
+  private async runDetails(now: number): Promise<Map<string, RunDetail>> {
+    const res = await this.sb.from("activity_splits").select("activity_id,version,detail,expires_at").eq("status", "ok").limit(500);
+    if (res.error) return new Map();
+    return new Map(
+      (res.data as Row[])
+        .filter((r) => Number(r.version) === SPLITS_VERSION && (r.expires_at == null || Date.parse(String(r.expires_at)) > now))
+        .map((r) => [String(r.activity_id), r.detail as RunDetail]),
+    );
   }
   async addActivity(input: NewActivityInput, opts?: { allowDuplicate?: boolean }): Promise<AddActivityResult> {
     const dup = findDuplicate(input, await this.listActivities());
@@ -300,7 +324,15 @@ export class SupabaseRepository implements StrideRepository {
     return { status: "saved", activity: toActivity(row) };
   }
   async deleteActivity(id: string) {
-    this.check(await this.sb.from("activities").delete().eq("id", id));
+    // A synced activity is only hidden: the next sync would bring a deleted row back.
+    this.check(await this.sb.from("activities").update({ deleted_at: new Date().toISOString() }).eq("id", id).neq("provenance", "manual"));
+    this.check(await this.sb.from("activities").delete().eq("id", id).eq("provenance", "manual"));
+  }
+
+  async setActivityEffort(id: string, patch: EffortPatch) {
+    const row: Row = { declared_effort: patch.effort };
+    if (patch.stoppedEarly !== undefined) row.stopped_early = patch.stoppedEarly;
+    this.check(await this.sb.from("activities").update(row).eq("id", id));
   }
 
   async listCheckins(): Promise<CheckIn[]> {
@@ -529,9 +561,14 @@ export class SupabaseRepository implements StrideRepository {
     return readCached(this.cache, "lastSync", await this.currentUserId());
   }
 
+  async isSynthetic(): Promise<boolean> {
+    return false;
+  }
+
   async exportAll(): Promise<ExportBundle> {
-    // Only first-party data (manual + derived). Strava-sourced rows are
-    // excluded until export of API data is verified against the API terms.
+    // Strava API rows are excluded until their export is verified against the API
+    // terms. While a Strava account is connected, plans and predictions may derive
+    // from them: excluded too (the plan is rebuilt on import).
     const [profile, race, availability, preferences, activities, checkins, planVersions, predictions] = await Promise.all([
       this.getProfile(),
       this.getRace(),
@@ -542,6 +579,8 @@ export class SupabaseRepository implements StrideRepository {
       this.listPlanVersions(),
       this.listPredictions(),
     ]);
+    const { data: connection, error } = await this.sb.from("source_connections").select("id").eq("provider", "strava").limit(1);
+    const derived = SYNCED_IN_ENGINE && (!!error || !!connection?.length || activities.some((a) => a.provenance === "strava"));
     return {
       exportedAt: new Date().toISOString(),
       schema: "stride-export-v1",
@@ -550,11 +589,16 @@ export class SupabaseRepository implements StrideRepository {
       race,
       availability,
       preferences,
-      activities: activities.filter((a) => a.provenance !== "strava"),
+      // Splits are read again from the source.
+      activities: activities.filter((a) => a.provenance !== "strava").map((a) => ({ ...a, detail: undefined })),
       checkins,
-      planVersions,
-      predictions,
+      planVersions: derived ? [] : planVersions,
+      predictions: derived ? [] : predictions,
     };
+  }
+
+  async mergeAll(bundle: ExportBundle): Promise<MergeResult> {
+    return mergeBundle(this.sb, await this.uid(), bundle);
   }
 
   async deleteAllLocal() {

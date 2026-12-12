@@ -9,7 +9,8 @@
  * planning only; the check-ins themselves are stored unchanged).
  */
 import type { PlanChange } from "@stride/core";
-import type { CheckIn, ISODate } from "./types";
+import { ACUTE_PAIN, sameSite } from "./pain";
+import type { CheckIn, ISODate, PainDetails } from "./types";
 import { STORAGE_PREFIX, type KeyValueStore } from "./repo/storage";
 
 export type SafetyCause = "pain" | "illness" | "heat" | "fatigue" | "red_flag";
@@ -89,20 +90,37 @@ export interface ConsentSplit {
   pendingFingerprints: string[];
 }
 
+/**
+ * The daily answer about a pain that is not worse than the one already decided about follows that
+ * decision: "the same as yesterday" is not a new proposal every day. Anything worse asks again.
+ */
+function followsDecision(c: CheckIn, earlier: CheckIn): boolean {
+  const [d, e] = [c.painDetails, earlier.painDetails ?? {}];
+  if (!c.pain || !d?.followUp || !sameSite(c.painNote, earlier.painNote) || d.worsening) return false;
+  if (c.feeling != null || c.reasons.length || c.illness?.length || c.heat) return false;
+  const level = (x: PainDetails) => x.severity ?? ACUTE_PAIN;
+  return level(d) <= level(e) && STOP_FLAGS.every((f) => !d[f] || e[f] === true);
+}
+const STOP_FLAGS = ["altersGait", "cannotBearWeight", "swelling", "numbness"] as const;
+
 export function splitByConsent(checkins: CheckIn[], decisions: SafetyDecision[]): ConsentSplit {
   const accepted = new Set(decisions.filter((d) => d.decision === "accepted").flatMap((d) => d.fingerprints));
   const kept = new Set(decisions.filter((d) => d.decision === "kept").flatMap((d) => d.fingerprints));
+  const decided: { c: CheckIn; kept: boolean }[] = [];
   const pending: CheckIn[] = [];
   const pendingFingerprints: string[] = [];
   const planCheckins: CheckIn[] = [];
   const proposalCheckins: CheckIn[] = [];
-  for (const c of checkins) {
+  // Oldest first: a daily answer can follow what was decided about the pain it belongs to.
+  for (const c of [...checkins].sort((a, b) => a.date.localeCompare(b.date))) {
     const fp = safetyFingerprint(c);
+    const before = fp && !accepted.has(fp) && !kept.has(fp) ? decided.findLast((d) => followsDecision(c, d.c)) : undefined;
+    if (c.pain && fp && (before || accepted.has(fp) || kept.has(fp))) decided.push({ c, kept: before?.kept ?? kept.has(fp) });
     // Red flags keep the core hold semantics: always applied, never "kept".
-    if (!fp || accepted.has(fp) || hasRedFlag(c)) {
+    if (!fp || accepted.has(fp) || hasRedFlag(c) || before?.kept === false) {
       planCheckins.push(c);
       proposalCheckins.push(c);
-    } else if (kept.has(fp)) {
+    } else if (kept.has(fp) || before) {
       planCheckins.push(stripSafety(c));
       proposalCheckins.push(stripSafety(c));
     } else {

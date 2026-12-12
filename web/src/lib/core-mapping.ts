@@ -15,7 +15,7 @@
  *   report of marked fatigue). Sleep hours are never invented. Pain without a
  *   score keeps `severity` undefined, which core treats conservatively.
  * - Activities: local wall time + profile timezone → ISO instant. Declared
- *   effort "race"/"test" → max_test (race = official), "controlled" → controlled.
+ *   effort "race"/"test" → max_test (race = official), "controlled" → undeclared (see below).
  * Missing values stay null/undefined, never 0.
  */
 import {
@@ -35,7 +35,9 @@ import {
   type PlanItem as CorePlanItem,
   type PlanPhase,
   type RaceGoal,
+  type PlanVersion as CorePlanVersion,
   type RawActivity,
+  type RunBlock,
   type RulesConfig,
   type RunSessionType,
   type TrainingPreferences,
@@ -94,12 +96,13 @@ export function toRawActivity(a: Activity, timezone: string = DEFAULT_TZ, postRp
     rpe: rpe ?? null,
     notes: a.notes,
   };
+  if (a.stoppedEarly) raw.stoppedEarly = true;
   if (a.effort === "race" || a.effort === "test") {
     raw.declaredEffort = "max_test";
     raw.isOfficialRace = a.effort === "race";
-  } else if (a.effort === "controlled") {
-    raw.declaredEffort = "controlled";
   }
+  // "controlled" is not passed on: the old option was read as "normal training", and an easy
+  // run declared as an effort made the estimate far too slow. Core infers it from pace and HR.
   return raw;
 }
 
@@ -153,7 +156,8 @@ export function hasWellnessData(c: CheckIn): boolean {
     c.symptomFree === true ||
     c.medicalClearance === true ||
     c.walkingPainFree === true ||
-    c.painFreeRun === true
+    c.painFreeRun === true ||
+    c.painDetails?.gone === true
   );
 }
 
@@ -171,6 +175,9 @@ export function toCoreCheckIn(c: CheckIn): CoreCheckIn {
     if (d.swelling) out.pain.swelling = true;
     if (d.numbness) out.pain.numbness = true;
     if (d.worsening) out.pain.worsening = true;
+    if (d.followUp) out.pain.followUp = true;
+  } else if (c.painDetails?.gone) {
+    out.painResolved = [c.painNote?.trim() || UNSPECIFIED_PAIN_LOCATION];
   }
   if (c.symptoms?.length) out.symptoms = [...c.symptoms];
   if (c.illness?.length) out.illnessSymptoms = [...c.illness];
@@ -248,6 +255,7 @@ const RUN_TYPE: Record<RunSessionType, SessionType> = {
   tempo: "tempo",
   progressive: "tempo",
   hm_specific: "tempo",
+  goal_pace: "tempo",
   intervals: "intervals",
   test: "intervals",
 };
@@ -273,10 +281,58 @@ const ZONE_CA: Record<string, string> = {
   threshold: "llindar",
   interval: "intervals",
   hm: "ritme de mitja",
+  goal: "ritme objectiu",
   test: "test",
 };
 
 const km = (m: number) => `${(m / 1000).toLocaleString("ca-ES", { maximumFractionDigits: 1 })} km`;
+
+/** Blocks that are the point of the session: everything harder than easy running. */
+export function workBlocks(item: CorePlanItem | null | undefined): RunBlock[] {
+  return (item?.run?.blocks ?? []).filter((b) => b.zone !== "easy");
+}
+
+const blockMinutes = (b: RunBlock) => b.reps * (b.workMin ?? ((b.workDistanceM ?? 0) / 1000) * 5);
+
+/** The block whose pace names the session. A long run stays an easy run, even with a stretch at goal pace. */
+export function mainWorkBlock(item: CorePlanItem | null | undefined): RunBlock | null {
+  if (!item?.run || item.run.type === "long") return null;
+  return workBlocks(item).reduce<RunBlock | null>((m, b) => (m === null || blockMinutes(b) > blockMinutes(m) ? b : m), null);
+}
+
+/** Pace shown for the session: the work of a quality session, the easy range of the rest. */
+export function sessionPace(item: CorePlanItem): { min: number; max: number } | null {
+  const main = mainWorkBlock(item);
+  return main ? main.paceSPerKm : (item.run?.paceSPerKm ?? null);
+}
+
+/**
+ * Where each kind of session comes from, in plain words. Studies are only quoted for what
+ * they found (research/evidence-matrix.md); the rest is said to be a criterion of the app.
+ */
+const SOURCE_CA: Partial<Record<RunSessionType | "strength", string>> = {
+  goal_pace: "D’on surt: pràctica habitual d’entrenadors. Cap estudi fixa quants minuts calen; la progressió és criteri de l’app.",
+  hm_specific: "D’on surt: pràctica habitual d’entrenadors.",
+  tempo: "D’on surt: els corredors experimentats solen fer feina sostinguda cada setmana, amb dies suaus entre els forts (Casado i col., 2022).",
+  intervals: "D’on surt: les sèries ajuden a gastar menys energia al mateix ritme (revisió de Barnes i Kilding, 2015).",
+  long: "D’on surt: en corredors populars de mitja, fer més de 32 km setmanals i tirades més llargues va anar lligat a acabar més ràpid (Fokkema i col., 2020). L’augment màxim del 10 % és criteri de l’app.",
+  easy: "D’on surt: els corredors experimentats fan la major part dels quilòmetres suaus (Casado i col., 2022).",
+  taper: "D’on surt: baixar el volum unes dues setmanes i mantenir el ritme millora el rendiment (Bosquet i col., 2007; Wang i col., 2023).",
+  test: "D’on surt: criteri de l’app, per ajustar els ritmes a la teva forma real.",
+};
+
+/** Reason shown to the runner: why this session is here and where the idea comes from. */
+export function reasonText(item: CorePlanItem): string {
+  const why = item.reasons.map((r) => r.text).join(" ") || "Sessió generada pel motor determinista.";
+  const source = item.run && !item.blockedBySafety ? SOURCE_CA[item.run.type] : undefined;
+  return source ? `${why} ${source}` : why;
+}
+
+/** What the plan had to leave out in the weeks shown, and why (runs or gym below the settings). */
+export function planNotes(core: CorePlanVersion | null | undefined, today: string): string[] {
+  const shown = (core?.summary.notes ?? []).filter((n) => (n.key === "run_days_short" || n.key === "gym_below_min") && String(n.params?.to ?? today) >= today);
+  return [...new Set(shown.map((n) => n.text))];
+}
 
 /** Human description of a core item (Catalan). */
 export function describeCoreItem(item: CorePlanItem): string {
@@ -306,7 +362,7 @@ export function describeCoreItem(item: CorePlanItem): string {
  * that are tracking data, not plan content ("done" / "missed").
  */
 export function toWebItem(item: CorePlanItem, previous?: PlanItem): PlanItem {
-  const pace = item.run?.paceSPerKm ?? null;
+  const pace = sessionPace(item);
   const carried = previous && (previous.status === "done" || previous.status === "missed") ? previous.status : "planned";
   return {
     id: item.id,
@@ -318,7 +374,7 @@ export function toWebItem(item: CorePlanItem, previous?: PlanItem): PlanItem {
     paceMinSecPerKm: pace ? Math.round(pace.min) : null,
     paceMaxSecPerKm: pace ? Math.round(pace.max) : null,
     description: describeCoreItem(item),
-    reason: item.reasons.map((r) => r.text).join(" ") || "Sessió generada pel motor determinista.",
+    reason: reasonText(item),
     phase: item.kind === "race" ? "race" : PHASE[item.phase],
     status: item.blockedBySafety ? "planned" : carried,
     key: item.isHard,

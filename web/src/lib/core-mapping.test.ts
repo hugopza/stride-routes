@@ -43,7 +43,7 @@ describe("activities → core RawActivity", () => {
   it("maps declared efforts and sports", () => {
     expect(toRawActivity(act({ effort: "race" }))).toMatchObject({ declaredEffort: "max_test", isOfficialRace: true });
     expect(toRawActivity(act({ effort: "test" }))).toMatchObject({ declaredEffort: "max_test", isOfficialRace: false });
-    expect(toRawActivity(act({ effort: "controlled" })).declaredEffort).toBe("controlled");
+    expect(toRawActivity(act({ effort: "controlled" })).declaredEffort).toBeUndefined(); // old marks: inferred, not declared
     expect(toRawActivity(act({ sport: "gym", distanceM: null })).sport).toBe("WeightTraining");
   });
 
@@ -69,6 +69,8 @@ describe("check-ins → core CheckIn", () => {
     expect(c.pain).toEqual({ location: UNSPECIFIED_PAIN_LOCATION });
     const d = toCoreCheckIn(ci({ pain: true, painNote: "genoll", painDetails: { severity: 2, altersGait: true } }));
     expect(d.pain).toEqual({ location: "genoll", severity: 2, altersGait: true });
+    expect(toCoreCheckIn(ci({ painNote: "genoll", painDetails: { gone: true, followUp: true } }))).toEqual({ date: "2027-01-12", painResolved: ["genoll"] });
+    expect(toCoreCheckIn(ci({ pain: true, painDetails: { severity: 1, followUp: true } })).pain).toMatchObject({ followUp: true });
   });
 
   it("maps illness, heat, red flags and attestations", () => {

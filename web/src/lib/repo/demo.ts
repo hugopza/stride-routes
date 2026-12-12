@@ -9,6 +9,7 @@ import type {
   Activity,
   Availability,
   CheckIn,
+  EffortPatch,
   ExportBundle,
   NewActivityInput,
   NewPlanVersion,
@@ -99,7 +100,9 @@ export class DemoRepository implements StrideRepository {
   }
 
   async listActivities(): Promise<Activity[]> {
-    return clone(this.read().activities).sort((a, b) => b.startLocal.localeCompare(a.startLocal));
+    return clone(this.read().activities)
+      .map((a) => ({ ...a, stoppedEarly: a.stoppedEarly === true }))
+      .sort((a, b) => b.startLocal.localeCompare(a.startLocal));
   }
 
   async addActivity(input: NewActivityInput, opts?: { allowDuplicate?: boolean }): Promise<AddActivityResult> {
@@ -129,6 +132,13 @@ export class DemoRepository implements StrideRepository {
 
   async deleteActivity(id: string) {
     this.write((db) => void (db.activities = db.activities.filter((a) => a.id !== id)));
+  }
+
+  async setActivityEffort(id: string, patch: EffortPatch) {
+    this.write((db) => {
+      const a = db.activities.find((x) => x.id === id);
+      if (a) Object.assign(a, patch);
+    });
   }
 
   async listCheckins(): Promise<CheckIn[]> {
@@ -212,6 +222,33 @@ export class DemoRepository implements StrideRepository {
 
   async getLastSync(): Promise<string | null> {
     return this.read().lastWriteAt;
+  }
+
+  async isSynthetic(): Promise<boolean> {
+    return this.read().personal !== true;
+  }
+
+  async importAll(bundle: ExportBundle) {
+    const at = this.now().toISOString();
+    const b = clone(bundle);
+    if (!b.profile) throw new Error("import: profile missing");
+    const db: DemoDB = {
+      schema: DEMO_SCHEMA,
+      personal: !b.activities.some((a) => a.provenance === "demo"),
+      seededAt: at,
+      lastWriteAt: at,
+      profile: b.profile,
+      race: b.race,
+      availability: b.availability,
+      preferences: b.preferences,
+      activities: b.activities,
+      checkins: b.checkins,
+      planVersions: b.planVersions,
+      predictions: b.predictions,
+    };
+    // Write first (it may throw on quota), then drop leftovers of the previous runner (safety decisions…).
+    this.store.set(DEMO_KEY, JSON.stringify(db));
+    for (const k of this.store.keys()) if (k.startsWith(STORAGE_PREFIX) && k !== DEMO_KEY) this.store.remove(k);
   }
 
   async exportAll(): Promise<ExportBundle> {

@@ -32,6 +32,22 @@ describe("safety consent", () => {
     expect(kept.pending).toHaveLength(0);
   });
 
+  it("a daily answer follows the decision about the same pain, unless it is worse", () => {
+    const first = ci("p", { pain: true, painNote: "genoll", painDetails: { severity: 5 } });
+    const next = (d: CheckIn["painDetails"], painNote: string | null = "genoll") => ci("n", { date: "2027-01-11", pain: true, painNote, painDetails: { followUp: true, ...d } });
+    for (const decision of ["kept", "accepted"] as const) {
+      const d: SafetyDecision[] = [{ key: "k", decision, at: "", date: "2027-01-10", cause: "pain", fingerprints: [safetyFingerprint(first)!], changes: [] }];
+      for (const same of [{ severity: 5 }, { severity: 2 }]) {
+        const s = splitByConsent([next(same), first], d);
+        expect(s.pending).toEqual([]);
+        expect(s.planCheckins.find((c) => c.id === "n")?.pain).toBe(decision === "accepted");
+      }
+      for (const worse of [{ severity: 6 }, { severity: 5, worsening: true }, { severity: 3, altersGait: true }]) expect(splitByConsent([first, next(worse)], d).pending).toHaveLength(1);
+      expect(splitByConsent([first, next({ severity: 2 }, "turmell")], d).pending).toHaveLength(1);
+      expect(splitByConsent([first, { ...next({ severity: 5 }), painDetails: { severity: 5 } }], d).pending).toHaveLength(1);
+    }
+  });
+
   it("red flags are always applied (core hold semantics)", () => {
     const rf = ci("r", { symptoms: ["chest_pain"] });
     const s = splitByConsent([rf], []);

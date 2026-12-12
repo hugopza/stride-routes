@@ -3,6 +3,7 @@ import type {
   PlanVersion as CorePlanVersion,
   PredictionSnapshot as CorePredictionSnapshot,
   RedFlagSymptom as CoreRedFlagSymptom,
+  RunDetail,
 } from "@stride/core";
 
 /**
@@ -14,7 +15,7 @@ import type {
 export type ISODate = string; // YYYY-MM-DD (calendar date in the user's timezone)
 export type ISODateTime = string; // full ISO 8601 with offset
 
-export type Provenance = "manual" | "strava" | "demo";
+export type Provenance = "manual" | "strava" | "intervals" | "demo";
 
 export type Weekday = 0 | 1 | 2 | 3 | 4 | 5 | 6; // 0 = Monday … 6 = Sunday (ISO order)
 
@@ -79,6 +80,19 @@ export interface Activity {
   maxHr?: number | null;
   /** User-declared effort: official race, max test or controlled effort. null/undefined = not declared. */
   effort?: ActivityEffort | null;
+  /**
+   * The runner stopped before the planned end. Never a finished test or race.
+   * undefined = this store cannot keep it yet (column of migration 0006).
+   */
+  stoppedEarly?: boolean;
+  /** Splits and stretches computed from the recording. Display only: the engines never read it. undefined = not available. */
+  detail?: RunDetail;
+}
+
+export interface EffortPatch {
+  effort: ActivityEffort | null;
+  /** Omit when the store cannot keep it. */
+  stoppedEarly?: boolean;
 }
 
 export type ActivityEffort = "race" | "test" | "controlled";
@@ -111,6 +125,10 @@ export interface PainDetails {
   swelling?: boolean;
   numbness?: boolean;
   worsening?: boolean;
+  /** Answer to the daily question about a pain already reported, not a new report. */
+  followUp?: boolean;
+  /** With `pain: false`: the runner says the pain at `painNote` is gone. */
+  gone?: boolean;
 }
 
 export interface CheckIn {

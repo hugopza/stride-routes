@@ -14,11 +14,14 @@ import type {
   Profile,
   Race,
 } from "../types";
+import { analyzeRun, type RunDetail } from "@stride/core";
 import { addDays, weekdayOf } from "../time";
 import { ENGINE_VERSION, HALF_MARATHON_M, computeEngineState, createInitialPlan, snapshotIfChanged } from "../engine";
 
 export interface DemoDB {
   schema: 2;
+  /** True once the user's own copy was imported: no longer the fictional runner. */
+  personal?: boolean;
   seededAt: string;
   lastWriteAt: string;
   profile: Profile;
@@ -41,6 +44,24 @@ export function prng(seed: number) {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/** A made-up recording that matches the totals of the activity: gentle hills and a slower start. */
+function demoDetail(a: Activity): RunDetail | undefined {
+  if (a.sport !== "run" || a.distanceM == null || a.movingTimeSec == null) return undefined;
+  const total = a.movingTimeSec;
+  const time = Array.from({ length: Math.floor(total / 5) }, (_, i) => i * 5).concat(total);
+  const metres = time.map((t) => t - 25 * Math.sin(t / 170) - Math.min(t, 300) * 0.06);
+  const scale = a.distanceM / metres[metres.length - 1];
+  return (
+    analyzeRun({
+      time,
+      distance: metres.map((m) => m * scale),
+      heartRate: time.map((t) => (a.avgHr == null ? null : Math.round(a.avgHr - 14 * Math.exp(-t / 240) + 3 * Math.sin(t / 200)))),
+      altitude: time.map((t) => 120 + 9 * Math.sin(t / 260)),
+      cadence: time.map(() => 170),
+    }) ?? undefined
+  );
 }
 
 export const DEMO_USER_ID = "00000000-0000-4000-8000-000000000001";
@@ -231,7 +252,8 @@ export function seedDemo(today: ISODate, nowIso: string = new Date().toISOString
     race,
     availability,
     preferences,
-    activities,
+    // Splits are display only: added last, so nothing above can depend on them.
+    activities: activities.map((x) => (x.startLocal.slice(0, 10) >= addDays(today, -21) ? { ...x, detail: demoDetail(x) } : x)),
     checkins,
     planVersions,
     predictions,

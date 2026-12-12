@@ -2,6 +2,7 @@ import type {
   Activity,
   Availability,
   CheckIn,
+  EffortPatch,
   ExportBundle,
   NewActivityInput,
   NewPlanVersion,
@@ -23,6 +24,12 @@ export type NewCheckIn = Omit<CheckIn, "id" | "createdAt">;
  * Single data API used by the UI. Implemented by the local demo store and by
  * Supabase (RLS-protected). Components never talk to storage directly.
  */
+export interface MergeResult {
+  /** Rows added. */
+  activities: number;
+  checkins: number;
+}
+
 export interface StrideRepository {
   readonly mode: "demo" | "supabase";
 
@@ -44,6 +51,8 @@ export interface StrideRepository {
   listActivities(): Promise<Activity[]>;
   addActivity(input: NewActivityInput, opts?: { allowDuplicate?: boolean }): Promise<AddActivityResult>;
   deleteActivity(id: string): Promise<void>;
+  /** What the runner says the activity was. Also for synced activities: a sync never overwrites it. */
+  setActivityEffort(id: string, patch: EffortPatch): Promise<void>;
 
   listCheckins(): Promise<CheckIn[]>;
   addCheckin(checkin: NewCheckIn): Promise<CheckIn>;
@@ -68,7 +77,14 @@ export interface StrideRepository {
   /** ISO datetime of last successful sync with the source of truth (null = never). */
   getLastSync(): Promise<string | null>;
 
+  /** True while the data shown is the fictional demo runner. */
+  isSynthetic(): Promise<boolean>;
+
   exportAll(): Promise<ExportBundle>;
+  /** Replace everything on this device with a validated copy. Local store only. */
+  importAll?(bundle: ExportBundle): Promise<void>;
+  /** Add what is missing from a validated copy; never deletes or overwrites. Account store only. Safe to repeat. */
+  mergeAll?(bundle: ExportBundle): Promise<MergeResult>;
   /** Removes data held on this device (demo store or private caches). */
   deleteAllLocal(): Promise<void>;
 }

@@ -2,7 +2,7 @@
  * Engine adapter. The UI ONLY talks to the engines through this module.
  *
  * Plan generation, replanning, validation, predictions, load and recovery are
- * all delegated to `@stride/core` (v0.2.0). Type mapping lives in
+ * all delegated to `@stride/core` (v0.3.3). Type mapping lives in
  * `core-mapping.ts`; this file orchestrates core calls for the web flows.
  *
  * Web-only logic kept here (core has no equivalent):
@@ -20,6 +20,7 @@ import {
   ENGINE_VERSION as CORE_ENGINE_VERSION,
   HALF_MARATHON_M as CORE_HALF_MARATHON_M,
   RULES_VERSION as CORE_RULES_VERSION,
+  SAME_PLAN_VERSIONS,
   addDays as coreAddDays,
   buildRunSession,
   computeLoad,
@@ -57,6 +58,9 @@ import {
   type ValidationContext,
   type ValidationResult,
   type Violation,
+  goalPaceRange,
+  planSeason,
+  type SeasonPlan,
 } from "@stride/core";
 import type {
   Activity,
@@ -81,11 +85,11 @@ import {
 } from "./core-mapping";
 
 export { CORE_ENGINE_VERSION, CORE_RULES_VERSION };
-export const ENGINE_VERSION = `web-adapter-0.2.0+core-${CORE_ENGINE_VERSION}`;
+export const ENGINE_VERSION = `web-adapter-0.3.3+core-${CORE_ENGINE_VERSION}`;
 
 /** Web-only parameters (Race Center). Everything else comes from core `DEFAULT_RULES`. */
 export const RULES = {
-  version: `web-0.2.0+rules-${CORE_RULES_VERSION}`,
+  version: `web-0.3.3+rules-${CORE_RULES_VERSION}`,
   riegelExponent: DEFAULT_RULES.prediction.riegelK,
   negativeSplitDelta: 0.01,
   gpsOverDistancePct: 0.01,
@@ -406,6 +410,10 @@ export function refreshPlan(state: EngineState, active: PlanVersion | null, hist
   const events = detectEvents(state, active, history);
   const safetyChanged = state.safetyKey !== active.safetyKey;
   const rolled = prev.startDate < today;
+  // A plan made with older rules is rebuilt once. If the runner undoes it, it stays undone.
+  if (prev.engineVersion !== CORE_ENGINE_VERSION && !SAME_PLAN_VERSIONS.includes(prev.engineVersion) && !history.some((v) => v.core?.engineVersion === CORE_ENGINE_VERSION)) {
+    return rebuildPlan(state, active, history, createdAt, "Pla refet amb les regles noves", events);
+  }
   if (!rolled && !safetyChanged && events.length === 0) return null;
 
   const overrides = pendingAvailabilityOverrides(active, history, today);
@@ -437,25 +445,45 @@ export function refreshPlan(state: EngineState, active: PlanVersion | null, hist
 }
 
 /**
- * Rebuild today/future from current inputs (settings changed, "Regenerar pla").
- * Past days are carried verbatim; the result is a child version, so it can be undone.
+ * Rebuild today/future from current inputs (settings, race or goal changed).
+ * Past days are carried verbatim, and so is today once a run is logged: what was done is
+ * not replanned. The result is a child version, so it can be undone.
  */
-export function rebuildPlan(state: EngineState, active: PlanVersion | null, history: PlanVersion[], createdAt: string, why: string): PlanUpdate {
+export function rebuildPlan(state: EngineState, active: PlanVersion | null, history: PlanVersion[], createdAt: string, why: string, events: PlanEvent[] = []): PlanUpdate {
   if (!active?.core) {
     const init = createInitialPlan(state, createdAt, why);
     return { ...init, next: { ...init.next, source: "user" } };
   }
   const prev = active.core;
   const today = state.today;
-  const input = buildPlanInput(state, { createdAt, overrides: pendingAvailabilityOverrides(active, history, today) });
-  const gen = generatePlan({ ...input, priorItems: prev.items.filter((i) => i.date < today && i.date >= addDays(today, -7)) });
-  const core = childVersion(prev, gen, [...prev.items.filter((i) => i.date < today), ...gen.items], [], why, createdAt);
+  const ranToday = !state.recovery.hold.active && prev.items.some((i) => i.date === today) && state.classified.some((a) => isRunActivity(a) && a.localDate === today);
+  const startDate = ranToday ? addDays(today, 1) : today;
+  const input = buildPlanInput(state, { startDate, createdAt, overrides: pendingAvailabilityOverrides(active, history, today) });
+  const gen = generatePlan({ ...input, priorItems: prev.items.filter((i) => i.date < startDate && i.date >= addDays(startDate, -7)) });
+  const core = childVersion(prev, { ...gen, startDate: today }, [...prev.items.filter((i) => i.date < startDate), ...gen.items], events, why, createdAt);
+  const items = toWebItems(core.items, active.items);
+  const missed = new Set(events.flatMap((e) => (e.type === "missed" ? [e.itemId] : [])));
+  for (const i of items) if (missed.has(i.id)) i.status = "missed";
   return {
-    next: { core, items: toWebItems(core.items, active.items), reason: why, source: "user", safetyKey: state.safetyKey },
+    next: { core, items, reason: why, source: "user", safetyKey: state.safetyKey },
     diff: diffPlans(prev, core, { fromDate: today }),
     // A rebuild is not a replan: SAFE-006 (no compensation) vs `prev` does not apply. Past copied verbatim.
     validation: validatePlan(core, validationContextFor(state, input, null)),
   };
+}
+
+/** Outline up to race day (HEUR-016): the goal, its checkpoints and its limits. Never a prediction. */
+export function seasonOutline(state: EngineState): SeasonPlan | null {
+  return planSeason(buildPlanInput(state, { createdAt: state.inputs.nowIso }), DEFAULT_RULES, {
+    conservative: state.load.unknownGap === true,
+    frozen: state.recovery.freezeProgression,
+  });
+}
+
+/** True when what the runner says about an activity changes what the plan is built on. */
+export function planBasisChanged(before: EngineState, after: EngineState): boolean {
+  const key = (s: EngineState) => stableStringify({ paces: s.fitness.paceRanges, hard: s.load.lastHardDate, test: s.load.lastMaxTestDate });
+  return key(before) !== key(after);
 }
 
 /** Diff of the active version against its parent (what the last change did), from `today`. */
@@ -494,6 +522,8 @@ function paceContextOf(state: EngineState): { easyPaceSPerKm: number; paces: Par
   // Mirrors core `paceContext` (not exported).
   const paces: Partial<Record<PaceZone, Range | null>> = {};
   for (const pr of state.fitness.paceRanges) paces[pr.zone] = pr.paceSPerKm;
+  const goal = goalPaceRange(toRaceGoal(state.inputs.race));
+  if (goal) paces.goal = goal;
   if (paces.easy) return { easyPaceSPerKm: (paces.easy.min + paces.easy.max) / 2, paces };
   if (state.load.avgRunPaceSPerKm28 != null && state.load.avgRunPaceSPerKm28 > 0) return { easyPaceSPerKm: state.load.avgRunPaceSPerKm28 * 1.05, paces: {} };
   return { easyPaceSPerKm: DEFAULT_RULES.training.fallbackEasyPaceSPerKm, paces: {} };
