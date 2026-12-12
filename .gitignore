@@ -61,3 +61,6 @@ research/
 packages/*/RULES.md
 supabase/.temp/
 web/supabase/.temp/
+
+# Vercel project link
+.vercel

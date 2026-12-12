@@ -1,0 +1,22 @@
+# Only the web app and the packages it uses are uploaded. Everything else stays local.
+/*
+!/web
+!/packages
+.env
+.env.*
+node_modules
+.next
+.turbo
+coverage
+test-results
+playwright-report
+web/e2e
+web/supabase
+.npm-cache
+web/screenshots
+*.tsbuildinfo
+*.test.ts
+*.test.tsx
+packages/*/test
+packages/import
+*.md
