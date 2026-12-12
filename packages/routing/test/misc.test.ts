@@ -135,8 +135,8 @@ describe("summary", () => {
   it("flags missing data instead of inventing zeros", () => {
     const g = circleLoop(ORIGIN, 5000);
     const s = buildRouteSummary({
-      geometry: g, distanceM: 5000, providerDistanceM: null, providerDurationS: null, providerAscentM: null, providerDescentM: null,
-      surface: null, wayTypes: null, wayCategories: null, targetDistanceM: 5000, paceSecPerKm: null, issues: [], profile: DEFAULT_PROFILES.run_trail,
+      geometry: g, distanceM: 5000, providerDistanceM: null, providerDurationS: null,
+      surface: null, wayTypes: null, wayCategories: null, targetDistanceM: 5000, paceSecPerKm: null, turnsPerKm: 0, repetitionRatio: 0, laps: null, issues: [], profile: DEFAULT_PROFILES.run_trail,
     });
     expect(s.ascentM).toBeNull();
     expect(s.majorRoadRatio).toBeNull();
@@ -147,10 +147,10 @@ describe("summary", () => {
   it("computes surface breakdown, deviation and high-unknown flag", () => {
     const g = circleLoop(ORIGIN, 10_000);
     const s = buildRouteSummary({
-      geometry: g, distanceM: 10_500, providerDistanceM: 10_500, providerDurationS: 7000, providerAscentM: 120, providerDescentM: 118,
+      geometry: g, distanceM: 10_500, providerDistanceM: 10_500, providerDurationS: 7000,
       surface: { paved: 2000, compacted: 1000, unpaved: 2000, other: 0, unknown: 5500 }, wayTypes: null,
       wayCategories: { highway: 2100, tollways: 0, steps: 0, ferry: 0, ford: 0, classifiedM: 10_500 },
-      targetDistanceM: 10_000, paceSecPerKm: 300, issues: [], profile: DEFAULT_PROFILES.run_urban,
+      targetDistanceM: 10_000, paceSecPerKm: 300, turnsPerKm: 0, repetitionRatio: 0, laps: null, issues: [], profile: DEFAULT_PROFILES.run_urban,
     });
     expect(s.deviationPct).toBe(5);
     expect(s.surface!.ratios.unknown).toBeCloseTo(5500 / 10500);

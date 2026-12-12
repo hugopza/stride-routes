@@ -36,7 +36,8 @@ export async function POST(req: Request) {
 
 - `request` is untrusted JSON. It is validated and normalized by `normalizeRouteRequest`, which throws `InvalidRequestError` with every issue listed:
   - `profile`: `run_urban | run_trail | walk_urban | hike | bike_road | bike_gravel | bike_mtb`
-  - `shape`: `loop | out_and_back | point_to_point` (`end` is required for point-to-point)
+  - `shape`: `auto | loop | out_and_back | point_to_point` (`end` is required for point-to-point). `auto` chooses from the purpose.
+  - `purpose`: `any | easy | long | race_long | quality | intervals` (default `any`), with optional `workM` (longest hard bout), `warmupM`, `raceGainPerKm` (leave out when unknown: never guessed) and `passStartHalfway` (loops only)
   - `start {lat,lng}`, optional `waypoints` (at most 3)
   - `targetDistanceM`, or `targetDurationS` + `paceSecPerKm`. A target is optional only for point-to-point.
   - `elevation`: `flat | any | hilly` (default `any`)
@@ -46,7 +47,7 @@ export async function POST(req: Request) {
 - `deps` takes either `{ provider }` (any `RouteProvider`) or `{ apiKey, fetch?, baseUrl?, timeoutMs? }` to build the ORS provider. It also accepts `maxRequests` (integer 1–50, default 10), `concurrency` (integer 1–6, default 3), `signal`, `profiles` (overrides), `validationRules` and `onEvent`. `onEvent` is an observability hook whose events never include coordinates or keys.
 - Invalid execution options (`maxRequests: 0`, fractional numbers, NaN, a non-positive `timeoutMs`) throw `InvalidConfigError` before any provider call.
 - The result contains:
-  - `routes[]`: `id` (a fingerprint), `rank`, `geometry {lat,lng,ele?}[]`, `summary`, `warnings`, `score`, `strategy`, `attribution`, `engineVersion`
+  - `routes[]`: `id` (a fingerprint), `rank`, `geometry {lat,lng,ele?}[]`, `summary`, `warnings`, `score`, `strategy`, `fit` (see [Routes by purpose](#routes-by-purpose)), `attribution`, `engineVersion`
   - `providerRequests`
   - `rejected` (counts per reason)
   - `notes`
@@ -54,7 +55,8 @@ export async function POST(req: Request) {
 - `summary` contains:
   - measured `distanceM` and `providerDistanceM`
   - `targetDistanceM` and signed `deviationPct`
-  - `ascentM` / `descentM`, min/max elevation
+  - `ascentM` / `descentM`, min/max elevation: **estimates** from a smoothed profile (see [Climb](#climb))
+  - `turnsPerKm`, `repetitionRatio`, `laps`, `stepsM`, `stateRoadRatio`, `pedestrianRatio` (pavements count as pedestrian)
   - `estimatedDurationS` (from the pace) and `providerDurationS`
   - `surface` (metres and ratios over `paved | compacted | unpaved | other | unknown`, plus `knownRatio`)
   - `wayTypes` and `majorRoadRatio`
@@ -69,12 +71,12 @@ export async function POST(req: Request) {
   | `OffNetworkError` | off_network | 422 | ORS 2010 on a **user** point (`role`: start, end or waypoint). Engine-generated anchors that fall off the network are skipped. |
   | `NoRouteError` | no_route | 422 | ORS 2009 (`not_found`), 2004 (`limit_exceeded`), or another 4xx (`rejected`). |
   | `ProviderUnavailableError` | provider_unavailable | 503 | 5xx, network failure, timeout or malformed response. The circuit breaker opens after 2 provider-down failures with no success in between; already validated candidates are kept. |
-  | `NoValidRouteError` | no_valid_route | 422 | Candidates came back but none passed validation. `details.dominant` gives the reason, e.g. `distance_deviation` with the closest distance found. |
+  | `NoValidRouteError` | no_valid_route | 422 | Candidates came back but none passed validation. `details.dominant` gives the reason, e.g. `distance_deviation` with the closest distance found, or `unsuited_for_session` with `details.reasons`. |
   | `AbortedError` | aborted | 499 | `deps.signal` was aborted. |
 
 Other exports:
 
-- `routeToGpx(geometry, {name, description?, time?})`, `gpxFileName(name, date)`, `GPX_MIME_TYPE`
+- `routeToGpx(geometry, {name, description?, time?, waypoints?})`, `gpxFileName(name, date)`, `GPX_MIME_TYPE`
 - `computeGainLoss`, `elevationProfile`
 - validation primitives: `validateRoute`, `repetitionRatio`, `loopCompactness`, `routeSimilarity`, `findDuplicateAlternatives`, …
 - `routeFingerprint`
@@ -87,7 +89,7 @@ The old asphalt/mixed/trail selector is gone. Surface is now suitability informa
 
 | Profile | ORS profile | ORS options | Engine-side differences |
 |---|---|---|---|
-| `run_urban` | `foot-walking` | avoid `ferries` | Asphalt is not required: paved and compacted score 1, unpaved 0.75. Warns above 15 % state roads. Distance 1–50 km. |
+| `run_urban` | `foot-walking` | avoid `ferries`, `steps` | Asphalt is not required: paved and compacted score 1, unpaved 0.75. Warns above 15 % state roads. Distance 1–50 km. |
 | `run_trail` | `foot-hiking` | avoid `ferries` | Prefers unpaved/compacted. Unknown surface is penalised more heavily (it raises the "data insufficient" flag). 1–50 km. |
 | `walk_urban` | `foot-walking` | avoid `ferries` | Like `run_urban`, but more tolerant of unpaved surfaces. 0.5–30 km. |
 | `hike` | `foot-hiking` | avoid `ferries` | Prefers unpaved. Higher hilly threshold (40 m/km). 1–40 km. |
@@ -97,7 +99,7 @@ The old asphalt/mixed/trail selector is gone. Surface is now suitability informa
 
 - Ferries are forbidden for every profile.
 - `elevation` maps to ORS `steepness_difficulty` (cycling only). For foot profiles it only affects scoring, via the ascent-per-km thresholds in each profile.
-- `green` / `quiet` foot weightings exist as an opt-in (`ors.footWeightings`) but are **off by default**. The ORS docs are ambiguous about the value format (0/1 vs `{factor}`), so they should be tested against the live API first.
+- `green` / `quiet` foot weightings exist as an opt-in (`ors.footWeightings`) but are **off by default**. Tested live on 2026-12-12: the format is a plain number, and they work in Germany, but the hosted server has no green or noise data for Spain, so they change nothing there. Do not present a route as "green" or "quiet" because of them.
 - Every number is in `DEFAULT_PROFILES` and can be overridden through `deps.profiles`.
 
 ## Pipeline
@@ -112,8 +114,10 @@ The old asphalt/mixed/trail selector is gone. Surface is now suitability informa
 
 How each shape is planned:
 
-- **loop**: ORS `round_trip` with 3–5 seeds (the point count depends on distance), then one length-correction refinement of the best 2 (`requested × target / actual`), clamped to the 100 km hosted cap. If too few distinct valid loops remain, the engine falls back to geometric waypoint patterns (triangle/box/skewed/elongated). With user waypoints it routes start → waypoints → start, plus detour variants.
-- **out_and_back**: a ring of outbound endpoints at `(target/2)/detourFactor`, then ±14° refinement.
+- **loop**: ORS `round_trip` with 3–5 seeds (the point count depends on distance), then up to two length corrections of the best 2 (`requested × target / actual`) while fewer loops than requested are within 4 %, clamped to the 100 km hosted cap. Dead-end spurs (out and straight back over the same vertices) are trimmed. If too few distinct valid loops remain, the engine falls back to geometric waypoint patterns (triangle/box/skewed/elongated). With user waypoints it routes start → waypoints → start, plus detour variants.
+- **out_and_back**: a ring of outbound endpoints at `(target/2)/detourFactor`, then ±14° refinement. On foot the ring is 20 % too far on purpose and the runner turns round at exactly half the distance.
+- **auto**: easy and long runs get loops, and an out-and-back where no loop of that distance exists. `quality` and `intervals` get out-and-backs plus laps of a short circuit.
+- **passStartHalfway**: two loops of half the distance from the start (strategy `two_loops`).
   - Bike profiles (`GENERATION_RULES.routedReturnFamilies`): the return leg is **routed by the provider** (turnaround → start), so one-way streets are respected. Distance, duration, ascent/descent, surface and way types are summed from both legs. Each candidate costs 2 requests. If the routed return does not stay within the outbound corridor (≥ 50 % within ~100 m), the candidate is rejected (`return_leg_diverges`).
   - Foot profiles: ORS foot routing ignores one-way restrictions, so the outbound leg is mirrored. This costs 1 request per candidate.
 - **point_to_point**: one query with ORS alternatives (2 coordinates; the limit is checked on the straight-line input legs, ≤ 100 km). If a target is set and the shortest route is below `target × (1 − tolerance)`, or the base query returned nothing (non-fatal), detour variants are added.
@@ -135,6 +139,26 @@ Warnings: `repeated_segments`, `discouraged_way`, `start_snapped_far` / `end_sna
 
 Geometry helpers are dateline-safe: longitudes are unwrapped along the shortest arc, and the haversine intermediate is clamped. Diversity and duplicate checks use one shared frame (the request start), so near-identical routes always land on the same grid.
 
+## Climb
+
+The provider's `ascent` is the raw sum of a noisy **surface** model that includes roofs and bridges: it reported 77–245 m in flat cities. It is ignored. `climbSeries` resamples the elevation every 20 m, takes a ~300 m running median and a moving average, and counts changes of 5 m or more (`CLIMB_RULES`). It was calibrated on public places against a separate 90 m terrain model. Short steep ramps are flattened, so treat the result as approximate, and as a lower bound in steep old towns. Without elevation the climb is `null`.
+
+## Routes by purpose
+
+`assessFit` (`FIT_RULES`) judges each candidate and returns reason codes. The UI turns them into words.
+
+- **quality / intervals**: `bestStretch` finds the place for one bout (`workM`, or 40 % of the route): fewest turns of 45° or more, least climb, no steps or state road. Good: at most 3 turns/km and 6 m/km. Not suited: above 6.5 turns/km or 14 m/km, mostly loose ground, or no such stretch.
+- **easy / long**: variety, steps, main roads, ways without cars and climb.
+- **race_long**: closeness to `raceGainPerKm`, only when it is given.
+
+Routes that do not suit the purpose are never returned. If nothing is left the engine throws `unsuited_for_session` with the reasons. Unknown climb can never give a "good" verdict for fast work. There is **no data on traffic lights or crossings**.
+
+## Following a route on Apple Watch (checked 2026-12-12)
+
+- Apple's own Workout app has no way to load a GPX. Apple's watchOS 27 notes mention no such feature: <https://support.apple.com/en-us/149077>.
+- Simplest way found: [WorkOutDoors](https://apps.apple.com/es/app/workoutdoors/id1241909999), 9.99 € once in Spain, no subscription, watchOS 9.2 or later. It takes a GPX from the iPhone share sheet or from Files (Routes → Import), see <http://www.workoutdoors.net/Routes.html>. It saves workouts to Health.
+- Free alternative, by hand: a custom route in Apple Maps, <https://support.apple.com/guide/iphone/iph3d7ebd491/ios>. It cannot import a GPX.
+
 ## What came from legacy
 
 Legacy files were read only and never modified.
@@ -142,7 +166,7 @@ Legacy files were read only and never modified.
 | Legacy (file:function) | v2 | Status |
 |---|---|---|
 | `OpenRouteServiceProvider.ts:buildRoundTripCandidates`, `getRoundTripPointOptions`, `clampRoundTripLengthMeters` | `generate.ts:roundTripPlans`, `roundTripPointOptions`, `clampRoundTripLength` | Reused (metres). The clamp now also respects the 100 km hosted cap. |
-| `:buildRoundTripRefinementCandidates` | `generate.ts:roundTripRefinementPlans` | Reused. Only runs when distinct valid loops are still missing. |
+| `:buildRoundTripRefinementCandidates` | `generate.ts:roundTripRefinementPlans` | Reused. Runs while loops close to the target are still missing. |
 | `:generateWaypointFallbackCandidates`, `createWaypointPattern` | `generate.ts:patternPlans` | Reused (same patterns and jitter). Now used to top up alternatives, not only when there are zero results. |
 | `:buildWaypointDistanceCandidates`, `estimateDetourRadiusKm`, `midpointCoordinate`, `bearingBetween` | `generate.ts:detourPlans`, `detourRadius`; `geo.ts` | Adapted. Applied to the detour factor; the midpoint is antimeridian-safe. |
 | `:generateCandidateEndpoints`, `createRefinementEndpoints` | `generate.ts:outAndBackPlans`, `outAndBackRefinementPlans`, `executePlan`, `joinLegs` | Adapted. Legacy "start-only non-circular" returned a **one-way** route. v2 builds a real out-and-back: the return leg is routed for bikes and mirrored for foot. |
@@ -167,6 +191,6 @@ Legacy files were read only and never modified.
 - **Hosted ORS limits** (checked 2026-12-10): round-trip and alternative routes up to 100 km, at most 3 alternatives, at most 50 waypoints. The free plan allows about 2,000 directions per day and 40 per minute. One generation uses 3–10 requests (budget default 10; 8 is suggested for the web). Per-user and global counters and caching belong to the web layer (ADR 0002).
 - The ORS ToS wording for attribution and caching still has to be confirmed by the owner. `ROUTING_ATTRIBUTION` = "Routing © openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors (ODbL)". It must be shown with every route and is embedded in the GPX output.
 - Safety and access are never guaranteed: show `ROUTE_SAFETY_DISCLAIMER`. Forbidden-way detection relies on what ORS reports (waytype/waycategory summaries). Private or forbidden ways are excluded by the ORS graph, not by this package.
-- Thresholds such as the straight-segment length, closure distance, repetition and compactness are heuristics in versioned rule objects. They are tuned on synthetic geometry and should be tuned again on real ORS output.
+- Thresholds such as the straight-segment length, closure distance, repetition and compactness are heuristics in versioned rule objects. They are tuned on synthetic geometry and on a few dozen live routes around five public places in Spain (12-2026).
 - No turn-by-turn directions (`instructions:false`). The package itself does not cache or store any location.
 - Tests use synthetic geometry and a mocked fetch only. Nothing calls the live API.

@@ -23,8 +23,8 @@ export interface ProfileConfig {
     /** cycling-* only: `profile_params.weightings.steepness_difficulty` (0-3) per elevation preference. */
     steepnessDifficulty?: Partial<Record<ElevationPreference, 0 | 1 | 2 | 3>>;
     /**
-     * foot-* only: optional `profile_params.weightings` (green / quiet). Off by default because
-     * the documented value format is ambiguous (0/1 vs {factor}); enable after testing on the live API.
+     * foot-* only: optional `profile_params.weightings` (green / quiet), plain numbers 0..1. Off: tested
+     * live in 12-2026, the hosted server has no green / noise data for Spain, so they change nothing there.
      */
     footWeightings?: { green?: number; quiet?: number };
   };
@@ -56,7 +56,7 @@ export const DEFAULT_PROFILES: Readonly<Record<RouteProfile, ProfileConfig>> = {
     profile: "run_urban",
     family: "foot",
     label: "Urban running",
-    ors: { profile: "foot-walking", avoidFeatures: ["ferries"] },
+    ors: { profile: "foot-walking", avoidFeatures: ["ferries", "steps"] },
     // Does not require asphalt: parks, greenways and compacted paths are equally good.
     surfaceDesirability: { paved: 1, compacted: 1, unpaved: 0.75, other: 0.8 },
     unknownSurfacePenalty: 0.2,

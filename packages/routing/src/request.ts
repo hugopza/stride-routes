@@ -8,12 +8,14 @@ import { resolveProfile, type ProfileOverrides } from "./profiles";
 import {
   ELEVATION_PREFERENCES,
   ROUTE_PROFILES,
+  ROUTE_PURPOSES,
   ROUTE_SHAPES,
   type ElevationPreference,
   type LatLng,
   type NormalizedRouteRequest,
+  type RequestedShape,
   type RouteProfile,
-  type RouteShape,
+  type RoutePurpose,
 } from "./types";
 
 export const REQUEST_LIMITS = {
@@ -55,14 +57,27 @@ export function normalizeRouteRequest(input: unknown, profiles?: ProfileOverride
 
   const profile = r.profile as RouteProfile;
   if (!ROUTE_PROFILES.includes(profile)) issues.push({ field: "profile", message: `must be one of ${ROUTE_PROFILES.join(", ")}` });
-  const shape = r.shape as RouteShape;
-  if (!ROUTE_SHAPES.includes(shape)) issues.push({ field: "shape", message: `must be one of ${ROUTE_SHAPES.join(", ")}` });
+  const shape = r.shape as RequestedShape;
+  if (shape !== "auto" && !ROUTE_SHAPES.includes(shape)) issues.push({ field: "shape", message: `must be one of ${ROUTE_SHAPES.join(", ")}, auto` });
 
   const start = checkPoint("start", r.start, issues);
   let end: LatLng | null = null;
   if (shape === "point_to_point") {
     end = r.end === undefined ? (issues.push({ field: "end", message: "is required for point_to_point" }), null) : checkPoint("end", r.end, issues);
   }
+
+  const purpose = (r.purpose ?? "any") as RoutePurpose;
+  if (!ROUTE_PURPOSES.includes(purpose)) issues.push({ field: "purpose", message: `must be one of ${ROUTE_PURPOSES.join(", ")}` });
+  const optional = (field: "workM" | "warmupM" | "raceGainPerKm", max: number): number | null => {
+    const v = r[field];
+    if (v === undefined || v === null) return null;
+    if (!isNum(v) || v < 0 || v > max) { issues.push({ field, message: `must be between 0 and ${max}` }); return null; }
+    return v;
+  };
+  const workM = optional("workM", 50_000) || null;
+  const warmupM = optional("warmupM", 50_000);
+  const raceGainPerKm = optional("raceGainPerKm", 200);
+  if (r.passStartHalfway !== undefined && typeof r.passStartHalfway !== "boolean") issues.push({ field: "passStartHalfway", message: "must be a boolean" });
 
   const elevation = (r.elevation ?? "any") as ElevationPreference;
   if (!ELEVATION_PREFERENCES.includes(elevation)) issues.push({ field: "elevation", message: "must be flat, any or hilly" });
@@ -128,5 +143,5 @@ export function normalizeRouteRequest(input: unknown, profiles?: ProfileOverride
 
   if (issues.length > 0 || !start) throw new InvalidRequestError(issues.length ? issues : [{ field: "start", message: "invalid" }]);
 
-  return { profile, shape, start, end, targetDistanceM, distanceSource, paceSecPerKm, elevation, waypoints, alternatives, tolerance, seed };
+  return { profile, shape, start, end, targetDistanceM, distanceSource, paceSecPerKm, elevation, waypoints, alternatives, tolerance, purpose, workM, warmupM, raceGainPerKm, passStartHalfway: r.passStartHalfway === true, seed };
 }

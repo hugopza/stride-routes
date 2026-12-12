@@ -27,6 +27,18 @@ export type RouteProfile = (typeof ROUTE_PROFILES)[number];
 
 export const ROUTE_SHAPES = ["loop", "out_and_back", "point_to_point"] as const;
 export type RouteShape = (typeof ROUTE_SHAPES)[number];
+/** `auto`: the engine chooses loops, laps of a short circuit or out-and-back from the purpose. */
+export type RequestedShape = RouteShape | "auto";
+
+/**
+ * What the run is for:
+ * - easy / long: pleasant, varied, little repetition
+ * - race_long: long run, resembling the race course when `raceGainPerKm` is known
+ * - quality: goal pace, threshold, tests (continuous and flat)
+ * - intervals: short repeats on a clean stretch
+ */
+export const ROUTE_PURPOSES = ["any", "easy", "long", "race_long", "quality", "intervals"] as const;
+export type RoutePurpose = (typeof ROUTE_PURPOSES)[number];
 
 export const ELEVATION_PREFERENCES = ["flat", "any", "hilly"] as const;
 export type ElevationPreference = (typeof ELEVATION_PREFERENCES)[number];
@@ -34,7 +46,7 @@ export type ElevationPreference = (typeof ELEVATION_PREFERENCES)[number];
 /** What the caller (route handler) sends. */
 export interface RouteRequest {
   profile: RouteProfile;
-  shape: RouteShape;
+  shape: RequestedShape;
   start: LatLng;
   /** Required for `point_to_point`, ignored otherwise. */
   end?: LatLng;
@@ -51,13 +63,22 @@ export interface RouteRequest {
   alternatives?: number;
   /** Accepted relative distance deviation, e.g. 0.1 = +/-10 %. */
   tolerance?: number;
+  purpose?: RoutePurpose;
+  /** Length of one hard bout (m): the stretch that must be flat and continuous. */
+  workM?: number;
+  /** Warm-up before the work (m). */
+  warmupM?: number;
+  /** Climb of the race course in m/km. Leave out when unknown: it is never guessed. */
+  raceGainPerKm?: number;
+  /** Loops only: pass by the start about halfway (water, toilet). */
+  passStartHalfway?: boolean;
   /** Variation seed ("regenerate" button). Same request + seed => same provider queries. */
   seed?: number;
 }
 
 export interface NormalizedRouteRequest {
   profile: RouteProfile;
-  shape: RouteShape;
+  shape: RequestedShape;
   start: LatLng;
   end: LatLng | null;
   targetDistanceM: number | null;
@@ -67,6 +88,11 @@ export interface NormalizedRouteRequest {
   waypoints: LatLng[];
   alternatives: number;
   tolerance: number;
+  purpose: RoutePurpose;
+  workM: number | null;
+  warmupM: number | null;
+  raceGainPerKm: number | null;
+  passStartHalfway: boolean;
   seed: number;
 }
 
@@ -110,6 +136,13 @@ export interface WayCategoryMetres {
   classifiedM: number;
 }
 
+/** Vertex range [from, to] of one way type. */
+export interface WayTypeSpan {
+  from: number;
+  to: number;
+  type: WayTypeClass;
+}
+
 /** A single route as returned by a provider, before validation / scoring. */
 export interface ProviderRoute {
   geometry: GeoPoint[];
@@ -121,6 +154,8 @@ export interface ProviderRoute {
   surface: SurfaceBreakdown | null;
   wayTypes: WayTypeBreakdown | null;
   wayCategories: WayCategoryMetres | null;
+  /** Where each way type is along the geometry; absent/null when the provider does not say. */
+  wayTypeSpans?: WayTypeSpan[] | null;
   /**
    * Provider evidence that the geometry follows the routing graph. "routed" when the provider
    * returned per-way extras (surface / waytype) covering the route; "unknown" otherwise. Pure
@@ -198,6 +233,18 @@ export interface RouteSummary {
   wayTypes: WayTypeBreakdown | null;
   /** Share of length on roads flagged "highway" by the provider, null if unknown. */
   majorRoadRatio: number | null;
+  /** Share on state roads, null if unknown. */
+  stateRoadRatio: number | null;
+  /** Metres of steps, null if unknown. */
+  stepsM: number | null;
+  /** Share on footways (pavements included), paths, tracks and cycleways. Null if unknown. */
+  pedestrianRatio: number | null;
+  /** Direction changes of 45 degrees or more per km. */
+  turnsPerKm: number;
+  /** Share of the route (of one lap, when there are laps) that retraces itself. */
+  repetitionRatio: number;
+  /** Set when the route is a short circuit run several times. */
+  laps: { count: number; lapM: number } | null;
   dataQuality: DataQualityFlag[];
 }
 
@@ -206,7 +253,51 @@ export type CandidateStrategy =
   | "waypoint_pattern"
   | "detour"
   | "directions"
-  | "out_and_back";
+  | "out_and_back"
+  | "laps"
+  | "two_loops";
+
+/** Best place on the route for the hard work. Distances from the start. */
+export interface RouteStretch {
+  fromM: number;
+  toM: number;
+  turnsPerKm: number;
+  /** Larger of climb and descent, m/km. Null without elevation. */
+  climbPerKm: number | null;
+}
+
+export type RouteFitReason =
+  | "flat"
+  | "continuous"
+  | "firm_surface"
+  | "laps"
+  | "out_and_back"
+  | "varied"
+  | "pedestrian"
+  | "passes_start"
+  | "like_race"
+  | "hillier_than_race"
+  | "flatter_than_race"
+  | "some_turns"
+  | "many_turns"
+  | "some_climb"
+  | "too_hilly"
+  | "hilly"
+  | "climb_unknown"
+  | "surface_unknown"
+  | "loose_surface"
+  | "no_clean_stretch"
+  | "steps"
+  | "major_roads"
+  | "repeated";
+
+/** Why the route suits the session. Routes that do not suit it are never returned. */
+export interface RouteFit {
+  purpose: RoutePurpose;
+  verdict: "good" | "fair";
+  reasons: RouteFitReason[];
+  stretch: RouteStretch | null;
+}
 
 export interface GeneratedRoute {
   /** Stable fingerprint of profile + geometry. */
@@ -217,6 +308,8 @@ export interface GeneratedRoute {
   shape: RouteShape;
   geometry: GeoPoint[];
   summary: RouteSummary;
+  /** Null when no purpose was given. */
+  fit: RouteFit | null;
   /** Non-blocking issues only (routes with errors are never returned). */
   warnings: ValidationIssue[];
   /** Lower is better. */

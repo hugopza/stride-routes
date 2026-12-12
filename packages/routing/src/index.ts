@@ -39,9 +39,11 @@ export {
   type ValidationMetrics,
 } from "./validation";
 export { buildRouteSummary, summarizeSurface, SUMMARY_RULES } from "./summary";
-export { computeGainLoss, elevationProfile, hasFullElevation, type GainLoss, type ElevationSample } from "./elevation";
+export { computeGainLoss, climbSeries, estimateClimb, CLIMB_RULES, type ClimbSeries, elevationProfile, hasFullElevation, type GainLoss, type ElevationSample } from "./elevation";
 export { routeToGpx, gpxFileName, escapeXml, safeFilePart, formatLat, formatLon, formatEle, GPX_MIME_TYPE, GPX_ELEVATION_RANGE, type GpxOptions } from "./gpx";
 export { routeFingerprint, legacyFnv1a32, hash128, FINGERPRINT_VERSION } from "./fingerprint";
+export { turnPositions, bestStretch, trimSpurs, pointAt, sliceRoute, FLOW_RULES } from "./flow";
+export { assessFit, stretchLengthM, isWorkPurpose, FIT_RULES } from "./fit";
 export { SCORING_RULES, scoreCandidate, compareScores, pickDiverse } from "./scoring";
 export { ORS_SURFACE_CODES, ORS_WAYTYPE_CODES, ORS_WAYCATEGORY_BITS } from "./surface";
 export { haversineM, polylineLengthM, offsetPoint, resample, MAX_RESAMPLE_POINTS, type Frame } from "./geo";

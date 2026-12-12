@@ -44,6 +44,8 @@ export interface GpxOptions {
   creator?: string;
   /** Defaults to ROUTING_ATTRIBUTION. */
   attribution?: string;
+  /** Named points (e.g. where the hard work starts and ends). */
+  waypoints?: ReadonlyArray<GeoPoint & { name: string }>;
 }
 
 export const GPX_MIME_TYPE = "application/gpx+xml";
@@ -85,6 +87,13 @@ export function routeToGpx(geometry: readonly GeoPoint[], opts: GpxOptions): str
     minLat = Math.min(minLat, la); maxLat = Math.max(maxLat, la);
     minLon = Math.min(minLon, lo); maxLon = Math.max(maxLon, lo);
   }
+  const waypoints = opts.waypoints ?? [];
+  for (const p of waypoints) {
+    if (!isFiniteLatLng(p)) throw new Error("GPX export: invalid waypoint.");
+    const la = Number(formatLat(p.lat)), lo = Number(formatLon(p.lng));
+    minLat = Math.min(minLat, la); maxLat = Math.max(maxLat, la);
+    minLon = Math.min(minLon, lo); maxLon = Math.max(maxLon, lo);
+  }
   const attribution = opts.attribution ?? ROUTING_ATTRIBUTION;
   const year = (opts.time ?? new Date(0)).getUTCFullYear();
   const trkpts = serialized
@@ -106,6 +115,7 @@ export function routeToGpx(geometry: readonly GeoPoint[], opts: GpxOptions): str
     ...(opts.time ? [`    <time>${opts.time.toISOString()}</time>`] : []),
     `    <bounds minlat="${formatLat(minLat)}" minlon="${formatLon(minLon)}" maxlat="${formatLat(maxLat)}" maxlon="${formatLon(maxLon)}"/>`,
     `  </metadata>`,
+    ...waypoints.map((p) => `  <wpt lat="${formatLat(p.lat)}" lon="${formatLon(p.lng)}"><name>${escapeXml(p.name)}</name></wpt>`),
     `  <trk>`,
     `    <name>${escapeXml(opts.name)}</name>`,
     `    <src>${escapeXml(attribution)}</src>`,

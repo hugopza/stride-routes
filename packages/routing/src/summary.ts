@@ -1,5 +1,5 @@
 /** Route summary + data-quality flags (new; legacy only exposed distance/duration/ascent). */
-import { computeGainLoss } from "./elevation";
+import { estimateClimb } from "./elevation";
 import type { ProfileConfig } from "./profiles";
 import {
   SURFACE_CLASSES,
@@ -18,7 +18,6 @@ export const SUMMARY_RULES = {
   surfaceUnknownHigh: 0.35,
   /** Minimum share of length that waycategory must cover to report a major-road ratio. */
   minWayCategoryCoverage: 0.5,
-  elevationThresholdM: 3,
 } as const;
 
 export function summarizeSurface(surface: SurfaceBreakdown | null, distanceM: number): SurfaceSummary | null {
@@ -35,13 +34,14 @@ export interface SummaryInput {
   distanceM: number;
   providerDistanceM: number | null;
   providerDurationS: number | null;
-  providerAscentM: number | null;
-  providerDescentM: number | null;
   surface: SurfaceBreakdown | null;
   wayTypes: WayTypeBreakdown | null;
   wayCategories: WayCategoryMetres | null;
   targetDistanceM: number | null;
   paceSecPerKm: number | null;
+  turnsPerKm: number;
+  repetitionRatio: number;
+  laps: { count: number; lapM: number } | null;
   issues: readonly ValidationIssue[];
   profile: ProfileConfig;
 }
@@ -52,9 +52,12 @@ export function majorRoadRatio(w: WayCategoryMetres | null): number | null {
 }
 
 export function buildRouteSummary(input: SummaryInput): RouteSummary {
-  const gl = computeGainLoss(input.geometry, SUMMARY_RULES.elevationThresholdM);
-  const ascentM = input.providerAscentM ?? gl?.ascentM ?? null;
-  const descentM = input.providerDescentM ?? gl?.descentM ?? null;
+  // The provider's own ascent is the raw sum of a surface model (roofs, bridges): 100-190 m in flat
+  // cities. It is ignored on purpose; without elevation the climb is unknown.
+  const gl = estimateClimb(input.geometry);
+  const ascentM = gl?.ascentM ?? null;
+  const descentM = gl?.descentM ?? null;
+  const wt = input.wayTypes;
   const surface = summarizeSurface(input.surface, input.distanceM);
   const wcCoverage = input.wayCategories ? input.wayCategories.classifiedM / input.distanceM : 0;
   const major = wcCoverage >= SUMMARY_RULES.minWayCategoryCoverage ? majorRoadRatio(input.wayCategories) : null;
@@ -86,6 +89,12 @@ export function buildRouteSummary(input: SummaryInput): RouteSummary {
     surface,
     wayTypes: input.wayTypes,
     majorRoadRatio: major,
+    stateRoadRatio: wt ? Math.min(1, wt.state_road / input.distanceM) : null,
+    stepsM: wt || input.wayCategories ? Math.round(Math.max(wt?.steps ?? 0, input.wayCategories?.steps ?? 0)) : null,
+    pedestrianRatio: wt ? Math.min(1, (wt.footway + wt.path + wt.track + wt.cycleway) / input.distanceM) : null,
+    turnsPerKm: Math.round(input.turnsPerKm * 10) / 10,
+    repetitionRatio: Math.round(input.repetitionRatio * 1000) / 1000,
+    laps: input.laps,
     dataQuality: [...flags],
   };
 }

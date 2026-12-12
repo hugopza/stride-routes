@@ -9,14 +9,14 @@
  * Fixes: the legacy pairwise "distance tie window" comparator was not transitive (order-dependent
  * ranking). We now sort by a total key: distance-error BUCKET, then hard score, then preference.
  * Diversity uses Jaccard similarity of route cells instead of comparing the middle vertex.
- * Elevation preference and loop repetition are new scoring terms.
+ * Elevation preference, loop repetition and the fit with the session (see fit.ts) are new terms.
  */
 import { polygonAreaM2 } from "./geo";
 import type { ProfileConfig } from "./profiles";
 import type { ElevationPreference, RouteShape, RouteSummary } from "./types";
 
 export const SCORING_RULES = {
-  version: "scoring-2.0.0",
+  version: "scoring-3.0.0",
   distance: {
     normalizedWeight: { loop: 4.2, out_and_back: 4, point_to_point: 1.4 },
     perKmWeight: { loop: 0.65, out_and_back: 0.4, point_to_point: 0.18 },
@@ -34,10 +34,15 @@ export const SCORING_RULES = {
   repetitionWeight: 3,
   preferenceWeight: { loop: 0.24, out_and_back: 0.22, point_to_point: 0.18 },
   elevationWeight: 1,
+  /** A stated flat / hilly preference must move the ranking, not only break ties. */
+  elevationHardWeight: 0.5,
+  elevationHardCap: 1.5,
   qualityThreshold: 1.4,
   /** Distance-error bucket width: max(150 m, 3 % of target). */
   tieBucketMinM: 150,
   tieBucketRatio: 0.03,
+  /** With a purpose the fit matters more than a few hundred metres. */
+  fitTieBucketRatio: 0.06,
 } as const;
 
 export interface ScoreInput {
@@ -50,6 +55,9 @@ export interface ScoreInput {
   closureGapM: number;
   repetition: number;
   geometryForArea: ReadonlyArray<{ lat: number; lng: number }>;
+  skipLoopShape?: boolean;
+  /** From `assessFit`: 0 good, 1 fair, 2 poor, plus its penalty. */
+  fit?: { tier: number; penalty: number } | null;
 }
 
 export interface Score {
@@ -58,6 +66,8 @@ export interface Score {
   total: number;
   /** |distance - target| in metres (0 without target). */
   distanceErrorM: number;
+  /** Fit with the session: 0 good, 1 fair, 2 poor. Undefined without purpose. */
+  fitTier?: number;
 }
 
 export function surfacePenalty(summary: RouteSummary, profile: ProfileConfig): number {
@@ -100,28 +110,31 @@ export function scoreCandidate(input: ScoreInput): Score {
 
   if (shape === "loop") {
     hard += Math.min(R.closure.cap, (input.closureGapM / 1000) * R.closure.perKm) * R.closure.weight;
-    const areaKm2 = polygonAreaM2(input.geometryForArea) / 1e6;
+    const areaKm2 = input.skipLoopShape ? Infinity : polygonAreaM2(input.geometryForArea) / 1e6;
     const targetKm = (input.targetDistanceM ?? summary.distanceM) / 1000;
     const expected = Math.max(0.02, (targetKm * targetKm) / R.loopShape.areaDivisor);
     hard += (areaKm2 >= expected ? 0 : (expected - areaKm2) / expected) * R.loopShape.weight;
     hard += input.repetition * R.repetitionWeight;
   }
 
-  const preference = surfacePenalty(summary, input.profile) + elevationPenalty(summary, input.profile, input.elevation) * R.elevationWeight;
-  return { hard, preference, total: hard + preference * R.preferenceWeight[shape], distanceErrorM };
+  const climb = elevationPenalty(summary, input.profile, input.elevation);
+  hard += Math.min(R.elevationHardCap, climb * R.elevationHardWeight);
+  if (input.fit) hard += input.fit.penalty;
+  const preference = surfacePenalty(summary, input.profile) + climb * R.elevationWeight;
+  return { hard, preference, total: hard + preference * R.preferenceWeight[shape], distanceErrorM, ...(input.fit ? { fitTier: input.fit.tier } : {}) };
 }
 
-/** Total-order sort key (transitive): [distance bucket, hard, preference]. */
-export function rankKey(score: Score, targetDistanceM: number | null): [number, number, number] {
-  const bucketM = targetDistanceM === null ? Infinity : Math.max(SCORING_RULES.tieBucketMinM, targetDistanceM * SCORING_RULES.tieBucketRatio);
+/** Total-order sort key (transitive): [fit tier, distance bucket, hard, preference]. */
+export function rankKey(score: Score, targetDistanceM: number | null): [number, number, number, number] {
+  const bucketM = targetDistanceM === null ? Infinity : Math.max(SCORING_RULES.tieBucketMinM, targetDistanceM * (score.fitTier === undefined ? SCORING_RULES.tieBucketRatio : SCORING_RULES.fitTieBucketRatio));
   const bucket = Number.isFinite(bucketM) ? Math.floor(score.distanceErrorM / bucketM) : 0;
-  return [bucket, score.hard, score.preference];
+  return [score.fitTier ?? 0, bucket, score.hard, score.preference];
 }
 
 export function compareScores(a: Score, b: Score, targetDistanceM: number | null): number {
   const ka = rankKey(a, targetDistanceM);
   const kb = rankKey(b, targetDistanceM);
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     const d = ka[i]! - kb[i]!;
     if (Math.abs(d) > 1e-9) return d;
   }

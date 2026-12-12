@@ -82,7 +82,8 @@ describe("H1 out-and-back return leg is routed for bikes", () => {
     expect(returns.length).toBe(calls.length / 2);
     const r = res.routes[0]!;
     expect(r.summary.providerDurationS).toBe(2300);
-    expect(r.summary.ascentM).toBe(45);
+    // No elevation in this geometry: the provider total is a noisy raw sum and is ignored.
+    expect(r.summary.ascentM).toBeNull();
     expect(res.providerRequests).toBe(calls.length);
   });
 

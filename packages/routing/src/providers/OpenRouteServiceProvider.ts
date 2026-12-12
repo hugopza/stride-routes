@@ -27,9 +27,9 @@ import {
 } from "../errors";
 import { ROUTING_ATTRIBUTION } from "../attribution";
 import { resolveProfile, type ProfileOverrides } from "../profiles";
-import { surfaceBreakdownFromSummary, wayCategoriesFromSummary, wayTypeBreakdownFromSummary } from "../surface";
+import { classifyWayTypeCode, surfaceBreakdownFromSummary, wayCategoriesFromSummary, wayTypeBreakdownFromSummary } from "../surface";
 import { polylineLengthM } from "../geo";
-import { ROUTE_PROFILES, type GeoPoint, type ProviderRoute } from "../types";
+import { type WayTypeSpan, ROUTE_PROFILES, type GeoPoint, type ProviderRoute } from "../types";
 import type { DirectionsQuery, FetchLike, ProviderCapabilities, RouteProvider } from "./RouteProvider";
 
 export const ORS_DEFAULT_BASE_URL = "https://api.heigit.org/openrouteservice";
@@ -188,6 +188,18 @@ function safeExtra<T>(fn: () => T): T | null {
   }
 }
 
+/** `values` of the waytype extra: [from vertex, to vertex, code]. Null when absent or malformed. */
+function wayTypeSpans(extra: unknown, vertexCount: number): WayTypeSpan[] | null {
+  const values = extra && typeof extra === "object" ? (extra as { values?: unknown }).values : undefined;
+  if (!Array.isArray(values)) return null;
+  const out: WayTypeSpan[] = [];
+  for (const v of values) {
+    if (!Array.isArray(v) || !Number.isInteger(v[0]) || !Number.isInteger(v[1]) || v[0] < 0 || v[1] < v[0] || v[1] >= vertexCount) return null;
+    out.push({ from: v[0], to: v[1], type: classifyWayTypeCode(v[2]) });
+  }
+  return out;
+}
+
 /**
  * Map an ORS GeoJSON FeatureCollection to ProviderRoutes. Malformed optional extras are treated as
  * missing (geometry is kept). If features were supplied but none has usable geometry, or the
@@ -227,6 +239,7 @@ export function parseOrsResponse(data: unknown): ProviderRoute[] {
       surface,
       wayTypes,
       wayCategories,
+      wayTypeSpans: safeExtra(() => wayTypeSpans(extras.waytype ?? extras.waytypes, geometry.length)),
       networkEvidence: routed ? "routed" : "unknown",
     });
   }

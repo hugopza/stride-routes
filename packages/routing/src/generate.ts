@@ -26,6 +26,8 @@ import {
   QuotaExceededError,
   RoutingError,
 } from "./errors";
+import { assessFit, isWorkPurpose, stretchLengthM } from "./fit";
+import { bestStretch, spanRanges, trimSpurs, turnPositions } from "./flow";
 import { bearingDeg, createSeededRng, haversineM, midpoint, offsetPoint, polylineLengthM } from "./geo";
 import { resolveProfile, type ProfileConfig, type ProfileOverrides } from "./profiles";
 import type { DirectionsQuery, FetchLike, RouteProvider } from "./providers/RouteProvider";
@@ -42,9 +44,14 @@ import type {
   LatLng,
   NormalizedRouteRequest,
   ProviderRoute,
+  RouteFit,
+  RouteFitReason,
   RouteRequest,
+  RouteShape,
   RouteSummary,
   ValidationIssue,
+  WayTypeBreakdown,
+  WayTypeSpan,
 } from "./types";
 import { closureGapM, corridorShare, hasErrors, jaccard, routeCells, validateRouteDetailed, VALIDATION_RULES, type ValidationRules } from "./validation";
 import type { Frame } from "./geo";
@@ -52,7 +59,7 @@ import { ROUTING_ENGINE_VERSION } from "./version";
 import { routeFingerprint } from "./fingerprint";
 
 export const GENERATION_RULES = {
-  version: "generation-2.0.0",
+  version: "generation-3.0.0",
   /** Hard cap of provider calls per generateRoutes() (ORS free plan: 2,000/day, 40/min). */
   defaultMaxRequests: 10,
   defaultConcurrency: 3,
@@ -60,10 +67,21 @@ export const GENERATION_RULES = {
   maxConsecutiveProviderFailures: 2,
   roundTripSeeds: [11, 23, 37, 53, 71, 89, 107, 131],
   roundTripRefineTop: 2,
+  /** Loops further than this from the target are corrected when the budget allows (the provider's loop length is imprecise). */
+  refineAboveDeviation: 0.04,
+  /** Short circuits run several times: accepted lap length and number of laps. */
+  laps: { targetM: 2_000, minM: 700, maxM: 4_000, maxCount: 8, seeds: 2 },
+  /** Two loops from the start: pairs sharing more than this share of cells are not used. */
+  twoLoopsMaxOverlap: 0.2,
+  /** Dead-end spurs are trimmed unless that removes more than this share of the route. */
+  maxSpurShare: 0.3,
   /** Snap radius for user-chosen points (ORS default) and for engine-generated anchors (m). */
   userSnapRadiusM: 350,
   generatedSnapRadiusM: 1_000,
   outAndBackBearings: 6,
+  turnEarlyMargin: 1.2,
+  /** `auto` loops: requests kept for out-and-back where no loop exists. */
+  outAndBackReserve: 2,
   refineDeltaDeg: 14,
   detourMaxVariants: 5,
   /**
@@ -105,6 +123,10 @@ interface Plan {
   routedReturn?: boolean;
   roundTrip?: { lengthM: number; points: number; seed: number };
   alternatives?: number;
+  /** Shape of this plan when the request leaves it open (`auto`). */
+  shape?: RouteShape;
+  /** Out-and-back without required points: turn round once half the distance is reached. */
+  turnEarly?: boolean;
   meta: { bearingDeg?: number; radiusM?: number };
 }
 
@@ -122,6 +144,12 @@ interface Candidate {
   summary: RouteSummary;
   issues: ValidationIssue[];
   score: Score;
+  shape: RouteShape;
+  fit: RouteFit | null;
+  /** Does not suit the session: never returned. Holds the reasons. */
+  unsuited: RouteFitReason[] | null;
+  /** What this candidate was built from (to combine or repeat it). */
+  source: ProviderRoute;
   cells?: Set<string>;
 }
 
@@ -153,6 +181,7 @@ const remaining = (ctx: Ctx) => ctx.maxRequests - ctx.used;
 
 function mirrorRoute(pr: ProviderRoute): ProviderRoute {
   const back = pr.geometry.slice(0, -1).reverse();
+  const last = pr.geometry.length - 1;
   return {
     geometry: [...pr.geometry, ...back],
     distanceM: pr.distanceM === null ? null : pr.distanceM * 2,
@@ -162,7 +191,67 @@ function mirrorRoute(pr: ProviderRoute): ProviderRoute {
     surface: pr.surface ? scaleBreakdown(pr.surface, 2) : null,
     wayTypes: pr.wayTypes ? scaleBreakdown(pr.wayTypes, 2) : null,
     wayCategories: pr.wayCategories ? scaleWayCategories(pr.wayCategories, 2) : null,
+    wayTypeSpans: pr.wayTypeSpans ? [...pr.wayTypeSpans, ...pr.wayTypeSpans.map((s) => ({ ...s, from: 2 * last - s.to, to: 2 * last - s.from })).reverse()] : null,
     networkEvidence: pr.networkEvidence,
+  };
+}
+
+/** Drop dead-end spurs. Way-type and surface metres are scaled by the remaining length. */
+function withoutSpurs(pr: ProviderRoute): ProviderRoute {
+  const kept = trimSpurs(pr.geometry);
+  if (kept.length < 4 || kept.length === pr.geometry.length) return pr;
+  const geometry = kept.map((i) => pr.geometry[i]!);
+  const before = polylineLengthM(pr.geometry);
+  const share = before > 0 ? polylineLengthM(geometry) / before : 1;
+  if (share < 1 - GENERATION_RULES.maxSpurShare) return pr; // mostly back-and-forth: let validation judge it
+  // First kept vertex at or after i; spans that vanish with their spur collapse and are dropped.
+  const at = (i: number) => { let lo = 0; let hi = kept.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (kept[m]! < i) lo = m + 1; else hi = m; } return lo; };
+  const spans = pr.wayTypeSpans ? pr.wayTypeSpans.map((s) => ({ ...s, from: at(s.from), to: at(s.to) })).filter((s) => s.to > s.from) : null;
+  return shortened(pr, geometry, share, spans);
+}
+
+/**
+ * Turn round earlier: keep the first `lengthM` metres. The new end lies on the routed path, so an
+ * out-and-back that would be too long gets the exact distance without another request.
+ */
+function cutRoute(pr: ProviderRoute, lengthM: number): ProviderRoute {
+  let walked = 0;
+  for (let i = 1; i < pr.geometry.length; i += 1) {
+    const a = pr.geometry[i - 1]!;
+    const b = pr.geometry[i]!;
+    const seg = haversineM(a, b);
+    if (walked + seg < lengthM || seg === 0) { walked += seg; continue; }
+    if (i === pr.geometry.length - 1 && walked + seg - lengthM < 1) return pr;
+    const f = (lengthM - walked) / seg;
+    const end: GeoPoint = { lat: a.lat + (b.lat - a.lat) * f, lng: a.lng + (b.lng - a.lng) * f };
+    if (a.ele !== undefined && b.ele !== undefined) end.ele = a.ele + (b.ele - a.ele) * f;
+    const geometry = [...pr.geometry.slice(0, i), end];
+    const spans = pr.wayTypeSpans ? pr.wayTypeSpans.filter((s) => s.from < i).map((s) => ({ ...s, to: Math.min(s.to, i) })) : null;
+    return shortened(pr, geometry, lengthM / polylineLengthM(pr.geometry), spans);
+  }
+  return pr;
+}
+
+/** Metrics for a shortened route: way types from their positions when known, the rest in proportion. */
+function shortened(pr: ProviderRoute, geometry: GeoPoint[], share: number, spans: WayTypeSpan[] | null): ProviderRoute {
+  const scale = (v: number | null) => (v === null ? null : v * share);
+  let wayTypes = pr.wayTypes ? scaleBreakdown(pr.wayTypes, share) : null;
+  if (wayTypes && spans) {
+    const out = Object.fromEntries(Object.keys(wayTypes).map((k) => [k, 0])) as WayTypeBreakdown;
+    for (const s of spans) out[s.type] += polylineLengthM(geometry.slice(s.from, s.to + 1));
+    const known = Object.values(out).reduce((x, y) => x + y, 0);
+    out.unknown += Math.max(0, polylineLengthM(geometry) - known);
+    wayTypes = out;
+  }
+  return {
+    ...pr,
+    geometry,
+    distanceM: scale(pr.distanceM),
+    durationS: scale(pr.durationS),
+    surface: pr.surface ? scaleBreakdown(pr.surface, share) : null,
+    wayTypes,
+    wayCategories: pr.wayCategories ? scaleWayCategories(pr.wayCategories, share) : null,
+    wayTypeSpans: spans,
   };
 }
 
@@ -178,46 +267,82 @@ export function joinLegs(out: ProviderRoute, back: ProviderRoute): ProviderRoute
     surface: addBreakdowns(out.surface, back.surface),
     wayTypes: addBreakdowns(out.wayTypes, back.wayTypes),
     wayCategories: addWayCategories(out.wayCategories, back.wayCategories),
+    wayTypeSpans:
+      out.wayTypeSpans && back.wayTypeSpans
+        ? [...out.wayTypeSpans, ...back.wayTypeSpans.map((s) => ({ ...s, from: s.from + out.geometry.length - 1, to: s.to + out.geometry.length - 1 }))]
+        : null,
     networkEvidence: out.networkEvidence === "routed" && back.networkEvidence === "routed" ? "routed" : "unknown",
   };
 }
 
-function buildCandidate(ctx: Ctx, out: PlanOutput, plan: Plan): Candidate {
-  const pr = plan.mirror ? mirrorRoute(out.route) : out.route;
+/** Shape a plan produces: the request's, or the plan's own when the request says `auto`. */
+const shapeOf = (ctx: Ctx, plan: Plan): RouteShape => plan.shape ?? (ctx.req.shape === "auto" ? "loop" : ctx.req.shape);
+
+function buildCandidate(ctx: Ctx, out: PlanOutput, plan: Plan, laps = 1): Candidate {
+  const shape = shapeOf(ctx, plan);
+  const half = plan.mirror && plan.turnEarly && ctx.req.targetDistanceM !== null ? ctx.req.targetDistanceM / 2 : null;
+  const source = plan.mirror ? mirrorRoute(half === null ? out.route : cutRoute(out.route, half)) : shape === "loop" && plan.strategy !== "two_loops" ? withoutSpurs(out.route) : out.route;
+  const lapM = polylineLengthM(source.geometry);
+  let pr = source;
+  for (let i = 1; i < laps; i += 1) pr = joinLegs(pr, source);
   const geometry = pr.geometry;
   const distanceM = polylineLengthM(geometry);
   const { issues: vIssues, metrics } = validateRouteDetailed(
-    { geometry, distanceM, providerDistanceM: pr.distanceM, wayTypes: pr.wayTypes, wayCategories: pr.wayCategories, networkEvidence: pr.networkEvidence },
+    // Laps: one lap is checked (the repetition is wanted), against its share of the target.
+    { geometry: source.geometry, distanceM: lapM, providerDistanceM: source.distanceM, wayTypes: source.wayTypes, wayCategories: source.wayCategories, networkEvidence: source.networkEvidence },
     {
-      shape: ctx.req.shape,
+      shape,
       profile: ctx.cfg,
       start: ctx.req.start,
       end: ctx.req.end,
       waypoints: ctx.req.waypoints,
-      targetDistanceM: ctx.req.targetDistanceM,
+      targetDistanceM: ctx.req.targetDistanceM === null ? null : ctx.req.targetDistanceM / laps,
       tolerance: ctx.req.tolerance,
-      ...(ctx.validationRules ? { rules: ctx.validationRules } : {}),
+      // Two loops in opposite directions enclose a net area of zero: that check says nothing there.
+      rules: { ...ctx.validationRules, ...(plan.strategy === "two_loops" ? { minLoopCompactness: 0 } : {}) },
     },
   );
   const issues = [...vIssues, ...out.extraIssues];
+  const turns = metrics.aborted ? [] : turnPositions(geometry);
   const summary = buildRouteSummary({
     geometry,
     distanceM,
     providerDistanceM: pr.distanceM,
     providerDurationS: pr.durationS,
-    providerAscentM: pr.ascentM,
-    providerDescentM: pr.descentM,
     surface: pr.surface,
     wayTypes: pr.wayTypes,
     wayCategories: pr.wayCategories,
     targetDistanceM: ctx.req.targetDistanceM,
     paceSecPerKm: ctx.req.paceSecPerKm,
+    turnsPerKm: distanceM > 0 ? turns.length / (distanceM / 1000) : 0,
+    repetitionRatio: metrics.repetition ?? 0,
+    laps: laps > 1 ? { count: laps, lapM: Math.round(lapM) } : null,
     issues,
     profile: ctx.cfg,
   });
+  const { purpose } = ctx.req;
+  const assessed =
+    purpose === "any" || metrics.aborted
+      ? null
+      : assessFit({
+          purpose,
+          summary,
+          shape,
+          raceGainPerKm: ctx.req.raceGainPerKm,
+          passesStart: plan.strategy === "two_loops",
+          stretch: isWorkPurpose(purpose) || ctx.req.workM !== null
+            ? bestStretch(geometry, {
+                lengthM: stretchLengthM(ctx.req, distanceM),
+                notBeforeM: (ctx.req.warmupM ?? 0) / 2,
+                blocked: spanRanges(geometry, pr.wayTypeSpans, ["steps", "state_road", "construction"]),
+                turns,
+              })
+            : null,
+        });
+  const fit: RouteFit | null = assessed && assessed.verdict !== "poor" ? { purpose, verdict: assessed.verdict, reasons: assessed.reasons, stretch: assessed.stretch } : null;
   // Reuse validation measurements; never re-run heavy geometry work for scoring.
   const score = scoreCandidate({
-    shape: ctx.req.shape,
+    shape,
     profile: ctx.cfg,
     elevation: ctx.req.elevation,
     targetDistanceM: ctx.req.targetDistanceM,
@@ -225,9 +350,12 @@ function buildCandidate(ctx: Ctx, out: PlanOutput, plan: Plan): Candidate {
     pointCount: geometry.length,
     closureGapM: metrics.closureGapM ?? (geometry.length >= 2 ? closureGapM(geometry) : 0),
     repetition: metrics.repetition ?? 0,
+    // Laps and double loops are not judged by the area they enclose.
     geometryForArea: metrics.aborted ? [] : geometry,
+    skipLoopShape: laps > 1 || plan.strategy === "two_loops",
+    fit: assessed ? { tier: assessed.verdict === "good" ? 0 : assessed.verdict === "fair" ? 1 : 2, penalty: assessed.penalty } : null,
   });
-  return { plan, geometry, distanceM, summary, issues, score };
+  return { plan, geometry, distanceM, summary, issues, score, shape, fit, unsuited: assessed?.verdict === "poor" ? assessed.reasons : null, source };
 }
 
 // ---------------------------------------------------------------------------
@@ -399,7 +527,7 @@ function roundTripPointOptions(targetKm: number, cfg: ProfileConfig): [number, n
 /** legacy clampRoundTripLengthMeters, plus the hosted provider cap. */
 function clampRoundTripLength(lengthM: number, targetM: number, cfg: ProfileConfig, providerCapM: number): number {
   const targetKm = targetM / 1000;
-  const min = cfg.family === "bike" ? Math.max(1000, targetKm * 700) : Math.max(600, targetKm * 550);
+  const min = cfg.family === "bike" ? Math.max(1000, targetKm * 700) : Math.max(600, targetKm * 350);
   const max = cfg.family === "bike" ? Math.max(min + 1000, targetKm * 1600) : Math.max(min + 400, targetKm * 1450);
   return Math.round(Math.min(providerCapM, Math.max(min, Math.min(max, lengthM))));
 }
@@ -421,7 +549,7 @@ function roundTripPlans(ctx: Ctx, count: number): Plan[] {
 function roundTripRefinementPlans(ctx: Ctx, from: Candidate[]): Plan[] {
   const target = ctx.req.targetDistanceM!;
   return from
-    .filter((c) => c.plan.roundTrip && c.distanceM > 0 && Math.abs(c.distanceM - target) / target > ctx.req.tolerance / 2)
+    .filter((c) => c.plan.strategy === "round_trip" && c.distanceM > 0 && Math.abs(c.distanceM - target) / target > GENERATION_RULES.refineAboveDeviation)
     .sort((a, b) => Math.abs(a.distanceM - target) - Math.abs(b.distanceM - target))
     .slice(0, GENERATION_RULES.roundTripRefineTop)
     .map((c) => {
@@ -552,7 +680,9 @@ const returnMode = (ctx: Ctx): Pick<Plan, "mirror" | "routedReturn"> =>
 
 function outAndBackPlans(ctx: Ctx, count: number): Plan[] {
   const legTarget = ctx.req.targetDistanceM! / 2;
-  const radius = Math.max(300, legTarget / ctx.cfg.detourFactor);
+  const mode = returnMode(ctx);
+  // Aim further than needed when the runner can simply turn round earlier.
+  const radius = Math.max(300, (legTarget / ctx.cfg.detourFactor) * (mode.mirror ? GENERATION_RULES.turnEarlyMargin : 1));
   const rotation = createSeededRng(`oab-${ctx.req.seed}`)() * 360;
   return Array.from({ length: count }, (_, k) => {
     const bearing = (rotation + (360 / count) * k) % 360;
@@ -560,7 +690,9 @@ function outAndBackPlans(ctx: Ctx, count: number): Plan[] {
       coordinates: [ctx.req.start, offsetPoint(ctx.req.start, radius, bearing)],
       roles: ["start", "generated"] as CoordRole[],
       strategy: "out_and_back" as const,
-      ...returnMode(ctx),
+      shape: "out_and_back" as const,
+      turnEarly: mode.mirror,
+      ...mode,
       meta: { bearingDeg: bearing, radiusM: radius },
     };
   });
@@ -572,7 +704,7 @@ function outAndBackRefinementPlans(ctx: Ctx, from: Candidate[]): Plan[] {
   const out: Plan[] = [];
   for (const c of [...from].sort((a, b) => compareScores(a.score, b.score, target)).slice(0, 2)) {
     if (c.plan.meta.bearingDeg === undefined || c.plan.meta.radiusM === undefined) continue;
-    if (Math.abs(c.distanceM - target) / target <= ctx.req.tolerance / 2) continue;
+    if (c.plan.strategy !== "out_and_back" || Math.abs(c.distanceM - target) / target <= ctx.req.tolerance / 2) continue;
     const ratio = Math.min(1.35, Math.max(0.7, target / Math.max(200, c.distanceM)));
     const r = c.plan.meta.radiusM * ratio;
     for (const [d, s] of [[-GENERATION_RULES.refineDeltaDeg, 0.95], [GENERATION_RULES.refineDeltaDeg, 1.05]] as const) {
@@ -581,6 +713,8 @@ function outAndBackRefinementPlans(ctx: Ctx, from: Candidate[]): Plan[] {
         coordinates: [ctx.req.start, offsetPoint(ctx.req.start, r * s, bearing)],
         roles: ["start", "generated"],
         strategy: "out_and_back",
+        shape: "out_and_back",
+        turnEarly: c.plan.mirror,
         ...returnMode(ctx),
         meta: { bearingDeg: bearing, radiusM: r * s },
       });
@@ -593,7 +727,7 @@ function outAndBackRefinementPlans(ctx: Ctx, from: Candidate[]): Plan[] {
 // Orchestration
 // ---------------------------------------------------------------------------
 
-const isValid = (c: Candidate) => !hasErrors(c.issues);
+const isValid = (c: Candidate) => !hasErrors(c.issues) && !c.unsuited;
 
 /** Cells in the request-wide shared frame (so all candidates are comparable). */
 function cellsOf(ctx: Ctx, c: Candidate): Set<string> {
@@ -611,6 +745,10 @@ function distinctValidCount(ctx: Ctx, threshold: number): number {
 
 async function generateLoop(ctx: Ctx, dupThreshold: number): Promise<void> {
   const { req } = ctx;
+  if (req.passStartHalfway && req.waypoints.length === 0 && ctx.provider.capabilities.roundTrip) {
+    await generateTwoLoops(ctx);
+    if (distinctValidCount(ctx, dupThreshold) > 0) return;
+  }
   if (req.waypoints.length > 0) {
     const required = [req.start, ...req.waypoints, req.start];
     const roles: CoordRole[] = ["start", ...req.waypoints.map(() => "waypoint" as const), "start"];
@@ -620,14 +758,99 @@ async function generateLoop(ctx: Ctx, dupThreshold: number): Promise<void> {
   if (ctx.provider.capabilities.roundTrip) {
     const initial = Math.min(Math.max(3, req.alternatives + 2), Math.max(1, remaining(ctx) - 2));
     const first = await runPlans(ctx, roundTripPlans(ctx, initial));
-    if (distinctValidCount(ctx, dupThreshold) < req.alternatives && remaining(ctx) > 0) {
-      await runPlans(ctx, roundTripRefinementPlans(ctx, first));
+    // Two rounds: in hilly or sparse places the first correction is often still far off.
+    let last = first;
+    for (let round = 0; round < 2 && remaining(ctx) > 0 && !ctx.breakerOpen; round += 1) {
+      const close = ctx.candidates.filter((c) => isValid(c) && Math.abs(c.distanceM - req.targetDistanceM!) / req.targetDistanceM! <= GENERATION_RULES.refineAboveDeviation).length;
+      if (close >= req.alternatives || (round > 0 && distinctValidCount(ctx, dupThreshold) >= req.alternatives)) break;
+      const reserve = req.shape === "auto" && !ctx.candidates.some(isValid) ? GENERATION_RULES.outAndBackReserve : 0;
+      const plans = roundTripRefinementPlans(ctx, last).slice(0, Math.max(0, remaining(ctx) - reserve));
+      if (plans.length === 0) break;
+      last = await runPlans(ctx, plans);
+      if (last.length === 0) break;
     }
   }
   const missing = req.alternatives - distinctValidCount(ctx, dupThreshold);
   if (missing > 0 && remaining(ctx) > 0) {
-    await runPlans(ctx, patternPlans(ctx, Math.min(remaining(ctx), missing + 2)));
+    const reserve = req.shape === "auto" && missing === req.alternatives ? GENERATION_RULES.outAndBackReserve : 0;
+    const n = Math.min(remaining(ctx) - reserve, missing + 2);
+    if (n > 0) await runPlans(ctx, patternPlans(ctx, n));
   }
+}
+
+/** Loops of half the distance, joined in pairs: the runner passes by the start halfway. */
+async function generateTwoLoops(ctx: Ctx): Promise<void> {
+  const half = ctx.req.targetDistanceM! / 2;
+  const cap = ctx.provider.capabilities.maxRoundTripM;
+  const halfPlans = (lengths: number[], seeds: number[]): Plan[] =>
+    lengths.map((lengthM, k) => ({
+      coordinates: [ctx.req.start], roles: ["start"], strategy: "two_loops", mirror: false, shape: "loop", meta: {},
+      roundTrip: { lengthM: clampRoundTripLength(lengthM, half, ctx.cfg, cap), points: k % 2 === 0 ? 3 : 4, seed: seeds[k]! },
+    }));
+  const seeds = GENERATION_RULES.roundTripSeeds.slice(0, 4).map((s, k) => s + ctx.req.seed + k * 29);
+  const legs: Array<{ route: ProviderRoute; distanceM: number; plan: Plan }> = [];
+  const collect = async (plans: Plan[]) => {
+    // Halves are raw material: they are not candidates for the full distance themselves.
+    const before = ctx.candidates.length;
+    const made = await runPlans(ctx, plans);
+    ctx.candidates.length = before;
+    const fresh = made.map((c) => { const route = withoutSpurs(c.source); return { route, distanceM: polylineLengthM(route.geometry), plan: c.plan }; });
+    legs.push(...fresh);
+    return fresh;
+  };
+  const spare = Math.max(1, remaining(ctx) - 2);
+  const first = await collect(halfPlans(seeds.map(() => half), seeds).slice(0, Math.min(4, spare)));
+  const off = first
+    .filter((l) => l.distanceM > 0 && Math.abs(l.distanceM - half) / half > GENERATION_RULES.refineAboveDeviation)
+    .sort((a, b) => Math.abs(a.distanceM - half) - Math.abs(b.distanceM - half))
+    .slice(0, Math.min(2, remaining(ctx)));
+  if (off.length > 0) await collect(off.map((l) => ({ ...l.plan, roundTrip: { ...l.plan.roundTrip!, lengthM: clampRoundTripLength(l.plan.roundTrip!.lengthM * (half / l.distanceM), half, ctx.cfg, cap) } })));
+  for (let i = 0; i < legs.length; i += 1) {
+    for (let j = i + 1; j < legs.length; j += 1) {
+      const a = legs[i]!;
+      const b = legs[j]!;
+      if (Math.abs(a.distanceM + b.distanceM - 2 * half) / (2 * half) > ctx.req.tolerance) continue;
+      if (jaccard(routeCells(a.route.geometry, undefined, undefined, ctx.frame), routeCells(b.route.geometry, undefined, undefined, ctx.frame)) > GENERATION_RULES.twoLoopsMaxOverlap) continue;
+      ctx.candidates.push(buildCandidate(ctx, { route: joinLegs(a.route, b.route), extraIssues: [] }, a.plan));
+    }
+  }
+}
+
+/** Short circuits from the start, each repeated as often as the distance asks for. */
+async function generateLaps(ctx: Ctx, count: number): Promise<void> {
+  const R = GENERATION_RULES.laps;
+  const target = ctx.req.targetDistanceM!;
+  if (!ctx.provider.capabilities.roundTrip || target < 2 * R.minM || count < 1) return;
+  // A lap holds one bout when that is possible, so the work is not cut by the start point.
+  const wanted = Math.min(R.maxM, Math.max(R.minM, ctx.req.workM ?? R.targetM, target / R.maxCount));
+  const lapTarget = target / Math.max(2, Math.round(target / wanted));
+  const before = ctx.candidates.length;
+  const made = await runPlans(
+    ctx,
+    Array.from({ length: count }, (_, k) => ({
+      coordinates: [ctx.req.start], roles: ["start"] as CoordRole[], strategy: "laps" as const, mirror: false, shape: "loop" as const, meta: {},
+      roundTrip: { lengthM: Math.round(lapTarget), points: 3, seed: GENERATION_RULES.roundTripSeeds[k]! + ctx.req.seed },
+    })),
+  );
+  ctx.candidates.length = before; // single laps are raw material, not routes for this distance
+  for (const c of made) {
+    const lap = polylineLengthM(withoutSpurs(c.source).geometry);
+    const n = Math.round(target / Math.max(1, lap));
+    if (lap < R.minM || lap > R.maxM || n < 2 || n > R.maxCount) continue;
+    ctx.candidates.push(buildCandidate(ctx, { route: c.source, extraIssues: [] }, c.plan, n));
+  }
+}
+
+/** The purpose decides the shape: fast work gets out-and-back and laps, the rest gets loops. */
+async function generateAuto(ctx: Ctx, dupThreshold: number): Promise<void> {
+  if (!isWorkPurpose(ctx.req.purpose) || ctx.req.waypoints.length > 0) {
+    await generateLoop(ctx, dupThreshold);
+    // No real loop here (river, hill town, one road): an honest out-and-back is better than nothing.
+    if (ctx.req.waypoints.length === 0 && remaining(ctx) > 0 && !ctx.candidates.some(isValid)) await generateOutAndBack(ctx);
+    return;
+  }
+  await generateLaps(ctx, Math.min(GENERATION_RULES.laps.seeds, Math.floor(remaining(ctx) / 3)));
+  await generateOutAndBack(ctx);
 }
 
 async function generateOutAndBack(ctx: Ctx): Promise<void> {
@@ -672,9 +895,10 @@ function toGeneratedRoute(c: Candidate, rank: number, req: NormalizedRouteReques
     id: routeFingerprint(req.profile, c.geometry),
     rank,
     profile: req.profile,
-    shape: req.shape,
+    shape: c.shape,
     geometry: c.geometry,
     summary: c.summary,
+    fit: c.fit,
     warnings: c.issues.filter((i) => i.severity === "warning"),
     score: Math.round(c.score.total * 1000) / 1000,
     strategy: c.plan.strategy,
@@ -691,6 +915,13 @@ function failureFromCandidates(ctx: Ctx): RoutingError {
     const limit = ctx.providerErrors.find((e) => e instanceof NoRouteError && e.reason === "limit_exceeded");
     if (limit) return limit;
     return new NoRouteError("not_found");
+  }
+  // Good distance, but not suited to the session: say why instead of offering it.
+  const unsuited = ctx.candidates.filter((c) => c.unsuited && !hasErrors(c.issues)).sort((a, b) => compareScores(a.score, b.score, req.targetDistanceM));
+  if (unsuited.length > 0) {
+    const poor: readonly RouteFitReason[] = ["too_hilly", "many_turns", "no_clean_stretch", "loose_surface", "steps", "major_roads", "repeated"];
+    const reasons = unsuited[0]!.unsuited!.filter((r) => poor.includes(r));
+    return new NoValidRouteError("Routes were found, but none suits this session.", { dominant: "unsuited_for_session", reasons, purpose: req.purpose });
   }
   const target = req.targetDistanceM;
   const closest = target === null ? null : ctx.candidates.reduce((best, c) => (Math.abs(c.distanceM - target) < Math.abs(best - target) ? c.distanceM : best), Infinity);
@@ -761,7 +992,8 @@ export async function generateRoutes(request: RouteRequest | unknown, deps: Gene
   };
   const dupThreshold = deps.validationRules?.duplicateJaccard ?? VALIDATION_RULES.duplicateJaccard;
 
-  if (req.shape === "loop") await generateLoop(ctx, dupThreshold);
+  if (req.shape === "auto") await generateAuto(ctx, dupThreshold);
+  else if (req.shape === "loop") await generateLoop(ctx, dupThreshold);
   else if (req.shape === "out_and_back") await generateOutAndBack(ctx);
   else await generatePointToPoint(ctx);
 
@@ -774,6 +1006,8 @@ export async function generateRoutes(request: RouteRequest | unknown, deps: Gene
     targetDistanceM: req.targetDistanceM,
     duplicateThreshold: dupThreshold,
   });
+  const unsuitedCount = ctx.candidates.filter((c) => c.unsuited && !hasErrors(c.issues)).length;
+  if (unsuitedCount) bump(ctx.rejected, "unsuited_for_session", unsuitedCount);
   if (duplicates) bump(ctx.rejected, "duplicate_alternative", duplicates);
   if (belowQuality) bump(ctx.rejected, "below_quality", belowQuality);
 
