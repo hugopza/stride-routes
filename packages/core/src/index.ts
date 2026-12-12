@@ -105,3 +105,6 @@ export { validatePlan } from './validator';
 // misc
 export { stableStringify, hashString } from './hash';
 
+// splits and work blocks of a recorded run (display only, own version)
+export { SPLITS_VERSION, SPLIT_RULES, analyzeRun, evaluateWorkBlocks } from './splits';
+export type { RunStreams, KmSplit, RunSection, HrDrift, RunDetail, DoneBlock, WorkBlocksResult } from './splits';
