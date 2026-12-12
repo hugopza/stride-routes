@@ -9,7 +9,7 @@ export type DeepPartial<T> = T extends Array<infer U>
     : T;
 
 /**
- * Stable rule identifiers, aligned with `docs/training-rules.md` (rules v0.2.0).
+ * Stable rule identifiers, aligned with `docs/training-rules.md` (rules v0.3.0).
  * SAFE = safety, HEUR = configurable heuristic, PREF = user preference.
  * Ids ≥ 100 are engine-local rules not (yet) in the catalog.
  */
@@ -48,6 +48,8 @@ export const RULE_IDS = {
   realRestDay: 'HEUR-013',
   weeklyIncrement: 'HEUR-014',
   longRunCeiling: 'HEUR-015',
+  season: 'HEUR-016',
+  goalPace: 'HEUR-017',
   taper: 'HEUR-020',
   rebaseline: 'HEUR-022',
   // load and recovery
@@ -91,6 +93,8 @@ const RULE_LIST: RuleDescriptor[] = [
   { id: 'HEUR-013', category: 'heuristic', title: 'Real rest; never delay rest to force a test', basis: 'Practice (C/D).' },
   { id: 'HEUR-014', category: 'heuristic', title: 'Weekly volume change note (no universal 10 % rule)', basis: '10 %-rule RCT null (B); 30 % note (C).' },
   { id: 'HEUR-015', category: 'heuristic', title: 'Long-run progression step: planning ceiling from completed runs', basis: 'Product scheduling choice inspired by the cohort reference category (D).' },
+  { id: 'HEUR-016', category: 'heuristic', title: 'Season outline backwards from race day: volume, long run and lighter weeks', basis: 'Volume and long run associated with HM time (B, observational); weekly numbers and lighter weeks are product defaults (D).' },
+  { id: 'HEUR-017', category: 'heuristic', title: 'Progressive work at goal pace', basis: 'Coaching practice (D). No trial in research/ tests a goal-pace dose for the half marathon.' },
   { id: 'HEUR-020', category: 'heuristic', title: 'Taper 10–14 days (allowed 7–21)', basis: 'Meta-analyses (A).' },
   { id: 'HEUR-022', category: 'heuristic', title: 'Re-baseline after disruption of 7 days or more', basis: 'Detraining evidence (B/C); return percentages are D.' },
   { id: 'HEUR-030', category: 'heuristic', title: 'Session-RPE internal load (duration × RPE, only when RPE present)', basis: 'B.' },
@@ -105,7 +109,7 @@ const RULE_LIST: RuleDescriptor[] = [
   { id: 'PREF-020', category: 'preference', title: 'Eventual weekly volume orientation range (never forces a spike)', basis: 'Anchor only (C).' },
 ];
 
-/** Default rule parameters, v0.2.0. Everything here is configurable; none of it is clinically validated. */
+/** Default rule parameters, v0.3.0. Everything here is configurable; none of it is clinically validated. */
 export const DEFAULT_RULES: RulesConfig = {
   version: RULES_VERSION,
   timezone: DEFAULT_TIMEZONE,
@@ -146,6 +150,7 @@ export const DEFAULT_RULES: RulesConfig = {
         hm: { min: 6, max: 7 },
         interval: { min: 8, max: 9 },
         test: { min: 9, max: 10 },
+        goal: { min: 6, max: 8 },
       },
     },
   },
@@ -158,6 +163,8 @@ export const DEFAULT_RULES: RulesConfig = {
     recencyHalfLifeDays: 42,
     minSourceDistanceM: 3000,
     maxDistanceRatio: 4.5,
+    trainingEvidence: 'selected',
+    floor: { maxDistanceRatio: 6, clusterPct: 5, weakSpreadPct: 3, shortStopPct: 3 },
     qualityWeights: { max_test: 1, controlled: 0.6, estimate: 0.3 },
     dayToDayVariationPct: 0,
     measuredDistanceTolerancePct: 0.02,
@@ -198,6 +205,7 @@ export const DEFAULT_RULES: RulesConfig = {
   },
   training: {
     horizonDays: 14,
+    extendBelowDays: 8,
     weeklyGrowthTargetPct: 0.1,
     return: { disruptionDays: 7, returnWeekPct: 70, noQualityDays: 7, minKnownWeeks: 2, sparseStartRunsPerWeek: 3, sparseStartRunMin: 30 },
     spacing: { minHoursBetweenHard: 36, minHoursAfterHighIntensity: 48 },
@@ -207,9 +215,44 @@ export const DEFAULT_RULES: RulesConfig = {
     minRunMinutes: 15,
     maxLongRunMinutes: 150,
     longRunShare: { threeRuns: 0.4, fourRuns: 0.34 },
+    longRunMaxShare: 0.5,
+    longRunMaxShareSpecific: 0.55,
+    shortWarmup: { warmupMin: 10, cooldownMin: 5 },
+    usefulEasyM: 3500,
+    testWeekLongKeep: 0.92,
+    season: {
+      aims: [
+        { upToM: 7500, weeklyM: 30000, longRunM: 12000 },
+        { upToM: 15000, weeklyM: 35000, longRunM: 16000 },
+        { upToM: 25000, weeklyM: 40000, longRunM: 19500 },
+        { upToM: 1e9, weeklyM: 50000, longRunM: 28000 },
+      ],
+      recoveryEvery: 4,
+      recoveryVolumeFactor: 0.8,
+      recoveryLongFactor: 0.75,
+      minBuildWeeksForRecovery: 5,
+    },
+    goalPace: {
+      startMin: 10,
+      peakShareOfGoalTime: 0.5,
+      peakMinMin: 12,
+      peakMaxMin: 45,
+      rampWeeks: 9,
+      recoveryFactor: 0.6,
+      taperMin: { early: 20, final: 12 },
+      trainingEvidenceMarginPct: 5,
+      paceTolerancePct: 1,
+      repLimits: [
+        { minRatioToThreshold: 0.96, maxRepMin: 15, maxTotalMin: 45 },
+        { minRatioToThreshold: 0.91, maxRepMin: 5, maxTotalMin: 25 },
+        { minRatioToThreshold: 0.85, maxRepMin: 3, maxTotalMin: 15 },
+        { minRatioToThreshold: 0, maxRepMin: 1, maxTotalMin: 8 },
+      ],
+      longRunShare: 0.25,
+    },
     easyVsLongMaxShare: 0.8,
     fallbackEasyPaceSPerKm: 400,
-    fallbackPaceRatios: { easy: 1, steady: 0.88, hm: 0.82, threshold: 0.79, interval: 0.73, test: 0.72 },
+    fallbackPaceRatios: { easy: 1, steady: 0.88, hm: 0.82, threshold: 0.79, interval: 0.73, test: 0.72, goal: 0.82 },
     phases: { taperMinDays: 10, taperMaxDays: 14, specificDays: 28, aerobicDays: 35 },
     taper: {
       longTaperWeeklyM: 40000,

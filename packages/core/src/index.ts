@@ -4,7 +4,7 @@
  * "now" is always an explicit input.
  */
 export * from './types';
-export { ENGINE_VERSION, RULES_VERSION } from './version';
+export { ENGINE_VERSION, RULES_VERSION, SAME_PLAN_VERSIONS } from './version';
 export { DEFAULT_RULES, RULE_IDS, mergeRules, validateRules } from './rules';
 export type { DeepPartial } from './rules';
 
@@ -76,7 +76,7 @@ export {
 } from './prediction';
 
 // load / recovery
-export { computeLoad, evaluateRecovery, checkSessionSpike, sessionDistanceCap, metricCoverage } from './load';
+export { computeLoad, evaluateRecovery, openPainEpisodes, checkSessionSpike, sessionDistanceCap, metricCoverage } from './load';
 
 // training
 export {
@@ -87,7 +87,8 @@ export {
   buildRunSession,
 } from './library';
 export type { RunSessionTemplate, BuildRunSessionOptions } from './library';
-export { generatePlan, phaseForDate, taperDaysFor, availabilityFor, strengthWindows } from './training';
+export { buildSeason, goalPaceDose, goalPaceRange, goalPaceSPerKm } from './season';
+export { generatePlan, planSeason, phaseForDate, taperDaysFor, availabilityFor, strengthWindows } from './training';
 export {
   replan,
   diffPlans,
@@ -103,3 +104,4 @@ export { validatePlan } from './validator';
 
 // misc
 export { stableStringify, hashString } from './hash';
+

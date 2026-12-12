@@ -164,6 +164,7 @@ export function normalizeActivity(
 
   return {
     fatiguedContext: raw.fatiguedContext === true,
+    stoppedEarly: raw.stoppedEarly === true,
     id: raw.id,
     source: raw.source,
     externalId: raw.externalId ?? null,
@@ -185,10 +186,11 @@ export function normalizeActivity(
         ? raw.elevationGainM
         : null,
     rpe,
-    declaredKind: raw.declaredKind ?? null,
-    declaredEffort: raw.declaredEffort ?? null,
+    // An effort stopped early is not a finished race or test, whatever was declared.
+    declaredKind: raw.stoppedEarly && raw.declaredKind === 'test' ? 'quality' : (raw.declaredKind ?? null),
+    declaredEffort: raw.stoppedEarly && raw.declaredEffort === 'max_test' ? 'controlled' : (raw.declaredEffort ?? null),
     isEstimate: raw.isEstimate === true,
-    isOfficialRace: raw.isOfficialRace === true,
+    isOfficialRace: raw.isOfficialRace === true && raw.stoppedEarly !== true,
     muscleGroups: raw.muscleGroups ? [...raw.muscleGroups] : [],
     legsLoad: raw.legsLoad ?? null,
     notes: raw.notes ?? null,
@@ -245,6 +247,7 @@ export function classifyActivity(
       confidence,
       confidenceLevel: levelOf(confidence),
       effortKind,
+      effortDeclared: a.declaredKind !== null || a.declaredEffort !== null || a.isOfficialRace,
       isHard,
       needsConfirmation,
       question: needsConfirmation
@@ -426,7 +429,7 @@ export function classifyActivities(
 
 /** Keep one record per real activity: same local date, sport, distance (±2 %) and time (±2 %). Manual wins, provenance kept. */
 export function dedupeActivities<T extends NormalizedActivity>(activities: T[]): { kept: T[]; duplicates: Array<{ keptId: string; droppedId: string }> } {
-  const rank = { manual: 0, strava: 1, demo: 2 } as const;
+  const rank = { manual: 0, intervals: 1, strava: 2, demo: 3 } as const;
   const sorted = [...activities].sort((a, b) => rank[a.source] - rank[b.source]);
   const kept: T[] = [];
   const duplicates: Array<{ keptId: string; droppedId: string }> = [];
@@ -512,7 +515,7 @@ export function deriveFitnessProfile(
   bestEfforts.sort((a, b) => kindRank[a.effortKind] - kindRank[b.effortKind] || thrPace(a) - thrPace(b));
   const basis = bestEfforts[0] ?? null;
 
-  const zones: PaceZone[] = ['easy', 'steady', 'threshold', 'interval', 'hm', 'test'];
+  const zones: Array<Exclude<PaceZone, 'goal'>> = ['easy', 'steady', 'threshold', 'interval', 'hm', 'test'];
   let thresholdPaceSPerKm: number | null = null;
   let paceRanges: PaceRange[];
   let confidence: ConfidenceLevel = 'low';
@@ -525,7 +528,7 @@ export function deriveFitnessProfile(
     const eq = (d: number) => (basis.timeS * Math.pow(d / basis.distanceM, k)) / (d / 1000);
     const pace5k = eq(5000);
     const paceHm = eq(HALF_MARATHON_M);
-    const byZone: Record<PaceZone, Range> = {
+    const byZone: Record<Exclude<PaceZone, 'goal'>, Range> = {
       easy: scale(thr, z.easyFactor),
       steady: scale(thr, z.steadyFactor),
       threshold: scale(thr, z.thresholdFactor),

@@ -7,6 +7,7 @@ import type {
   LoadAlert,
   LoadSummary,
   LocalDate,
+  PainEpisode,
   Reason,
   RecoveryStatus,
   RulesConfig,
@@ -153,6 +154,18 @@ export function computeLoad(
   };
   const longestRun30d = longestIn(rules.load.sessionSpike.windowDays);
 
+  // Usual week and usual long run: the two highest of the last four rolling weeks.
+  const weekly: Array<{ totalM: number; longestM: number }> = [0, 1, 2, 3].map((w) => {
+    const to = addDays(asOf, -7 * w);
+    const from = addDays(to, -6);
+    const ds = dated.filter((a) => isRun(a) && a.distanceM !== null && (a.localDate as string) >= from && (a.localDate as string) <= to);
+    const ok = ds.filter((a) => !badGps(a)).map((a) => a.distanceM as number);
+    return { totalM: ds.reduce((s, a) => s + (a.distanceM as number), 0), longestM: ok.length > 0 ? Math.max(...ok) : 0 };
+  });
+  const top2 = (xs: number[]) => xs.slice().sort((a, b) => b - a).slice(0, 2).reduce((s, x) => s + x, 0) / 2;
+  const peakOf = (xs: number[]) => Math.min(Math.max(...xs), top2(xs) * (1 + rules.training.weeklyGrowthTargetPct));
+  const usualLong = top2(weekly.map((w) => w.longestM));
+
   const srpe = (acts: ClassifiedActivity[]) => {
     let load: number | null = null;
     let withRpe = 0;
@@ -255,6 +268,10 @@ export function computeLoad(
     last7,
     last28,
     weeklyAvgRunDistanceM: last28.runDistanceM / 4,
+    usualWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, top2(weekly.map((w) => w.totalM))),
+    usualLongRunM: usualLong > 0 ? usualLong : null,
+    peakWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, peakOf(weekly.map((w) => w.totalM))),
+    peakLongRunM: usualLong > 0 ? peakOf(weekly.map((w) => w.longestM)) : null,
     longestRun30d,
     longestRun42dM: longestIn(42)?.distanceM ?? null,
     weeksWithRuns8,
@@ -302,6 +319,92 @@ const SYMPTOM_TEXT: Record<string, string> = {
 /** SAFE-008 Branch E: heat stroke and hyponatremia cannot be told apart → no fluid advice. */
 const FLUID_SENSITIVE: RedFlagSymptom[] = ['confusion', 'collapse', 'seizure', 'fainting'];
 
+interface PainView {
+  bySite: Map<string, CheckIn[]>;
+  /** Reports that meet Tier S and still count. */
+  stops: CheckIn[];
+  recheck: CheckIn | undefined;
+  sev: (c: CheckIn) => number;
+  tierS: (c: CheckIn) => boolean;
+  unknownOnly: (c: CheckIn) => boolean;
+  /** First "it is gone" for a site later than a date. */
+  resolved: (site: string, after: LocalDate, minDays?: number) => CheckIn | undefined;
+  /** Reports of a site that belong together with `c` (gaps ≤ persistentDays). */
+  episode: (site: string, c: CheckIn) => CheckIn[];
+}
+
+const siteKey = (location: string) => location.trim().toLowerCase();
+
+/** What the pain reports amount to. `all`: sorted, up to the evaluation date. */
+function painView(all: CheckIn[], P: RulesConfig['load']['pain']): PainView {
+  const reviewDays = Math.max(1, Math.ceil(P.stopReviewHours / 24));
+  const sev = (c: CheckIn): number => (c.pain ? (c.pain.severity ?? P.acutePainNrs) : 0);
+  const flagged = (c: CheckIn): boolean => {
+    const p = c.pain;
+    return !!p && (p.altersGait === true || p.cannotBearWeight === true || p.risesDuringRun === true || p.swelling === true || p.numbness === true);
+  };
+  const tierS = (c: CheckIn): boolean => !!c.pain && (flagged(c) || sev(c) >= P.acutePainNrs);
+  const unknownOnly = (c: CheckIn): boolean => !!c.pain && (c.pain.severity ?? null) === null && !flagged(c) && c.pain.worsening !== true && c.pain.persistent !== true;
+  const bySite = new Map<string, CheckIn[]>();
+  for (const c of all) {
+    if (!c.pain || !(sev(c) > 0 || tierS(c))) continue;
+    const site = siteKey(c.pain.location);
+    bySite.set(site, [...(bySite.get(site) ?? []), c]);
+  }
+  const resolved: PainView['resolved'] = (site, after, minDays = 1) => all.find((c) => diffDays(c.date, after) >= minDays && (c.painResolved ?? []).some((l) => siteKey(l) === site));
+  const episode: PainView['episode'] = (site, c) => {
+    const list = bySite.get(site) ?? [];
+    const i = list.indexOf(c);
+    let [a, b] = [i, i];
+    while (a > 0 && diffDays((list[a] as CheckIn).date, (list[a - 1] as CheckIn).date) <= P.persistentDays) a--;
+    while (b < list.length - 1 && diffDays((list[b + 1] as CheckIn).date, (list[b] as CheckIn).date) <= P.persistentDays) b++;
+    return list.slice(a, b + 1);
+  };
+  /** No level was given and nothing else was wrong: gone at the re-check time closes it. */
+  const dismissed = (c: CheckIn): boolean => {
+    if (!unknownOnly(c)) return false;
+    const site = siteKey((c.pain as NonNullable<CheckIn['pain']>).location);
+    const last = [...episode(site, c)].reverse().find(unknownOnly) as CheckIn;
+    return episode(site, c).every((x) => unknownOnly(x) || (!tierS(x) && x.pain?.worsening !== true)) && resolved(site, last.date, reviewDays) !== undefined;
+  };
+  const stops = all.filter((c) => tierS(c) && !dismissed(c));
+  const lastS = stops[stops.length - 1];
+  const recheck = lastS && all.find((c) => c.walkingPainFree === true && !tierS(c) && diffDays(c.date, lastS.date) >= reviewDays);
+  return { bySite, stops, recheck, sev, tierS, unknownOnly, resolved, episode };
+}
+
+/** Pain still open as of a date, one per site. Silence never closes one: the caller decides for how long to ask. */
+export function openPainEpisodes(checkIns: CheckIn[] | null | undefined, asOf: LocalDate, rules: RulesConfig = DEFAULT_RULES): PainEpisode[] {
+  const P = rules.load.pain;
+  const all = (checkIns ?? []).filter((c) => c.date <= asOf).sort((a, b) => a.date.localeCompare(b.date));
+  const v = painView(all, P);
+  const out: PainEpisode[] = [];
+  for (const [site, list] of v.bySite) {
+    const last = list[list.length - 1] as CheckIn;
+    const episode = v.episode(site, last);
+    const stops = v.recheck ? [] : v.stops.filter((c) => c.pain && siteKey(c.pain.location) === site);
+    const lastStop = stops[stops.length - 1];
+    const gone = v.resolved(site, last.date);
+    if (!lastStop) {
+      // Nothing to stop for: what the runner says is enough. After a re-check, so is the re-check.
+      const recheckedSite = v.recheck && v.recheck.date > last.date && episode.some((c) => v.stops.includes(c));
+      if (gone || recheckedSite) continue;
+    }
+    out.push({
+      location: last.pain?.location ?? site,
+      startDate: (episode[0] as CheckIn).date,
+      lastDate: last.date,
+      lastSeverity: last.pain?.severity ?? null,
+      painDays: new Set(episode.map((c) => c.date)).size,
+      stop: lastStop !== undefined,
+      unknownLevel: stops.length > 0 && stops.every(v.unknownOnly) && episode.every((c) => c.pain?.worsening !== true),
+      reviewFrom: lastStop ? addDays(lastStop.date, Math.max(1, Math.ceil(P.stopReviewHours / 24))) : null,
+      goneSince: gone?.date ?? null,
+    });
+  }
+  return out;
+}
+
 /**
  * Recovery status from check-ins, as of a local date (later check-ins are ignored).
  * Day granularity: hour parameters are rounded up to whole days.
@@ -321,6 +424,9 @@ const FLUID_SENSITIVE: RedFlagSymptom[] = ['confusion', 'collapse', 'seizure', '
  * SAFE-001 Tier P (persistent/worsening): professional evaluation recommended, no
  * quality, no progression; easy running allowed when Tier S is not met.
  * A missing pain score is treated as at/above the threshold. Never a diagnosis.
+ * "It is gone" (painResolved) closes a site with no restriction only when nothing in that
+ * episode met Tier S or was worsening. If the only Tier S reason was the missing score, it
+ * closes too, but not before stopReviewHours. Otherwise the return path above applies.
  *
  * HEUR-031 / SAFE-007: a recent check-in with marked fatigue postpones hard sessions;
  * missing check-ins are only counted (coverage) and never penalize.
@@ -403,22 +509,16 @@ export function evaluateRecovery(
   }
 
   // ── SAFE-001 Tier S: musculoskeletal stop-now
-  const sev = (c: CheckIn): number => (c.pain ? (c.pain.severity ?? P.acutePainNrs) : 0);
-  const tierS = (c: CheckIn): boolean => {
-    const p = c.pain;
-    if (!p) return false;
-    return p.altersGait === true || p.cannotBearWeight === true || p.risesDuringRun === true || p.swelling === true || p.numbness === true || sev(c) >= P.acutePainNrs;
-  };
-  const lastS = [...all].reverse().find(tierS);
+  const { bySite, stops, recheck, sev, unknownOnly, resolved, episode } = painView(all, P);
+  const lastS = stops[stops.length - 1];
   if (lastS) {
     const pain = lastS.pain as NonNullable<CheckIn['pain']>;
     const reviewDays = dayCeil(P.stopReviewHours);
-    const recheck = all.find((c) => c.walkingPainFree === true && !tierS(c) && diffDays(c.date, lastS.date) >= reviewDays);
     if (!recheck) {
       runningSuspended = true;
       freeze = true;
       reduceLegsUntil = maxDate(reduceLegsUntil, addDays(asOf, L.checkInLookbackDays));
-      reasons.push({ key: 'pain.stop', ruleId: RULE_IDS.painNoHard, text: `Dolor (${pain.location}) el ${lastS.date} amb criteri d’aturada: atura la sessió; córrer queda suspès fins a la revisió de les ${P.stopReviewHours} h.`, params: { date: lastS.date, severity: pain.severity ?? null } });
+      reasons.push({ key: 'pain.stop', ruleId: RULE_IDS.painNoHard, text: `Dolor ${pain.severity != null ? `${pain.severity}/10 ` : 'sense nivell indicat '}(${pain.location}) el ${lastS.date} amb criteri d’aturada: atura la sessió; córrer queda suspès fins a la revisió de les ${P.stopReviewHours} h.`, params: { date: lastS.date, severity: pain.severity ?? null, unknownOnly: unknownOnly(lastS) } });
       advice.push({ key: 'stop_session_acute_pain', ruleId: RULE_IDS.painNoHard, text: 'Atura la sessió ara. No es reprèn la cursa fins que caminar i la vida diària siguin sense dolor i sense coixesa.' });
       if (pain.cannotBearWeight === true || pain.swelling === true || pain.numbness === true || pain.worsening === true) {
         advice.push({ key: 'seek_prompt_assessment', ruleId: RULE_IDS.painNoHard, text: 'Es recomana una valoració professional avui o demà. Això no és un diagnòstic.' });
@@ -439,14 +539,11 @@ export function evaluateRecovery(
   }
 
   // ── SAFE-001 Tier P: persistent or worsening pain, per site
-  const painful = all.filter((c) => c.pain && (sev(c) > 0 || tierS(c)));
-  const bySite = new Map<string, CheckIn[]>();
-  for (const c of painful) {
-    const site = (c.pain as NonNullable<CheckIn['pain']>).location.trim().toLowerCase();
-    bySite.set(site, [...(bySite.get(site) ?? []), c]);
-  }
   for (const [site, list] of bySite) {
     const last = list[list.length - 1] as CheckIn;
+    // Gone, and it never met Tier S nor got worse: nothing left to protect.
+    const current = episode(site, last);
+    if (resolved(site, last.date) && current.every((c) => !stops.includes(c) && c.pain?.worsening !== true)) continue;
     // The freeze ends when the user reports resolution: consecutive pain-free runs.
     if (all.filter((c) => c.date > last.date && c.painFreeRun === true).length >= P.returnPainFreeRuns) continue;
     // Otherwise active only while the last report is recent (absence of a report is not absence of pain,
@@ -456,7 +553,9 @@ export function evaluateRecovery(
     for (let i = all.length - 1; i >= 0; i--) {
       const c = all[i] as CheckIn;
       if (c.date > last.date) continue;
-      if (c.pain && c.pain.location.trim().toLowerCase() === site) consecutive++;
+      // The daily question is not a session: it neither adds to the count nor breaks it.
+      if (c.pain?.followUp === true) continue;
+      if (c.pain && siteKey(c.pain.location) === site) consecutive++;
       else break;
     }
     let episodeStart = last.date;
@@ -469,7 +568,8 @@ export function evaluateRecovery(
     const rising = tail.length === 3 && sev(tail[0] as CheckIn) < sev(tail[1] as CheckIn) && sev(tail[1] as CheckIn) < sev(tail[2] as CheckIn);
     const flagged = list.some((c) => diffDays(asOf, c.date) <= P.persistentDays && (c.pain?.persistent === true || c.pain?.worsening === true));
     const spanDays = diffDays(last.date, episodeStart);
-    if (flagged || rising || consecutive >= P.persistentSessions || spanDays >= P.persistentDays) {
+    const painDays = new Set(current.map((c) => c.date)).size;
+    if (flagged || rising || consecutive >= P.persistentSessions || spanDays >= P.persistentDays || painDays >= P.persistentDays) {
       evaluationRecommended = true;
       freeze = true;
       noHardUntil = maxDate(noHardUntil, addDays(last.date, P.persistentDays));

@@ -64,6 +64,19 @@ interface Candidate {
   timeS: number;
   effortKind: EffortKind;
   isOfficialRace: boolean;
+  declared: boolean;
+}
+
+/**
+ * Time that represents an effort (only with `trainingEvidence: 'floor'`). Races and tests are
+ * timed on the clock. In a training run a short stop (a traffic light) is ignored; with longer
+ * stops the whole time counts, because the rest helped.
+ */
+function effortTimeS(a: ClassifiedActivity, rules: RulesConfig): number | null {
+  const elapsed = a.elapsedTimeS ?? a.movingTimeS;
+  if (a.classification.effortKind === 'max_test' || a.movingTimeS === null || elapsed === null) return elapsed;
+  const stopPct = ((elapsed - a.movingTimeS) / elapsed) * 100;
+  return stopPct >= 0 && stopPct <= rules.prediction.floor.shortStopPct ? a.movingTimeS : elapsed;
 }
 
 function candidates(input: PredictionInput, rules: RulesConfig): Candidate[] {
@@ -72,7 +85,7 @@ function candidates(input: PredictionInput, rules: RulesConfig): Candidate[] {
   for (const a of input.efforts) {
     const ek = a.classification.effortKind;
     // Tests and races are timed on the clock: elapsed first.
-    const time = a.elapsedTimeS ?? a.movingTimeS;
+    const time = p.trainingEvidence === 'floor' ? effortTimeS(a, rules) : (a.elapsedTimeS ?? a.movingTimeS);
     if (!ek || a.localDate === null || a.distanceM === null || time === null) continue;
     if (a.sport !== 'run') continue;
     if (a.localDate > input.asOf) continue; // never use the future
@@ -80,7 +93,7 @@ function candidates(input: PredictionInput, rules: RulesConfig): Candidate[] {
     if (diffDays(input.asOf, a.localDate) > p.maxAgeDays) continue;
     if (a.distanceM < p.minSourceDistanceM) continue;
     if (a.flags.some((f) => f.code === 'implausible_pace' || f.severity === 'error')) continue;
-    out.push({ activityId: a.id, localDate: a.localDate, distanceM: a.distanceM, timeS: time, effortKind: ek, isOfficialRace: a.isOfficialRace });
+    out.push({ activityId: a.id, localDate: a.localDate, distanceM: a.distanceM, timeS: time, effortKind: ek, isOfficialRace: a.isOfficialRace, declared: a.classification.effortDeclared });
   }
   return out;
 }
@@ -122,7 +135,12 @@ const scenarioAssumption = (key: string, text: string): Reason => ({ key, text, 
  * Bounds (HEUR-004) differ only in the Riegel exponent and are labelled by resulting
  * time; never probabilities. Confidence (HEUR-003) is data coverage of the selected source.
  */
-export function predict(input: PredictionInput, rules: RulesConfig = DEFAULT_RULES): Prediction {
+export function predict(input: PredictionInput, rulesIn: RulesConfig = DEFAULT_RULES): Prediction {
+  // Proposal switched off by default: a wider distance limit for training evidence.
+  const floorMode = rulesIn.prediction.trainingEvidence === 'floor';
+  const rules: RulesConfig = floorMode
+    ? { ...rulesIn, prediction: { ...rulesIn.prediction, maxDistanceRatio: rulesIn.prediction.floor.maxDistanceRatio } }
+    : rulesIn;
   const p = rules.prediction;
   for (const k of [p.riegelK, p.kLow, p.kHigh]) {
     if (!(k >= p.kRange.min && k <= p.kRange.max)) throw new Error(`predict: exponent ${k} outside allowed range`);
@@ -227,11 +245,24 @@ export function predict(input: PredictionInput, rules: RulesConfig = DEFAULT_RUL
   const eligible = contributions.filter((c) => !c.exploratory);
   if (eligible.length === 0) return insufficient(contributions);
   // Selected source: top-ranked eligible effort. Confidence is computed on it.
-  const selected = eligible[0] as PredictionContribution;
+  let selected = eligible[0] as PredictionContribution;
+  // Floor mode: without a race or test, training runs only show what the runner can do at
+  // least. Among the runs close to the best one, the closest distance is the source.
+  const training = floorMode ? eligible.filter((c) => c.effortKind === 'controlled') : [];
+  const quickest = (list: PredictionContribution[]) => list.reduce<PredictionContribution | null>((m, c) => (m === null || c.equivalentTimeS < m.equivalentTimeS ? c : m), null);
+  // Runs much shorter than the target widen the fast end, but decide only when there is nothing longer.
+  const ratioOf = (c: PredictionContribution) => Math.max(target / c.distanceM, c.distanceM / target);
+  const near = training.filter((c) => ratioOf(c) <= rulesIn.prediction.maxDistanceRatio);
+  const pool = near.length > 0 ? near : training;
+  const fastestTraining = quickest(pool);
+  const trainingOnly = floorMode && selected.effortKind === 'controlled' && fastestTraining !== null;
+  const cluster = trainingOnly ? pool.filter((c) => c.equivalentTimeS <= (fastestTraining as PredictionContribution).equivalentTimeS * (1 + p.floor.clusterPct / 100)) : [];
+  if (trainingOnly) selected = cluster[0] as PredictionContribution; // `eligible` is sorted by distance closeness
   selected.primary = true;
   // A secondary eligible equivalent slower by more than disagreementPct → the slower one is shown.
   let primary = selected;
   for (const c of eligible) {
+    if (floorMode && c.effortKind !== 'max_test') continue; // never a ceiling
     if ((c.equivalentTimeS - selected.equivalentTimeS) / selected.equivalentTimeS > p.disagreementPct / 100 && c.equivalentTimeS > primary.equivalentTimeS) {
       primary = c;
     }
@@ -241,12 +272,16 @@ export function predict(input: PredictionInput, rules: RulesConfig = DEFAULT_RUL
   // ── scenarios (exponent only)
   const ratio = target / primary.distanceM;
   const tK = (k: number) => primary.timeS * Math.pow(ratio, k);
-  const expected = tK(p.riegelK);
+  // Between the two ends of the evidence, not simply the fastest run.
+  const anchor = trainingOnly ? (fastestTraining as PredictionContribution) : primary;
+  const expected = trainingOnly ? Math.sqrt(primary.equivalentTimeS * anchor.equivalentTimeS) : tK(p.riegelK);
   const candA = tK(p.kLow);
   const candB = tK(p.kHigh);
   const v = p.dayToDayVariationPct;
-  const fast = Math.min(candA, candB, expected) * (1 - v);
-  const slow = Math.max(candA, candB, expected) * (1 + v);
+  const weak = trainingOnly && cluster.length < 2 ? p.floor.weakSpreadPct / 100 : 0;
+  const anchorFast = floorMode ? Math.min(Infinity, ...training.map((c) => c.equivalentTimeS * Math.pow(ratioOf(c), p.kLow - p.riegelK))) : Infinity;
+  const fast = Math.min(candA, candB, expected, anchorFast) * (1 - v - weak);
+  const slow = Math.max(candA, candB, expected) * (1 + v + weak);
   const fastK = candA <= candB ? p.kLow : p.kHigh;
   const slowK = candA <= candB ? p.kHigh : p.kLow;
   const scenarioKind: PredictionKind = raceDate && raceDate > input.asOf ? 'conditional_projection' : 'current_form_estimate';
@@ -298,7 +333,8 @@ export function predict(input: PredictionInput, rules: RulesConfig = DEFAULT_RUL
   const weeks = input.load ? input.load.weeksWithRuns8 : null;
   const longest = input.load ? input.load.longestRun42dM : null;
   const isMax = selected.effortKind === 'max_test';
-  const isReal = selected.effortKind !== 'estimate';
+  const guessed = floorMode && cands.find((c) => c.activityId === selected.activityId)?.declared === false;
+  const isReal = selected.effortKind !== 'estimate' && !guessed;
   const pct = (n: number) => `${Math.round(n)} %`;
   const crit = (id: string, met: boolean, yes: string, no: string): ConfidenceCriterion => ({ id, met, text: met ? yes : no });
   const criteria: ConfidenceCriterion[] = [

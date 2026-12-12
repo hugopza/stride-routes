@@ -157,13 +157,13 @@ describe('property: generator output always passes the validator safety rules', 
       fc.property(scenarioArb, (sc) => {
         const input = toInput(sc);
         const plan = generatePlan(input);
-        const ref = Math.max(input.load.weeklyAvgRunDistanceM, 9000);
+        const ref = Math.max(input.load.usualWeeklyRunDistanceM, 9000);
         plan.summary.weeks.forEach((w, idx) => {
           expect(w.runDistanceM).toBeLessThanOrEqual(ref * Math.pow(1.1, idx + 1) + 1);
           if (w.intensityShare && w.runCount >= 3) expect(w.intensityShare.low).toBeGreaterThanOrEqual(0.7);
           expect(w.hardCount).toBeLessThanOrEqual(3);
         });
-        if (input.load.weeklyAvgRunDistanceM < 15000) {
+        if (input.load.usualWeeklyRunDistanceM < 15000) {
           expect(plan.items.some((i) => i.kind === 'run' && i.isHard && i.sessionType !== 'long')).toBe(false);
         }
       }),
@@ -220,8 +220,11 @@ describe('property: replanned versions stay safe and never rewrite the past', ()
           expect(result.errors.filter((e) => e.ruleId === 'PREF-002')).toEqual([]);
           // horizon covered
           expect(version.startDate).toBe(today);
-          expect(diffDays(version.endDate, today)).toBe(13);
-          for (let d = 0; d < 14; d++) expect(version.items.some((i) => i.date === addDays(today, d))).toBe(true);
+          // extended a whole week at a time: never less than a week ahead, never more than two
+          const ahead = diffDays(version.endDate, today);
+          expect(ahead).toBeGreaterThanOrEqual(7);
+          expect(ahead).toBeLessThanOrEqual(13);
+          for (let d = 0; d <= ahead; d++) expect(version.items.some((i) => i.date === addDays(today, d))).toBe(true);
           // every change is explained
           for (const c of diff.changes) expect(c.why.length).toBeGreaterThan(0);
           expect(version.parentId).toBe(previous.id);

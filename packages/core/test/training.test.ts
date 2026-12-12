@@ -23,7 +23,7 @@ describe('training: 14-day plan for synthetic user A (intermediate)', () => {
   it('covers 14 days with versioned metadata and passes the validator', () => {
     expect(plan.startDate).toBe(TODAY);
     expect(plan.endDate).toBe(addDays(TODAY, 13));
-    expect(plan).toMatchObject({ version: 1, parentId: null, engineVersion: '0.2.0', rulesVersion: '0.2.0', timezone: 'Europe/Madrid', reason: 'initial' });
+    expect(plan).toMatchObject({ version: 1, parentId: null, engineVersion: '0.3.3', rulesVersion: '0.3.3', timezone: 'Europe/Madrid', reason: 'initial' });
     for (let d = 0; d < 14; d++) expect(on(plan, addDays(TODAY, d)).length).toBeGreaterThan(0);
     const v = validatePlan(plan, { ...input });
     expect(v.ok).toBe(true);
@@ -120,10 +120,10 @@ describe('training: 14-day plan for synthetic user A (intermediate)', () => {
 });
 
 describe('training: progression from completed runs', () => {
-  it('weekly distance grows in small steps from the 28-day average', () => {
+  it('weekly distance grows in small steps from the usual recent week', () => {
     const input = planInput();
     const plan = generatePlan(input);
-    const base = input.load.weeklyAvgRunDistanceM;
+    const base = input.load.usualWeeklyRunDistanceM;
     expect(plan.summary.baseWeeklyDistanceM).toBe(base);
     expect(plan.summary.weeks[0]!.runDistanceM).toBeLessThanOrEqual(base * 1.1 + 1);
     expect(plan.summary.weeks[0]!.runDistanceM).toBeGreaterThan(base * 0.9);
@@ -150,8 +150,8 @@ describe('training: progression from completed runs', () => {
     const input = planInput({}, 'beginner');
     const plan = generatePlan(input);
     expect(input.load.longestRun30d).toBeNull();
-    for (const w of plan.summary.weeks) {
-      expect(w.runDistanceM).toBeLessThanOrEqual(9000);
+    for (const [n, w] of plan.summary.weeks.entries()) {
+      expect(w.runDistanceM).toBeLessThanOrEqual(9000 * Math.pow(1.1, n));
       expect(w.runCount).toBe(3);
     }
     for (const r of runs(plan)) {
@@ -439,7 +439,7 @@ describe('training: fatigue, unexpected efforts and breaks', () => {
   it('max test is scheduled only when due, replaces the quality session, and HEUR-013 test cannot displace rest', () => {
     const history = levelHistory('intermediate', addDays(TODAY, -1)).filter((r) => r.declaredKind !== 'test');
     const load = computeLoad(classify(history, TODAY), addDays(TODAY, -1));
-    const input = planInput({ load, goal: { raceDate: addDays(TODAY, 120), distanceM: 21097.5 } });
+    const input = planInput({ load, goal: null });
     const plan = generatePlan(input);
     const tests = plan.items.filter((i) => i.sessionType === 'test');
     expect(tests).toHaveLength(1);
@@ -568,7 +568,7 @@ describe('training: availability and preferences', () => {
 });
 
 describe('training: session library', () => {
-  const types: RunSessionType[] = ['easy', 'recovery', 'long', 'tempo', 'intervals', 'progressive', 'hm_specific', 'test', 'taper'];
+  const types: RunSessionType[] = ['easy', 'goal_pace', 'recovery', 'long', 'tempo', 'intervals', 'progressive', 'hm_specific', 'test', 'taper'];
   it('has every session type with purpose, shortening criteria and adaptations', () => {
     expect(Object.keys(SESSION_LIBRARY).sort()).toEqual([...types].sort());
     for (const t of types) {

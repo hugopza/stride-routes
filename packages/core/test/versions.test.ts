@@ -17,9 +17,10 @@ const go = (events: PlanEvent[], today = day(3), previous: PlanVersion = v1, ove
 const safe = (r: ReplanResult) => expect(validatePlan(r.version, r.validationContext).errors.map((e) => `${e.ruleId} ${e.date} ${e.message}`)).toEqual([]);
 
 describe('versions: replanning never rewrites the past', () => {
-  it('a replan with no events keeps the past identical and extends the horizon to 14 days', () => {
-    const r = go([]);
-    expect(r.version).toMatchObject({ version: 2, parentId: v1.id, startDate: day(3), endDate: day(16), createdAt: LATER });
+  it('a replan with no events keeps the past identical and adds a whole week when one is left', () => {
+    expect(go([]).version.endDate).toBe(v1.endDate); // more than a week left: nothing to add yet
+    const r = go([], day(7));
+    expect(r.version).toMatchObject({ version: 2, parentId: v1.id, startDate: day(7), endDate: day(20), createdAt: LATER });
     expect(r.version.id).not.toBe(v1.id);
     const past = v1.items.filter((i) => i.date < day(3));
     for (const p of past) expect(r.version.items.find((i) => i.id === p.id)).toBe(p); // same object: untouched
@@ -189,7 +190,7 @@ describe('versions: diff and history', () => {
     h = redo(redo(h));
     expect(currentVersion(h)).toBe(r3.version);
     // a new version after an undo discards the redo stack but keeps every version
-    const h2 = appendVersion(undo(h), go([], day(4)).version);
+    const h2 = appendVersion(undo(h), go([], day(7)).version);
     expect(h2.undone).toEqual([]);
     expect(h2.versions.length).toBe(4);
   });

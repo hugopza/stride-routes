@@ -30,6 +30,7 @@ import {
   generatePlan,
   isHighIntensity,
   lightenLegs,
+  planSeason,
   maxFreeMinutes,
   paceContext,
   phaseForDate,
@@ -41,8 +42,11 @@ import {
   strengthWindows,
   summarize,
 } from './training';
+import { startingWeeklyM } from './season';
 import { ENGINE_VERSION } from './version';
 
+/** Notes about one planned week (with its dates in `params`). */
+const WEEK_NOTES = new Set(['run_days_short', 'gym_below_min']);
 const floor100 = (m: number) => Math.floor(m / 100 + 1e-9) * 100;
 const isHardItem = (i: PlanItem) => i.isHard || (i.kind === 'strength' && i.legsLoad === 'heavy');
 
@@ -52,7 +56,7 @@ const isHardItem = (i: PlanItem) => i.isHard || (i.kind === 'strength' && i.legs
  * - locked future items are preserved verbatim;
  * - unlocked future items are kept unless an event or a safety rule requires a change;
  * - missed volume is never added to later sessions (SAFE-006);
- * - the horizon is extended to `today + 13` with freshly generated days.
+ * - when about a week is left, the horizon is extended to `today + 13` with a new week.
  * Returns the version, a diff (what changed and why) and a validation context.
  */
 export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): ReplanResult {
@@ -60,7 +64,12 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
   const T = rules.training;
   const horizon = Math.max(1, Math.round(args.input.horizonDays ?? T.horizonDays));
   const today = args.today < previous.startDate ? previous.startDate : args.today;
-  const end = addDays(today, horizon - 1);
+  // The window is extended a whole week at a time: a week planned as a unit keeps its long
+  // run, key session and easy days, which adding single days would not.
+  const fullEnd = addDays(today, horizon - 1);
+  const daysLeft = diffDays(previous.endDate, today) + 1;
+  const end = daysLeft >= Math.min(T.extendBelowDays, horizon) && previous.endDate <= fullEnd ? previous.endDate : fullEnd;
+  const span = diffDays(end, today) + 1;
 
   // ── effective input: merge events
   const overrides: Record<LocalDate, DayAvailability> = { ...(args.input.availabilityOverrides ?? {}) };
@@ -105,9 +114,11 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
     priorItems: [],
   };
   const goal = effectiveInput.goal ?? null;
-  const baseWeekly = load.weeklyAvgRunDistanceM;
+  const baseWeekly = startingWeeklyM(load, load.unknownGap === true, true);
   const recovery = evaluateRecovery(checkIns, today, rules);
-  const pc = paceContext(effectiveInput.fitness, load, rules);
+  const pc = paceContext(effectiveInput.fitness, load, rules, goal);
+  const season = planSeason(effectiveInput, rules, { underWay: true, conservative: load.unknownGap === true, frozen: recovery.freezeProgression });
+  const phaseWeekly = season?.peakWeeklyM ?? baseWeekly;
   const why = new Map<string, Reason[]>();
   const addWhy = (id: string, r: Reason) => why.set(id, [...(why.get(id) ?? []), r]);
   const advisories: Reason[] = [];
@@ -140,6 +151,9 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
     // Locked items keep their identity; everything else is cloned before any edit.
     let work: PlanItem[] = keptRaw.filter((i) => i.kind !== 'rest').map((i) => (i.locked ? i : clone(i)));
 
+    // Notes about weeks still ahead stay: nothing here re-plans those weeks.
+    notes.push(...previous.summary.notes.filter((n) => WEEK_NOTES.has(n.key) && String(n.params?.to ?? '') >= today));
+
     // ── horizon extension
     const prevEnd = previous.endDate < end ? previous.endDate : end;
     const extDays = diffDays(end, prevEnd);
@@ -147,16 +161,18 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
       const gen = generatePlan(
         {
           ...effectiveInput,
-          startDate: addDays(prevEnd, 1),
-          horizonDays: extDays,
-          priorItems: previous.items.filter((i) => i.date >= addDays(prevEnd, -7) && i.date <= prevEnd),
+          // New days are planned inside their whole week: what is already planned counts as
+          // context, so weekly volume, long run and key session keep their rhythm.
+          keepUntil: prevEnd,
+          lockedItems: work.filter((i) => i.kind !== 'race').map((i) => clone(i)),
+          priorItems: previous.items.filter((i) => i.date >= addDays(today, -T.tests.intervalDays) && i.date < today),
         },
         rules,
       );
       for (const i of gen.items) {
-        if (i.kind === 'rest') continue;
+        if (i.kind === 'rest' || i.date <= prevEnd) continue;
         work.push(i);
-        addWhy(i.id, reason('horizon_extended', 'Nou dia dins l’horitzó de 14 dies.', RULE_IDS.pastImmutable));
+        addWhy(i.id, reason('horizon_extended', 'Setmana nova afegida al pla.', RULE_IDS.pastImmutable));
       }
       notes.push(...gen.summary.notes);
     }
@@ -380,7 +396,7 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
     // HEUR-013: a real rest day in every rolling 7 days
     for (let guard = 0; guard < 14; guard++) {
       let violationStart: number | null = null;
-      for (let s = 0; s + 6 < horizon; s++) {
+      for (let s = 0; s + 6 < span; s++) {
         let hasRest = false;
         for (let k = 0; k < 7; k++) if (itemsOn(addDays(today, s + k)).length === 0) hasRest = true;
         if (!hasRest) {
@@ -410,13 +426,13 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
 
     // ── fill rest days
     future = [...work];
-    for (let d = 0; d < horizon; d++) {
+    for (let d = 0; d < span; d++) {
       const date = addDays(today, d);
       if (future.some((i) => i.date === date)) continue;
       const prevRest = keptRaw.find((i) => i.date === date && i.kind === 'rest');
       future.push(
         prevRest ??
-          restItem(date, phaseForDate(date, goal, baseWeekly, rules), [reason('rest_after_replan', 'Dia de descans després de replanificar: el volum perdut no es recupera.', RULE_IDS.noCompensation)]),
+          restItem(date, phaseForDate(date, goal, phaseWeekly, rules), [reason('rest_after_replan', 'Dia de descans després de replanificar: el volum perdut no es recupera.', RULE_IDS.noCompensation)]),
       );
     }
   }
@@ -424,7 +440,7 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
   sortItems(future);
   const items = [...past, ...future];
   const runDays = previous.summary.runDaysPerWeek;
-  const summary = summarize(future, today, horizon, goal, baseWeekly, runDays, notes, rules);
+  const summary = summarize(future, today, span, goal, baseWeekly, runDays, notes, rules, phaseWeekly);
   const version: PlanVersion = {
     id: planId(previous.version + 1, items, createdAt),
     version: previous.version + 1,
@@ -502,7 +518,7 @@ export function diffPlans(
       before: null,
       after,
       fields: [],
-      why: w.length ? uniq(w) : after.date > prev.endDate ? [reason('horizon_extended', 'Nou dia dins l’horitzó de 14 dies.')] : after.reasons.slice(0, 2),
+      why: w.length ? uniq(w) : after.date > prev.endDate ? [reason('horizon_extended', 'Setmana nova afegida al pla.')] : after.reasons.slice(0, 2),
     });
   }
   changes.sort((x, y) => x.date.localeCompare(y.date) || x.itemId.localeCompare(y.itemId));

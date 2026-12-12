@@ -173,6 +173,37 @@ export const SESSION_LIBRARY: Record<RunSessionType, RunSessionTemplate> = {
     shortening: t('shorten.hm_specific', 'Treu un bloc; el ritme és el de la forma actual, no el de l’objectiu.'),
     adaptations: COMMON_ADAPT,
   },
+  goal_pace: {
+    type: 'goal_pace',
+    title: 'Ritme objectiu',
+    intensity: 'hard',
+    isHard: true,
+    continuous: false,
+    warmupMin: 15,
+    cooldownMin: 10,
+    variants: [
+      reps(3, 15, 3, 'goal'),
+      reps(4, 10, 2, 'goal'),
+      reps(3, 12, 3, 'goal'),
+      reps(2, 15, 3, 'goal'),
+      reps(3, 10, 2, 'goal'),
+      reps(4, 7, 2, 'goal'),
+      reps(5, 5, 2, 'goal'),
+      reps(3, 8, 2, 'goal'),
+      reps(4, 5, 2, 'goal'),
+      reps(5, 3, 2, 'goal'),
+      reps(3, 5, 2, 'goal'),
+      reps(4, 3, 2, 'goal'),
+      reps(6, 2, 2, 'goal'),
+      reps(5, 2, 2, 'goal'),
+      reps(8, 1, 2, 'goal'),
+      reps(6, 1, 2, 'goal'),
+    ],
+    rpe: { min: 6, max: 8 },
+    purpose: t('purpose.goal_pace', 'Acostumar el cos al ritme de l’objectiu, amb una mica més de temps cada cop.'),
+    shortening: t('shorten.goal_pace', 'Treu un bloc abans que córrer més ràpid els altres.'),
+    adaptations: [t('adapt.goal_pace_stop', 'Si passes de RPE 8 o el ritme cau, deixa els blocs i acaba suau: és informació útil, no un fracàs.'), ...COMMON_ADAPT],
+  },
   test: {
     type: 'test',
     title: 'Test',
@@ -214,6 +245,16 @@ export interface BuildRunSessionOptions {
   maxDistanceM?: number;
   /** Cap on minutes above low intensity. */
   maxNonLowMinutes?: number;
+  /** Longest repetition and total work for structured sessions (goal-pace progression). */
+  maxRepMin?: number;
+  maxWorkMin?: number;
+  /** Replace the template's warm-up and cool-down (short versions for little time or volume). */
+  warmupMin?: number;
+  cooldownMin?: number;
+  /** Use goal pace where the template says half-marathon pace (taper). */
+  raceZone?: 'goal';
+  /** Long run only: minutes at goal pace near the end (HEUR-012). */
+  goalFinishMin?: number;
   /** Distance of the test effort (defaults to rules). */
   testDistanceM?: number;
   rules?: RulesConfig;
@@ -240,6 +281,7 @@ export function buildRunSession(type: RunSessionType, opts: BuildRunSessionOptio
   const zoneRpe = (zone: PaceZone): Range => rules.fitness.zones.rpe[zone];
   const bucket = (zone: PaceZone): 'low' | 'moderate' | 'high' =>
     zone === 'easy' ? 'low' : zone === 'interval' || zone === 'test' ? 'high' : 'moderate';
+  const zoneOf = (zone: PaceZone): PaceZone => (zone === 'hm' && opts.raceZone ? opts.raceZone : zone);
 
   if (tpl.continuous) {
     const want = opts.targetDistanceM ?? maxDistanceM;
@@ -250,6 +292,31 @@ export function buildRunSession(type: RunSessionType, opts: BuildRunSessionOptio
     const durationMin = Math.min(Math.ceil(minutes - 1e-9), Math.floor(maxMinutes));
     if (durationMin < rules.training.minRunMinutes) return null;
     const rpe = tpl.rpe;
+    const goalMin = type === 'long' ? Math.round(opts.goalFinishMin ?? 0) : 0;
+    const goalRange = zoneRange('goal');
+    if (goalMin >= 5 && goalRange) {
+      // Easy start, goal pace near the end, ten easy minutes to finish. Same distance.
+      const tail = 10;
+      const head = Math.round((((distance - (goalMin * 60 * 1000) / mid(goalRange)) / 1000) * easyPace) / 60) - tail;
+      const total = head + goalMin + tail;
+      if (head >= tail && total <= maxMinutes) {
+        const easyBlock = (workMin: number): RunBlock => ({ reps: 1, workMin, workDistanceM: null, zone: 'easy', paceSPerKm: zoneRange('easy'), rpe, recoveryMin: 0, recoveryType: 'none' });
+        return {
+          type,
+          warmupMin: 0,
+          blocks: [easyBlock(head), { ...easyBlock(goalMin), zone: 'goal', paceSPerKm: goalRange, rpe: zoneRpe('goal') }, easyBlock(tail)],
+          cooldownMin: 0,
+          estDistanceM: Math.round(distance),
+          estDurationMin: total,
+          paceSPerKm: zoneRange('easy'),
+          rpe: { min: rpe.min, max: zoneRpe('goal').max },
+          purpose: tpl.purpose,
+          shortening: t('shorten.long_goal', 'Si arribes cansat, fes tota la tirada suau i deixa el tram a ritme objectiu.'),
+          adaptations: tpl.adaptations,
+          intensityMinutes: { low: head + tail, moderate: goalMin, high: 0 },
+        };
+      }
+    }
     return {
       type,
       warmupMin: 0,
@@ -277,12 +344,15 @@ export function buildRunSession(type: RunSessionType, opts: BuildRunSessionOptio
     };
   }
 
+  const warmupMin = opts.warmupMin ?? tpl.warmupMin;
+  const cooldownMin = opts.cooldownMin ?? tpl.cooldownMin;
   for (const variant of tpl.variants) {
-    let minutes = tpl.warmupMin + tpl.cooldownMin;
-    let distance = ((tpl.warmupMin + tpl.cooldownMin) * 60) / easyPace * 1000;
-    const im = { low: tpl.warmupMin + tpl.cooldownMin, moderate: 0, high: 0 };
+    let minutes = warmupMin + cooldownMin;
+    let distance = ((warmupMin + cooldownMin) * 60) / easyPace * 1000;
+    const im = { low: warmupMin + cooldownMin, moderate: 0, high: 0 };
     const blocks: RunBlock[] = [];
-    for (const b of variant) {
+    for (const raw of variant) {
+      const b = { ...raw, zone: zoneOf(raw.zone) };
       const pace = zonePace(b.zone);
       const workDistanceM = b.workDistanceM ?? (type === 'test' ? (opts.testDistanceM ?? rules.training.tests.distanceM) : null);
       const distBased = b.workDistanceM !== undefined && workDistanceM !== null;
@@ -307,12 +377,14 @@ export function buildRunSession(type: RunSessionType, opts: BuildRunSessionOptio
     const nonLow = im.moderate + im.high;
     if (durationMin > maxMinutes) continue;
     if (distance > maxDistanceM) continue;
+    if (opts.maxRepMin !== undefined && blocks.some((b) => (b.workMin ?? 0) > (opts.maxRepMin as number))) continue;
+    if (opts.maxWorkMin !== undefined && nonLow > opts.maxWorkMin + 1e-9) continue;
     if (opts.maxNonLowMinutes !== undefined && nonLow > opts.maxNonLowMinutes + 1e-9) continue;
     return {
       type,
-      warmupMin: tpl.warmupMin,
+      warmupMin,
       blocks,
-      cooldownMin: tpl.cooldownMin,
+      cooldownMin,
       estDistanceM: Math.round(distance),
       estDurationMin: durationMin,
       paceSPerKm: zoneRange('easy'),

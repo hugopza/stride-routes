@@ -261,7 +261,7 @@ export function validatePlan(
   }
 
   // ── weekly blocks from `today`
-  const reference = load ? Math.max(load.weeklyAvgRunDistanceM, T.starterWeeklyM) : null;
+  const reference = load ? Math.max(load.usualWeeklyRunDistanceM, T.starterWeeklyM) : null;
   for (let s = 0; s < horizon; s += 7) {
     const len = Math.min(7, horizon - s);
     const from = addDays(today, s);
