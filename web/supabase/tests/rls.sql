@@ -4,7 +4,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(48);
+select plan(53);
 
 -- Catalog: explicit privileges (independent of project default grants) -------
 select is(
@@ -12,7 +12,7 @@ select is(
     where t.schemaname = 'public' and not t.rowsecurity
       and t.tablename in ('profiles','races','availability','preferences','source_connections','activities',
         'activity_laps','manual_checkins','gym_sessions','workouts','plan_versions','plan_items','activity_matches',
-        'fitness_snapshots','prediction_snapshots','rule_versions','change_log','routes','route_favorites','sync_jobs','activity_splits')),
+        'fitness_snapshots','prediction_snapshots','rule_versions','change_log','routes','route_favorites','sync_jobs','activity_splits','kept_routes')),
   0, 'RLS enabled on every private table');
 select ok(not has_table_privilege('anon', 'public.activities', 'SELECT'), 'anon cannot SELECT activities');
 select ok(not has_table_privilege('anon', 'public.profiles', 'INSERT'), 'anon cannot INSERT profiles');
@@ -60,6 +60,10 @@ select lives_ok($$
   insert into public.activity_splits (activity_id, user_id, status, version, source_key, detail)
   values ('a1a1a1a1-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-00000000000a', 'ok', 1, '10000|3000|-', '{"splits":[]}')
 $$, 'A can store splits of own activity');
+select lives_ok($$
+  insert into public.kept_routes (user_id, route_key, name, profile, distance_m, geometry, details)
+  values ('aaaaaaaa-0000-4000-8000-00000000000a', 'a', 'Volta', 'run_urban', 8000, '[[0,0],[0,1]]', '{}')
+$$, 'A can keep a route');
 select throws_ok($$
   update public.activity_splits set status = 'no_data' where activity_id = 'a1a1a1a1-0000-4000-8000-000000000001'
 $$, '23514', null, 'splits without status ok cannot hold detail');
@@ -129,6 +133,14 @@ $$, '23503', null, 'B cannot add items to A plan version (composite FK)');
 update public.activities set notes = 'hacked' where id = 'a1a1a1a1-0000-4000-8000-000000000001';
 delete from public.activities where id = 'a1a1a1a1-0000-4000-8000-000000000001';
 
+select is((select count(*)::int from public.kept_routes), 0, 'B cannot see routes kept by A');
+select throws_ok($$
+  insert into public.kept_routes (user_id, route_key, name, profile, distance_m, geometry, details)
+  values ('aaaaaaaa-0000-4000-8000-00000000000a', 'b', 'Volta', 'run_urban', 8000, '[[0,0],[0,1]]', '{}')
+$$, '42501', null, 'B cannot keep a route for A');
+update public.kept_routes set name = 'hacked';
+delete from public.kept_routes;
+
 select is((select count(*)::int from public.activity_splits), 0, 'B cannot see A splits');
 select throws_ok($$
   insert into public.activity_splits (activity_id, user_id, status, version, source_key)
@@ -163,6 +175,7 @@ $$, '42501', null, 'clients cannot write source connections');
 -- ------------------------------------------------------------- back to A ---
 select pg_temp.act_as('aaaaaaaa-0000-4000-8000-00000000000a');
 select is((select count(*)::int from public.activity_sync_state), 1, 'A sees own sync state');
+select is((select name from public.kept_routes), 'Volta', 'B changed nothing in the routes kept by A');
 select is((select source_key from public.activity_splits), '10000|3000|-', 'B changed nothing in A splits');
 insert into public.activities (id, user_id, provenance, start_local)
   values ('a3a3a3a3-0000-4000-8000-000000000003', 'aaaaaaaa-0000-4000-8000-00000000000a', 'manual', '2027-01-11 08:30');
@@ -183,6 +196,7 @@ select set_config('role', 'anon', true);
 select set_config('request.jwt.claims', '{"role":"anon"}', true);
 select throws_ok($$ select count(*) from public.activity_sync_state $$, '42501', null, 'anon has no access to sync state');
 select throws_ok($$ select count(*) from public.activity_splits $$, '42501', null, 'anon has no access to splits');
+select throws_ok($$ select count(*) from public.kept_routes $$, '42501', null, 'anon has no access to kept routes');
 select ok(not has_table_privilege('authenticated', 'public.activity_splits', 'TRUNCATE'), 'authenticated has no TRUNCATE on splits');
 select throws_ok($$ select count(*) from public.activities $$, '42501', null, 'anon has no access to private tables');
 
