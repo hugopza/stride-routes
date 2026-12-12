@@ -15,11 +15,13 @@ import {
   TypeIcon,
   buildSegments,
   coreItemFor,
+  longGoalText,
   paceRangeText,
+  workText,
   toneStyle,
 } from "@/components/stride/session";
 import { SessionActions, type PlanActions } from "@/components/stride/plan-actions";
-import { formatDuration, formatKm } from "@/lib/format";
+import { formatDuration, formatKm, formatPace } from "@/lib/format";
 import { tagsFor } from "@/lib/safety-consent";
 import type { PlanItem } from "@/lib/types";
 
@@ -91,6 +93,9 @@ export function SessionHero({
   const [km, kmUnit] = item.targetDistanceM != null ? splitValue(formatKm(item.targetDistanceM)) : ["—", ""];
   const [dur, durUnit] = durationParts(item.targetDurationSec);
   const pace = paceRangeText(item);
+  const work = workText(core);
+  const easy = core?.run?.paceSPerKm ?? null;
+  const goalStretch = longGoalText(core);
   const Title = headingLevel === "none" ? "p" : headingLevel;
 
   return (
@@ -135,6 +140,17 @@ export function SessionHero({
         </div>
       )}
 
+      {pace && work && (
+        <div className="mt-4 rounded-2xl bg-[color-mix(in_oklch,var(--tone)_12%,transparent)] p-3.5" data-testid="work-pace">
+          <p className="eyebrow">{t.session.workPace(work)}</p>
+          <p className="mt-1 flex items-baseline gap-1">
+            <span className="num-display text-[1.9rem]">{pace.replace(" /km", "")}</span>
+            <span className="text-sm font-semibold text-muted-foreground">/km</span>
+          </p>
+          {easy && <p className="mt-1 text-xs tabular text-muted-foreground">{t.session.easyRest(`${formatPace(easy.min).replace(" /km", "")}–${formatPace(easy.max)}`)}</p>}
+        </div>
+      )}
+
       {segments.length > 0 && (
         <div className="mt-4">
           <StructureBar segments={segments} size="lg" />
@@ -143,12 +159,13 @@ export function SessionHero({
 
       {(pace || core?.run?.rpe) && (
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          {pace && (
+          {pace && !work && (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-[color-mix(in_oklch,var(--tone)_16%,transparent)] px-2.5 py-1 text-xs font-bold tabular text-foreground">
               <span className="size-1.5 rounded-full bg-(--tone)" aria-hidden />
               {pace}
             </span>
           )}
+          {goalStretch && <span className="inline-flex items-center rounded-full bg-surface-2 px-2.5 py-1 text-xs font-semibold tabular">{goalStretch}</span>}
           <RpeChip core={core} />
         </div>
       )}

@@ -6,13 +6,17 @@ import { CalendarOff, ChevronRight, Moon } from "lucide-react";
 import { RedFlagNotice, SafetyProposalCard } from "@/components/stride/safety-banner";
 import { t } from "@/i18n";
 import { WithData } from "@/components/stride/states";
-import { CheckinCard, RpeCard } from "@/components/stride/checkin-card";
+import { CheckinCard, PostWorkoutCard } from "@/components/stride/checkin-card";
+import { PainFollowUpCard } from "@/components/stride/pain";
 import { SessionHero } from "@/components/stride/session-hero";
 import { WeekStrip, mainItem } from "@/components/stride/week-strip";
 import { AdaptationPreviewSheet, usePlanActions } from "@/components/stride/plan-actions";
-import { TypeIcon, sessionTargets, toneStyle } from "@/components/stride/session";
+import { TypeIcon, coreItemFor, sessionTargets, toneStyle } from "@/components/stride/session";
+import { ActualWorkouts } from "@/components/stride/actual-workout";
+import { activitiesOn } from "@/lib/day-activity";
 import { addDays, formatShortDate, weekStart, weekdayOf } from "@/lib/time";
 import type { StrideData } from "@/components/stride/stride-provider";
+import type { PlanItem as CorePlanItem } from "@stride/core";
 import type { PlanItem } from "@/lib/types";
 
 const WD_LONG = ["Dilluns", "Dimarts", "Dimecres", "Dijous", "Divendres", "Dissabte", "Diumenge"];
@@ -22,7 +26,7 @@ function dayHeading(date: string, today: string): string {
   return date === today ? `${t.home.today} · ${base}` : base;
 }
 
-function UpcomingRow({ item, onSelect }: { item: PlanItem; onSelect: () => void }) {
+function UpcomingRow({ item, core, onSelect }: { item: PlanItem; core: CorePlanItem | null; onSelect: () => void }) {
   return (
     <li>
       <button
@@ -36,7 +40,7 @@ function UpcomingRow({ item, onSelect }: { item: PlanItem; onSelect: () => void 
           <span className="block truncate text-sm font-semibold">{item.title}</span>
           <span className="block truncate text-xs tabular text-muted-foreground">
             {WD_LONG[weekdayOf(item.date)]} {formatShortDate(item.date)}
-            {sessionTargets(item) ? ` · ${sessionTargets(item)}` : ""}
+            {sessionTargets(item, core) ? ` · ${sessionTargets(item, core)}` : ""}
           </span>
         </span>
         <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -69,7 +73,7 @@ function RestCard({ date, data, next, onSelect }: { date: string; data: StrideDa
           <span className="min-w-0 flex-1">
             <span className="block eyebrow">{next.date === addDays(date, 1) ? t.session.tomorrow : formatShortDate(next.date)}</span>
             <span className="block truncate text-sm font-semibold">
-              {next.title} {sessionTargets(next) ? `· ${sessionTargets(next)}` : ""}
+              {next.title} {sessionTargets(next, coreItemFor(data.plan, next.id)) ? `· ${sessionTargets(next, coreItemFor(data.plan, next.id))}` : ""}
             </span>
           </span>
           <ChevronRight className="size-4 text-muted-foreground" aria-hidden />
@@ -103,9 +107,11 @@ function Today({ data }: { data: StrideData }) {
     <div className="space-y-4">
       <WeekStrip data={data} selected={selected} onSelect={setSelected} offset={offset} onOffset={setOffset} />
       <RedFlagNotice />
+      {selected === data.today && <PainFollowUpCard />}
       <SafetyProposalCard />
       {selected === data.today && <CheckinCard />}
-      {selected === data.today && <RpeCard />}
+      {selected === data.today && <PostWorkoutCard />}
+      <ActualWorkouts activities={activitiesOn(data.activities, selected)} plan={data.plan} />
 
       <div aria-live="polite">
         {main && main.type !== "rest" ? (
@@ -150,7 +156,7 @@ function Today({ data }: { data: StrideData }) {
           </h2>
           <ul className="space-y-2">
             {upcoming.map((u) => (
-              <UpcomingRow key={u.id} item={u} onSelect={() => select(u.date)} />
+              <UpcomingRow key={u.id} item={u} core={coreItemFor(data.plan, u.id)} onSelect={() => select(u.date)} />
             ))}
           </ul>
         </section>

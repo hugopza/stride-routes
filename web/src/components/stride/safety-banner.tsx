@@ -12,6 +12,7 @@ import type { NewCheckIn } from "@/lib/repo/types";
 import { browserStore } from "@/lib/repo/storage";
 import { hasRedFlag, proposalKey, safetyFingerprint, writeDecision, type SafetyDecision } from "@/lib/safety-consent";
 import { toWebItem } from "@/lib/core-mapping";
+import { painWhy } from "@/lib/pain";
 import { formatShortDate } from "@/lib/time";
 import { BottomSheet, SheetTitle } from "./bottom-sheet";
 import { TYPE_COLOR, sessionTargets } from "./session";
@@ -79,11 +80,11 @@ function ChangeRow({ c }: { c: PlanChange }) {
         {c.type === "modified" && after && (
           <span className="flex items-center gap-1 text-xs text-muted-foreground">
             <ArrowRight className="size-3" aria-hidden /> {after.title}
-            {sessionTargets(after) ? ` · ${sessionTargets(after)}` : ""}
+            {sessionTargets(after, c.after) ? ` · ${sessionTargets(after, c.after)}` : ""}
           </span>
         )}
         {c.type === "removed" && <span className="block text-xs text-muted-foreground">{t.safety.removedLabel}</span>}
-        {c.type === "added" && after && <span className="block text-xs text-muted-foreground">{sessionTargets(after)}</span>}
+        {c.type === "added" && after && <span className="block text-xs text-muted-foreground">{sessionTargets(after, c.after)}</span>}
       </span>
     </li>
   );
@@ -140,7 +141,7 @@ export function SafetyProposalCard() {
           {t.safety.proposalLead} {summaryText(changes, suspend)}
           <span className="font-medium text-muted-foreground">
             {" "}
-            — {t.safety.because} {t.safety.causes[p.cause]}.
+            — {t.safety.because} {(p.cause === "pain" && painWhy(p.recovery)) || t.safety.causes[p.cause]}.
           </span>
         </h2>
         <div>

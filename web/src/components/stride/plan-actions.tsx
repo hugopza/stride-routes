@@ -38,7 +38,7 @@ export function ChangeList({ changes, testId }: { changes: PlanChange[]; testId?
 
 /**
  * Plan mutations shared by Avui and Pla: mark done, propose an adaptation
- * (engine preview + validation), apply, undo/redo, regenerate. Behaviour is the
+ * (engine preview + validation), apply, undo/redo. Behaviour is the
  * same as before; only the presentation moved into reusable pieces.
  */
 export function usePlanActions(data: StrideData, onChanged?: () => void) {

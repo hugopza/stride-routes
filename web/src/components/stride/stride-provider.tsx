@@ -17,10 +17,15 @@ import type {
   Race,
 } from "@/lib/types";
 import { dateInTz, DEFAULT_TZ } from "@/lib/time";
-import { computeEngineState, lastChange, refreshPlan, snapshotIfChanged, type EngineState, type PlanUpdate } from "@/lib/engine";
+import { computeEngineState, lastChange, rebuildPlan, refreshPlan, snapshotIfChanged, type EngineState, type PlanUpdate } from "@/lib/engine";
 import type { RecoveryStatus } from "@stride/core";
 import { causeOf, proposalKey, readDecisions, splitByConsent, type SafetyCause, type SafetyDecision } from "@/lib/safety-consent";
-import { planRedo, planUndo } from "@/lib/plan-history";
+import { withActualStatus } from "@/lib/day-activity";
+import { SYNCED_IN_ENGINE, engineActivities, isSynced, planWithSyncedDone } from "@/lib/sync/synced-activities";
+import { AUTO_SYNC_MS, type ActivitySync } from "@/lib/sync/activity-sync";
+import { combineSyncs } from "@/lib/sync/combined-sync";
+import { browserStravaSync } from "@/lib/strava/sync-client";
+import { browserIntervalsSync } from "@/lib/intervals/sync-client";
 import type { PlanDiff } from "@stride/core";
 
 export interface StrideData {
@@ -34,8 +39,6 @@ export interface StrideData {
   plan: PlanVersion | null;
   /** All plan versions (history is never deleted). */
   history: PlanVersion[];
-  canUndo: boolean;
-  canRedo: boolean;
   /** What the active version changed vs its parent (from today), when it was an automatic change made today. */
   autoChange: { reason: string; diff: PlanDiff } | null;
   predictions: PredictionSnapshot[];
@@ -55,6 +58,8 @@ export interface StrideData {
   /** Scope used to store decisions on this device. */
   decisionScope: string;
   lastSync: string | null;
+  /** The fictional demo runner (false = the user's own data). */
+  synthetic: boolean;
   /** True when shown from the per-user offline cache. */
   fromCache?: boolean;
 }
@@ -93,12 +98,42 @@ export function engineFor(d: Pick<StrideData, "today" | "profile" | "race" | "av
     race: d.race,
     availability: d.availability,
     preferences: d.preferences,
-    activities: d.activities,
+    activities: engineActivities(d.activities),
     checkins: d.checkins,
   });
 }
 
-async function load(repo: StrideRepository, scope: string): Promise<StrideData> {
+/** Offline copy without Strava activities: their retention limit cannot be enforced on a device that stays offline. */
+export function withoutSynced(d: StrideData): StrideData {
+  const own = <T,>(list: T[], source: (x: T) => string) => list.filter((x) => source(x) !== "strava");
+  const { engine } = d;
+  return {
+    ...d,
+    activities: own(d.activities, (a) => a.provenance),
+    engine: {
+      ...engine,
+      classified: own(engine.classified, (a) => a.source),
+      predictionInput: engine.predictionInput && { ...engine.predictionInput, efforts: own(engine.predictionInput.efforts, (a) => a.source) },
+      inputs: { ...engine.inputs, activities: own(engine.inputs.activities, (a) => a.provenance) },
+    },
+  };
+}
+
+/** Intervals.icu, plus Strava for whoever connected it. */
+const browserSync = combineSyncs([browserIntervalsSync, browserStravaSync]);
+
+interface LoadOptions {
+  /**
+   * The synced history is out of date: show what there is, but do not let the
+   * engine roll the plan, record missed sessions or store predictions from it.
+   * Safety changes are still applied.
+   */
+  historyStale?: boolean;
+  /** First import: rebuild the plan (undoable) so that the new history counts from today. */
+  firstImport?: boolean;
+}
+
+async function load(repo: StrideRepository, scope: string, { historyStale = false, firstImport = false }: LoadOptions = {}): Promise<StrideData> {
   const [profile, race, availability, preferences, activities, checkins, predictions] = await Promise.all([
     repo.getProfile(),
     repo.getRace(),
@@ -134,7 +169,14 @@ async function load(repo: StrideRepository, scope: string): Promise<StrideData> 
   let plan = await repo.getActivePlan();
   let history = await repo.listPlanVersions();
   // Rolling window, agreed safety changes, missed / extra sessions.
-  const update = refreshPlan(engine, plan, history, nowIso);
+  const frozen = historyStale && plan != null && plan.safetyKey === engine.safetyKey;
+  const importHistory = firstImport && SYNCED_IN_ENGINE && plan?.core != null && activities.some(isSynced);
+  const known = planWithSyncedDone(plan, activities, today);
+  const update = frozen
+    ? null
+    : importHistory
+      ? rebuildPlan(engine, known, history, nowIso, "Historial importat incorporat al pla")
+      : refreshPlan(engine, known, history, nowIso);
   if (update) {
     plan = await repo.savePlanVersion(update.next);
     history = await repo.listPlanVersions();
@@ -142,7 +184,7 @@ async function load(repo: StrideRepository, scope: string): Promise<StrideData> 
 
   let proposal: SafetyProposal | null = null;
   if (proposalEngine && plan) {
-    const preview = refreshPlan(proposalEngine, plan, history, nowIso);
+    const preview = refreshPlan(proposalEngine, planWithSyncedDone(plan, activities, today), history, nowIso);
     if (preview && preview.diff && preview.diff.changes.length > 0) {
       proposal = {
         key: proposalKey(split.pendingFingerprints),
@@ -156,7 +198,7 @@ async function load(repo: StrideRepository, scope: string): Promise<StrideData> 
 
   // Immutable prediction snapshots: only on material change or periodically.
   let preds = predictions;
-  const snap = snapshotIfChanged(engine, predictions.at(-1), nowIso);
+  const snap = historyStale ? null : snapshotIfChanged(engine, predictions.at(-1), nowIso);
   if (snap) {
     await repo.addPrediction(snap);
     preds = [...predictions, snap];
@@ -171,10 +213,8 @@ async function load(repo: StrideRepository, scope: string): Promise<StrideData> 
     preferences,
     activities,
     checkins,
-    plan,
+    plan: withActualStatus(plan, activities, today),
     history,
-    canUndo: planUndo(history, today) != null,
-    canRedo: planRedo(history, today, engine.safetyKey) != null,
     autoChange: plan && diff && diff.changes.length > 0 ? { reason: plan.reason, diff } : null,
     predictions: preds,
     engine,
@@ -183,31 +223,75 @@ async function load(repo: StrideRepository, scope: string): Promise<StrideData> 
     decisions,
     decisionScope: scope,
     lastSync: await repo.getLastSync(),
+    synthetic: await repo.isSynthetic(),
   };
 }
 
-export function StrideProvider({ children, repository }: { children: ReactNode; repository?: StrideRepository }) {
+interface LoadQueue {
+  gen: number;
+  running: Promise<void>;
+  /** Single follow-up load shared by every call made while `running` is in flight. */
+  next: Promise<void> | null;
+}
+
+export function StrideProvider({ children, repository, activitySync }: { children: ReactNode; repository?: StrideRepository; activitySync?: ActivitySync }) {
   const repo = useMemo(() => repository ?? getRepository(), [repository]);
+  const source = activitySync ?? (repo.mode === "supabase" ? browserSync : null);
+  /** Last automatic sync attempt (ms) and whether an account is connected. */
+  const autoSync = useRef({ attemptedAt: 0, connected: false });
   const [data, setData] = useState<StrideData | null>(null);
   const [status, setStatus] = useState<Ctx["status"]>("loading");
   const [error, setError] = useState<string | null>(null);
   const [today, setToday] = useState<ISODate | null>(null);
   // Incremented on logout/account change: results of older loads are discarded.
   const generation = useRef(0);
+  const queue = useRef<LoadQueue | null>(null);
+  const reloadRef = useRef<() => Promise<void>>(async () => {});
 
-  const reload = useCallback(async () => {
+  const loadNow = useCallback(async () => {
     const gen = generation.current;
     const store = browserStore();
     let userId: string | null = null;
     try {
       userId = await repo.currentUserId();
       if (repo.mode === "supabase" && !userId) throw new Error("not-authenticated");
-      const d = await load(repo, userId ?? repo.mode);
+      const scope = userId ?? repo.mode;
+
+      // Bring synced activities up to date BEFORE computing the plan.
+      const options: LoadOptions = {};
+      const connection = source ? await source.state().catch(() => null) : null;
+      autoSync.current.connected = connection != null;
+      const last = connection?.lastSyncedAt ?? null;
+      if (source && connection && (connection.due ?? (last == null || Date.now() - Date.parse(last) >= AUTO_SYNC_MS))) {
+        // Since an earlier day: yesterday's session may exist without us knowing.
+        options.historyStale = connection.active && (last == null || dateInTz(new Date(last)) < dateInTz(new Date()));
+        if (Date.now() - autoSync.current.attemptedAt >= AUTO_SYNC_MS) {
+          autoSync.current.attemptedAt = Date.now();
+          let preview: StrideData;
+          try {
+            preview = await load(repo, scope, options);
+          } catch (e) {
+            autoSync.current.attemptedAt = 0; // nothing was synced: the next load may try
+            throw e;
+          }
+          if (gen !== generation.current) return;
+          setData(preview);
+          setStatus("ready");
+          setError(null);
+          if (await source.run()) {
+            options.historyStale = false;
+            options.firstImport = last == null;
+          }
+          if (gen !== generation.current) return;
+        }
+      }
+
+      const d = await load(repo, scope, options);
       if (gen !== generation.current) return; // session changed meanwhile
       setData(d);
       setStatus("ready");
       setError(null);
-      if (repo.mode === "supabase" && userId) writeCached(store, "snapshot", userId, JSON.stringify(d));
+      if (repo.mode === "supabase" && userId) writeCached(store, "snapshot", userId, JSON.stringify(withoutSynced(d)));
     } catch (e) {
       if (gen !== generation.current) return;
       // Offline fallback: only on connectivity failure, only this user's own cache.
@@ -228,10 +312,38 @@ export function StrideProvider({ children, repository }: { children: ReactNode; 
       setError(e instanceof Error ? e.message : String(e));
       setStatus("error");
     }
-  }, [repo]);
+  }, [repo, source]);
+
+  /**
+   * One load at a time: a load may save a plan version, and two at once collide
+   * in the database. Calls made while one runs share a single follow-up load,
+   * so every caller still sees data read after its call. A new session never
+   * waits for the previous one.
+   */
+  const reload = useCallback((): Promise<void> => {
+    const gen = generation.current;
+    const q = queue.current;
+    if (!q || q.gen !== gen) {
+      const entry: LoadQueue = { gen, running: Promise.resolve(), next: null };
+      queue.current = entry;
+      entry.running = loadNow().finally(() => {
+        if (queue.current === entry && !entry.next) queue.current = null;
+      });
+      return entry.running;
+    }
+    q.next ??= q.running.then(() => {
+      if (queue.current === q) queue.current = null;
+      return gen === generation.current ? reloadRef.current() : undefined;
+    });
+    return q.next;
+  }, [loadNow]);
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
 
   const resetSession = useCallback(() => {
     generation.current++;
+    queue.current = null;
     setData(null);
     setError(null);
     setStatus("loading");
@@ -239,7 +351,6 @@ export function StrideProvider({ children, repository }: { children: ReactNode; 
 
   useEffect(() => {
     // Initial load from the local/remote store (external system → state).
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void reload();
   }, [reload]);
 
@@ -278,7 +389,12 @@ export function StrideProvider({ children, repository }: { children: ReactNode; 
     };
     tick();
     const id = setInterval(tick, 60_000);
-    const onVis = () => document.visibilityState === "visible" && tick();
+    const onVis = () => {
+      if (document.visibilityState !== "visible") return;
+      tick();
+      const { connected, attemptedAt } = autoSync.current;
+      if (connected && Date.now() - attemptedAt >= AUTO_SYNC_MS) void reload();
+    };
     document.addEventListener("visibilitychange", onVis);
     return () => {
       clearInterval(id);

@@ -2,10 +2,11 @@ import { describe, expect, it } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrideProvider } from "./stride-provider";
-import { CheckinCard, pendingRpeActivity } from "./checkin-card";
-import { DEMO_KEY } from "@/lib/repo/demo";
+import { CheckinCard, PostWorkoutCard } from "./checkin-card";
+import { DEMO_KEY, DemoRepository } from "@/lib/repo/demo";
+import { browserStore } from "@/lib/repo/storage";
+import { dateInTz } from "@/lib/time";
 import type { DemoDB } from "@/lib/demo/seed";
-import type { Activity } from "@/lib/types";
 
 function stored(): DemoDB {
   return JSON.parse(localStorage.getItem(DEMO_KEY) ?? "null") as DemoDB;
@@ -98,14 +99,79 @@ describe("CheckinCard", () => {
   });
 });
 
-describe("pendingRpeActivity", () => {
-  const act = (id: string, date: string, rpe: number | null): Activity => ({
-    id, provenance: "manual", externalId: null, startLocal: `${date}T18:00`, distanceM: 8000, movingTimeSec: 2800,
-    elapsedTimeSec: null, avgHr: null, rpeMin: rpe, rpeMax: null, notes: null, sport: "run", createdAt: "",
+describe("PostWorkoutCard", () => {
+  it("asks how the workout felt, why, and the effort; stores it against the activity", async () => {
+    const user = userEvent.setup();
+    const repo = new DemoRepository(browserStore());
+    const today = dateInTz(new Date());
+    const res = await repo.addActivity(
+      { startLocal: `${today}T06:15`, distanceM: 5000, movingTimeSec: 1500, avgHr: null, rpeMin: null, rpeMax: null, notes: null },
+      { allowDuplicate: true },
+    );
+    render(
+      <StrideProvider repository={repo}>
+        <PostWorkoutCard />
+      </StrideProvider>,
+    );
+    await screen.findByText("Com t'has trobat entrenant?");
+    await user.click(screen.getByRole("button", { name: "Entrenant: Malament" }));
+    await user.click(await screen.findByRole("button", { name: "Cames carregades" }));
+    await waitFor(() => expect(stored().checkins.at(-1)?.reasons).toEqual(["legs"]));
+    await user.click(screen.getByRole("button", { name: "RPE 8" }));
+    await waitFor(() => expect(stored().checkins.at(-1)?.rpe).toBe(8));
+    expect(stored().checkins.at(-1)).toMatchObject({ kind: "post", date: today, feeling: 2, activityId: res.status === "saved" ? res.activity.id : "" });
   });
-  it("asks only for recent, unrated activities", () => {
-    expect(pendingRpeActivity([act("a", "2027-01-12", null)], [], "2027-01-13")?.id).toBe("a");
-    expect(pendingRpeActivity([act("a", "2027-01-10", null)], [], "2027-01-13")).toBeNull();
-    expect(pendingRpeActivity([act("a", "2027-01-13", 5)], [], "2027-01-13")).toBeNull();
+
+  it("asks 'test or race?' only after an effort of 9 or 10, and stores the answer", async () => {
+    const user = userEvent.setup();
+    const repo = new DemoRepository(browserStore());
+    const today = dateInTz(new Date());
+    const add = async (time: string) => {
+      const res = await repo.addActivity({ startLocal: `${today}T${time}`, distanceM: 5000, movingTimeSec: 1500, avgHr: null, rpeMin: null, rpeMax: null, notes: null }, { allowDuplicate: true });
+      return res.status === "saved" ? res.activity.id : "";
+    };
+    const hard = await add("23:58");
+    render(<StrideProvider repository={repo}><PostWorkoutCard /></StrideProvider>);
+    await user.click(await screen.findByRole("button", { name: "Entrenant: Bé" }));
+    expect(screen.queryByText("Era un test o una cursa?")).toBeNull();
+    await user.click(await screen.findByRole("button", { name: "RPE 10" }));
+    await user.click(await screen.findByRole("button", { name: "Era un test" }));
+    await waitFor(() => expect(stored().activities.find((a) => a.id === hard)?.effort).toBe("test"));
+    await waitFor(() => expect(screen.queryByText("Era un test o una cursa?")).toBeNull());
+  });
+
+  it("does not ask after a lower effort, and 'hard training' marks nothing", async () => {
+    const user = userEvent.setup();
+    const repo = new DemoRepository(browserStore());
+    const today = dateInTz(new Date());
+    for (const time of ["23:57", "23:58"]) {
+      await repo.addActivity({ startLocal: `${today}T${time}`, distanceM: 5000, movingTimeSec: 1500, avgHr: null, rpeMin: null, rpeMax: null, notes: null }, { allowDuplicate: true });
+    }
+    render(<StrideProvider repository={repo}><PostWorkoutCard /></StrideProvider>);
+    await user.click(await screen.findByRole("button", { name: "Entrenant: Bé" }));
+    await user.click(await screen.findByRole("button", { name: "RPE 8" }));
+    await user.click(await screen.findByRole("button", { name: "Entrenant: Bé" })); // straight to the next activity
+    expect(screen.queryByText("Era un test o una cursa?")).toBeNull();
+    await user.click(await screen.findByRole("button", { name: "RPE 9" }));
+    await user.click(await screen.findByRole("button", { name: "Era un entreno dur" }));
+    await waitFor(() => expect(screen.queryByText("Era un test o una cursa?")).toBeNull());
+    expect(stored().activities.filter((a) => a.startLocal.startsWith(`${today}T23:5`)).every((a) => a.effort == null)).toBe(true);
+  });
+
+  it("keeps the reasons reachable after a low feeling when the effort is already known", async () => {
+    const user = userEvent.setup();
+    const repo = new DemoRepository(browserStore());
+    const today = dateInTz(new Date());
+    await repo.addActivity({ startLocal: `${today}T23:59`, sport: "other", distanceM: 4000, movingTimeSec: 3600, avgHr: null, rpeMin: 5, rpeMax: null, notes: null }, { allowDuplicate: true });
+    render(
+      <StrideProvider repository={repo}>
+        <PostWorkoutCard />
+      </StrideProvider>,
+    );
+    await user.click(await screen.findByRole("button", { name: "Entrenant: Molt malament" }));
+    await user.click(await screen.findByRole("button", { name: "Dolor o molèstia" }));
+    await waitFor(() => expect(stored().checkins.at(-1)).toMatchObject({ kind: "post", feeling: 1, pain: true }));
+    await user.click(screen.getByRole("button", { name: "Fet" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Dolor o molèstia" })).toBeNull());
   });
 });

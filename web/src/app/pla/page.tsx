@@ -2,7 +2,7 @@
 
 import { Suspense, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { Check, ChevronLeft, ChevronRight, Flag, Moon, Redo2, RotateCcw, ShieldAlert, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Flag, Moon, ShieldAlert, X } from "lucide-react";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -27,6 +27,9 @@ import { rebuildPlan } from "@/lib/engine";
 import { tagsFor } from "@/lib/safety-consent";
 import { addDays, dateInTz, diffDays, formatShortDate, weekStart, weekdayOf } from "@/lib/time";
 import { formatKm } from "@/lib/format";
+import { planNotes } from "@/lib/core-mapping";
+import { activitiesOn, fulfils, unplannedOn } from "@/lib/day-activity";
+import { ActualWorkouts, UnplannedLine, actualSummary } from "@/components/stride/actual-workout";
 import type { PlanItem } from "@/lib/types";
 
 const WD_LONG_CA = ["dilluns", "dimarts", "dimecres", "dijous", "divendres", "dissabte", "diumenge"];
@@ -40,6 +43,10 @@ function DayRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onOp
   const past = item.date < data.today;
   const tags = tagsFor(data.decisions, item.date, item.id);
   const locked = core?.locked === true;
+  const dayItems = (data.plan?.items ?? []).filter((i) => i.date === item.date);
+  const done = activitiesOn(data.activities, item.date).filter((a) => fulfils(a, item));
+  // Extra activities are listed once, on the first session of the day.
+  const unplanned = dayItems.find((i) => i.type !== "rest")?.id === item.id ? unplannedOn(data.activities, dayItems, item.date) : [];
   return (
     <button
       type="button"
@@ -64,8 +71,16 @@ function DayRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onOp
         <p className={cn("truncate text-sm leading-tight font-semibold", (item.status === "skipped" || item.blockedBySafety) && "line-through")}>{item.title}</p>
         <p className="truncate text-xs tabular text-muted-foreground">
           <span className="font-semibold text-(--tone)">{t.plan.type[item.type]}</span>
-          {sessionTargets(item) ? ` · ${sessionTargets(item)}` : ""}
+          {sessionTargets(item, core) ? ` · ${sessionTargets(item, core)}` : ""}
         </p>
+        {done.map((a) => (
+          <p key={a.id} className="truncate text-xs font-semibold tabular text-foreground" data-testid="day-actual">
+            {t.actual.short(actualSummary(a) || t.actual.sport[a.sport])}
+          </p>
+        ))}
+        {unplanned.map((a) => (
+          <UnplannedLine key={a.id} activity={a} extra />
+        ))}
         {segments.length > 0 && <StructureBar segments={segments} size="sm" animate={false} className="max-w-[12rem]" />}
         <Tags tags={tags} />
         {item.blockedBySafety && <span className="sr-only" data-testid="blocked-by-safety">{t.plan.blocked}</span>}
@@ -78,6 +93,7 @@ function DayRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onOp
 function RestRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onOpen: () => void }) {
   const isToday = item.date === data.today;
   const tags = tagsFor(data.decisions, item.date, item.id);
+  const done = activitiesOn(data.activities, item.date);
   return (
     <button
       type="button"
@@ -95,22 +111,65 @@ function RestRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onO
         <span className="font-semibold tabular text-foreground">{Number(item.date.slice(8, 10))}</span>
       </span>
       <Moon className="size-4" aria-hidden />
-      <span className="flex-1 text-sm font-medium">{item.title}</span>
+      <span className="min-w-0 flex-1 text-sm font-medium">
+        {item.title}
+        {done.map((a) => (
+          <UnplannedLine key={a.id} activity={a} />
+        ))}
+      </span>
       <Tags tags={tags} />
     </button>
   );
 }
 
-function WeekView({ data, onOpen }: { data: StrideData; onOpen: (id: string) => void }) {
+/** A day without any plan item (e.g. before the plan started) on which something was logged. */
+function LoggedDayRow({ date, data, onOpen }: { date: string; data: StrideData; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      data-testid={`logged-day-${date}`}
+      className="flex min-h-12 w-full items-center gap-3 rounded-2xl border border-border bg-card px-4 py-2 text-left transition hover:bg-surface-2"
+    >
+      <span className="w-10 shrink-0 text-center text-xs">
+        <span className="font-bold text-muted-foreground uppercase">{date === data.today ? t.plan.today : WD_SHORT[weekdayOf(date)]}</span>{" "}
+        <span className="font-semibold tabular">{Number(date.slice(8, 10))}</span>
+      </span>
+      <span className="min-w-0 flex-1 space-y-0.5">
+        {activitiesOn(data.activities, date).map((a) => (
+          <UnplannedLine key={a.id} activity={a} />
+        ))}
+      </span>
+    </button>
+  );
+}
+
+function WeekView({ data, onOpen, onOpenDay }: { data: StrideData; onOpen: (id: string) => void; onOpenDay: (date: string) => void }) {
   const items = data.plan?.items ?? [];
   const weeks = new Map<string, PlanItem[]>();
   for (const i of items) weeks.set(weekStart(i.date), [...(weeks.get(weekStart(i.date)) ?? []), i]);
+  const notes = planNotes(data.plan?.core, data.today);
   return (
     <div className="space-y-6">
+      {notes.length > 0 && (
+        <ul className="space-y-1.5 rounded-2xl bg-surface-2 px-4 py-3 text-sm text-muted-foreground" data-testid="plan-notes">
+          {notes.map((n) => (
+            <li key={n}>{n}</li>
+          ))}
+        </ul>
+      )}
       {[...weeks.entries()].map(([ws, list]) => {
         const phase = list[0].phase;
         const km = list.filter((i) => i.targetDistanceM != null && i.type !== "race" && !i.blockedBySafety && i.status !== "skipped").reduce((s, i) => s + (i.targetDistanceM ?? 0), 0);
         const sessions = list.filter((i) => i.type !== "rest").length;
+        const loggedOnly = Array.from({ length: 7 }, (_, n) => addDays(ws, n)).filter((d) => !list.some((i) => i.date === d) && activitiesOn(data.activities, d).length > 0);
+        const before = loggedOnly.filter((d) => d < list[0].date);
+        const after = loggedOnly.filter((d) => d > list[0].date);
+        const loggedRow = (d: string) => (
+          <li key={d}>
+            <LoggedDayRow date={d} data={data} onOpen={() => onOpenDay(d)} />
+          </li>
+        );
         return (
           <section key={ws} aria-label={t.plan.weekOf(formatShortDate(ws))}>
             <header
@@ -129,11 +188,13 @@ function WeekView({ data, onOpen }: { data: StrideData; onOpen: (id: string) => 
               </div>
             </header>
             <ul className="space-y-2">
+              {before.map(loggedRow)}
               {list.map((i) => (
                 <li key={i.id}>
                   <DayRow item={i} data={data} onOpen={() => onOpen(i.id)} />
                 </li>
               ))}
+              {after.map(loggedRow)}
             </ul>
           </section>
         );
@@ -142,7 +203,7 @@ function WeekView({ data, onOpen }: { data: StrideData; onOpen: (id: string) => 
   );
 }
 
-function MonthView({ data, onOpen }: { data: StrideData; onOpen: (id: string) => void }) {
+function MonthView({ data, onOpen, onOpenDay }: { data: StrideData; onOpen: (id: string) => void; onOpenDay: (date: string) => void }) {
   const [offset, setOffset] = useState(0);
   const [picked, setPicked] = useState<string | null>(null);
   const items = data.plan?.items ?? [];
@@ -155,7 +216,6 @@ function MonthView({ data, onOpen }: { data: StrideData; onOpen: (id: string) =>
   const gridStart = weekStart(firstIso);
   const lastIso = addDays(firstIso, daysInMonth - 1);
   const weeks = Math.ceil((diffDays(gridStart, lastIso) + 1) / 7);
-  const activityDates = new Set(data.activities.map((a) => a.startLocal.slice(0, 10)));
   const raceDate = data.race?.startLocal.slice(0, 10) ?? null;
   const usedTypes = new Set(items.filter((i) => i.type !== "rest").map((i) => i.type));
   const weekPhases = Array.from({ length: weeks }, (_, w) => {
@@ -209,6 +269,8 @@ function MonthView({ data, onOpen }: { data: StrideData; onOpen: (id: string) =>
                   const missed = dayItems.some((i) => i.status === "missed");
                   const blocked = main?.blockedBySafety === true;
                   const tags = tagsFor(data.decisions, d);
+                  const unplanned = unplannedOn(data.activities, items, d);
+                  const openable = main != null || unplanned.length > 0;
                   const label = [
                     `${Number(d.slice(8, 10))} ${MONTHS[Number(d.slice(5, 7)) - 1]}`,
                     phase ? t.plan.phase[phase] : "",
@@ -216,7 +278,7 @@ function MonthView({ data, onOpen }: { data: StrideData; onOpen: (id: string) =>
                     done ? t.plan.status.done : missed ? t.plan.status.missed : "",
                     blocked ? t.plan.blocked : "",
                     tags.map((x) => x.text).join(", "),
-                    activityDates.has(d) ? t.plan.activityLogged : "",
+                    unplanned.length ? t.actual.logged(unplanned.map((a) => t.actual.sport[a.sport].toLowerCase()).join(", ")) : "",
                   ]
                     .filter(Boolean)
                     .join(", ");
@@ -224,18 +286,18 @@ function MonthView({ data, onOpen }: { data: StrideData; onOpen: (id: string) =>
                     <li key={d} className="p-0.5">
                       <button
                         type="button"
-                        disabled={!main}
+                        disabled={!openable}
                         onClick={() => {
-                          if (!main) return;
                           setPicked(d);
-                          onOpen(main.id);
+                          if (main) onOpen(main.id);
+                          else onOpenDay(d);
                         }}
                         aria-label={label}
                         aria-current={isToday ? "date" : undefined}
                         data-testid={`month-day-${d}`}
                         className={cn(
                           "relative flex aspect-square w-full flex-col items-start rounded-lg p-1 text-left transition",
-                          main && "hover:bg-surface-2 active:scale-95",
+                          openable && "hover:bg-surface-2 active:scale-95",
                           picked === d && "ring-1 ring-foreground",
                           !inMonth && "opacity-30",
                           inMonth && past && "opacity-60",
@@ -278,7 +340,7 @@ function MonthView({ data, onOpen }: { data: StrideData; onOpen: (id: string) =>
                               />
                             ),
                           )}
-                          {!sessions.length && activityDates.has(d) && <span className="mx-auto size-1.5 rounded-full bg-foreground/50" />}
+                          {unplanned.length > 0 && <span className="mx-auto size-1.5 rounded-full bg-foreground" />}
                         </span>
                       </button>
                     </li>
@@ -311,7 +373,7 @@ function MonthView({ data, onOpen }: { data: StrideData; onOpen: (id: string) =>
           {t.plan.legendModified}
         </li>
         <li className="flex items-center gap-1">
-          <span className="size-1.5 rounded-full bg-foreground/50" aria-hidden />
+          <span className="size-1.5 rounded-full bg-foreground" aria-hidden />
           <span className="inline-block first-letter:uppercase">{t.plan.activityLogged}</span>
         </li>
       </ul>
@@ -324,6 +386,8 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
   const [selectedId, setSelectedId] = useState<string | null>(
     () => items.find((i) => i.date === initialDay && i.type !== "rest")?.id ?? items.find((i) => i.date === initialDay)?.id ?? null,
   );
+  /** Day without plan items opened to see what was logged. */
+  const [loggedDay, setLoggedDay] = useState<string | null>(null);
   const [view, setView] = useState<"week" | "month">("week");
   const close = () => setSelectedId(null);
   const actions = usePlanActions(data, close);
@@ -353,24 +417,8 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
 
   return (
     <>
-      <PageTitle
-        action={
-          <div className="flex gap-1">
-            {data.canUndo && (
-              <Button variant="secondary" size="lg" onClick={() => void actions.undo()} aria-label={t.app.undo}>
-                <RotateCcw aria-hidden /> {t.app.undo}
-              </Button>
-            )}
-            {data.canRedo && (
-              <Button variant="secondary" size="lg" onClick={() => void actions.redo()} aria-label={t.plan.redo}>
-                <Redo2 aria-hidden /> {t.plan.redo}
-              </Button>
-            )}
-          </div>
-        }
-      >
-        {t.plan.title}
-      </PageTitle>
+      <PageTitle>{t.plan.title}</PageTitle>
+      <p className="-mt-2 mb-4 text-sm text-muted-foreground">{t.plan.subtitle}</p>
 
       <div className="mb-4 space-y-3">
         {hold && raceDate && (
@@ -420,17 +468,7 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
         ))}
       </div>
 
-      {view === "week" ? <WeekView data={data} onOpen={setSelectedId} /> : <MonthView data={data} onOpen={setSelectedId} />}
-
-      <div className="mt-6 flex justify-center">
-        <Button
-          variant="ghost"
-          disabled={actions.busy}
-          onClick={() => void actions.saveUpdate(() => rebuildPlan(data.engine, data.plan, data.history, new Date().toISOString(), "Regenerat manualment"))}
-        >
-          {t.plan.regenerate}
-        </Button>
-      </div>
+      {view === "week" ? <WeekView data={data} onOpen={setSelectedId} onOpenDay={setLoggedDay} /> : <MonthView data={data} onOpen={setSelectedId} onOpenDay={setLoggedDay} />}
 
       {/* Session detail */}
       <BottomSheet open={selected != null && actions.preview == null} onOpenChange={(o) => !o && close()} testId="session-sheet">
@@ -444,6 +482,18 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
               bare
               eyebrow={`${formatShortDate(selected.date)} · ${t.plan.phase[selected.phase]}`}
             />
+            <ActualWorkouts activities={activitiesOn(data.activities, selected.date)} plan={data.plan} />
+          </div>
+        )}
+      </BottomSheet>
+
+      <BottomSheet open={loggedDay != null} onOpenChange={(o) => !o && setLoggedDay(null)} testId="logged-day-sheet">
+        {loggedDay && (
+          <div className="space-y-3 pt-2 pb-3">
+            <SheetTitle>
+              <span className="inline-block first-letter:uppercase">{WD_LONG_CA[weekdayOf(loggedDay)]}</span>, {formatShortDate(loggedDay)}
+            </SheetTitle>
+            <ActualWorkouts activities={activitiesOn(data.activities, loggedDay)} plan={data.plan} />
           </div>
         )}
       </BottomSheet>

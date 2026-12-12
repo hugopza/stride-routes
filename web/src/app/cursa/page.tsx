@@ -7,14 +7,16 @@ import { Button } from "@/components/ui/button";
 import { ChevronDown, Pencil, Satellite, Trophy } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CountdownRing } from "@/components/stride/race-widgets";
+import { GoalCard } from "@/components/stride/goal-card";
 import { PredictionCard } from "@/components/stride/prediction-card";
 import { toneStyle } from "@/components/stride/session";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageTitle, WithData } from "@/components/stride/states";
-import { useStride, type StrideData } from "@/components/stride/stride-provider";
-import { HALF_MARATHON_M, gpsAdjustedPace, splitTable } from "@/lib/engine";
+import { engineFor, useStride, type StrideData } from "@/components/stride/stride-provider";
+import { HALF_MARATHON_M, gpsAdjustedPace, rebuildPlan, splitTable } from "@/lib/engine";
+import { splitByConsent } from "@/lib/safety-consent";
 import { formatDuration, formatKm, formatPace, parseDuration } from "@/lib/format";
 import { addDays, formatShortDate, isNonexistentLocalTime } from "@/lib/time";
 import type { Race } from "@/lib/types";
@@ -53,7 +55,14 @@ function RaceCenter({ data }: { data: StrideData }) {
       toast.error(t.race.dstInvalid);
       return;
     }
-    await repo.saveRace({ ...race, name: race.name.trim(), goalTimeSec: goalSec });
+    const next: Race = { ...race, name: race.name.trim(), goalTimeSec: goalSec };
+    await repo.saveRace(next);
+    const old = data.race;
+    if (!old || old.startLocal !== next.startLocal || old.distanceM !== next.distanceM || old.goalTimeSec !== next.goalTimeSec) {
+      // Phases and targets depend on the race: rebuild from today (undoable). Same consent rule as the provider.
+      const engine = engineFor({ ...data, race: next, checkins: splitByConsent(data.checkins, data.decisions).planCheckins });
+      await repo.savePlanVersion(rebuildPlan(engine, data.plan, data.history, new Date().toISOString(), "Cursa o objectiu actualitzats").next);
+    }
     await reload();
     toast.success(t.race.saved);
   }
@@ -104,6 +113,7 @@ function RaceCenter({ data }: { data: StrideData }) {
       )}
 
       {data.race && <PredictionCard data={data} compact />}
+      <GoalCard data={data} />
 
       <details className="group surface rounded-[1.5rem]" open={!data.race}>
         <summary className="flex min-h-14 cursor-pointer list-none items-center justify-between px-4 font-semibold">

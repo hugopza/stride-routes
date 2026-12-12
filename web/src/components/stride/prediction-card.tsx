@@ -33,12 +33,14 @@ export function ConfidencePill({ level }: { level: "low" | "medium" | "high" }) 
  * Shorter times on the left.
  */
 export function RangeBar({ fast, expected, slow, goal }: { fast: number; expected: number; slow: number; goal: number | null }) {
-  const pad = Math.max(30, (slow - fast) * 0.35);
-  const lo = Math.min(fast, goal ?? fast) - pad;
-  const hi = Math.max(slow, goal ?? slow) + pad;
+  const min = Math.min(fast, goal ?? fast);
+  const max = Math.max(slow, goal ?? slow);
+  const pad = Math.max(30, (max - min) * 0.15);
+  const lo = min - pad;
+  const hi = max + pad;
   const pos = (v: number) => `${((v - lo) / (hi - lo)) * 100}%`;
   return (
-    <div className="pt-6 pb-5" aria-hidden>
+    <div className="pt-6 pb-1" aria-hidden>
       <div className="relative h-2.5 rounded-full bg-surface-3">
         <div
           className="absolute inset-y-0 rounded-full animate-grow-x"
@@ -51,13 +53,9 @@ export function RangeBar({ fast, expected, slow, goal }: { fast: number; expecte
             <span className="mt-0.5 h-4 w-0.5 rounded-full bg-foreground" />
           </span>
         )}
-        <span className="absolute top-4 -translate-x-1/2 text-[10px] font-semibold tabular text-muted-foreground" style={{ left: pos(fast) }}>
-          {formatDuration(fast)}
-        </span>
-        <span className="absolute top-4 -translate-x-1/2 text-[10px] font-semibold tabular text-muted-foreground" style={{ left: pos(slow) }}>
-          {formatDuration(slow)}
-        </span>
       </div>
+      {/* One line of text: labels placed at each end overlap when the range is narrow. */}
+      <p className="mt-2.5 text-xs font-semibold tabular text-muted-foreground">{t.prediction.between(formatDuration(fast), formatDuration(slow))}</p>
     </div>
   );
 }

@@ -55,9 +55,9 @@ export function AppHeader() {
         <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
           <SafetyStatusChip />
           <CountdownChip />
-          {isDemoMode && (
-            <span className="rounded-full bg-accent px-2 py-1 text-[11px] font-bold text-accent-foreground" title={t.app.demoExplain}>
-              {t.app.demoBadge}
+          {isDemoMode && data && (
+            <span className="rounded-full bg-accent px-2 py-1 text-[11px] font-bold text-accent-foreground" title={data.synthetic ? t.app.demoExplain : t.app.localExplain}>
+              {data.synthetic ? t.app.demoBadge : t.app.localBadge}
             </span>
           )}
           <span className="flex items-center gap-1" title={t.offline.lastSync} data-testid="last-sync">

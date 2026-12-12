@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { toast } from "sonner";
 import { Plus, Trash2 } from "lucide-react";
+import { ViewOnStrava } from "@/lib/strava/view-on-strava";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -12,8 +13,11 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { BottomSheet, SheetFooter, SheetTitle } from "@/components/stride/bottom-sheet";
+import { EffortButton } from "@/components/stride/effort-sheet";
+import { RunDetailView } from "@/components/stride/run-detail";
 import { TypeIcon, toneStyle } from "@/components/stride/session";
 import { weeklyVolume } from "@/lib/engine";
+import { maybeTest } from "@/lib/day-activity";
 import { EmptyState, PageTitle, WithData } from "@/components/stride/states";
 import { useStride, type StrideData } from "@/components/stride/stride-provider";
 import { validateActivityForm, type ActivityFormValues } from "@/lib/activity-form";
@@ -252,11 +256,12 @@ function ActivityList({ data }: { data: StrideData }) {
                 <TypeIcon type={type} size="md" />
                 <div className="min-w-0 flex-1">
                   <p className="text-[11px] font-semibold text-muted-foreground tabular">
-                    {WD[weekdayOf(d)]} {formatShortDate(d)} · {a.startLocal.slice(11, 16)}
+                    {WD[weekdayOf(d)]} {formatShortDate(d)}{a.startLocal.length > 10 && ` · ${a.startLocal.slice(11, 16)}`}
                   </p>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <p className="text-[0.95rem] font-bold text-(--tone)">{t.activities.kind[kind as keyof typeof t.activities.kind] ?? t.activities.kind.unknown}</p>
                     <Badge variant="outline" className="h-5 rounded-full text-[10px]">{t.activities.provenance[a.provenance]}</Badge>
+                    <ViewOnStrava activity={a} />
                   </div>
                 </div>
                 <Button
@@ -288,6 +293,14 @@ function ActivityList({ data }: { data: StrideData }) {
                 <Stat label={t.activities.hr} value={a.avgHr != null ? String(a.avgHr) : DASH} />
                 <Stat label={t.activities.rpeShort} value={rpeLabel(a, postRpe.get(a.id))} />
               </dl>
+              <div className="pl-12">
+                <RunDetailView activity={a} activities={data.activities} plan={data.plan} />
+              </div>
+              {maybeTest(a, rMax) && (
+                <div className="mt-2.5 pl-12">
+                  <EffortButton activity={a} data={data} />
+                </div>
+              )}
               {rMin != null && rMax != null && (
                 <div className="mt-2.5 pl-12">
                   <EffortMeter min={rMin} max={rMax} />

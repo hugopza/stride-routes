@@ -8,12 +8,13 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Bandage, Check, ChevronRight, HeartPulse, Phone, Siren, Thermometer, type LucideIcon } from "lucide-react";
 import { BottomSheet, SheetDescription, SheetTitle } from "./bottom-sheet";
-import { Input } from "@/components/ui/input";
-import type { Activity, CheckIn, Feeling, FeelingReason, IllnessSymptom, RedFlagSymptom } from "@/lib/types";
+import type { CheckIn, Feeling, FeelingReason, IllnessSymptom, RedFlagSymptom } from "@/lib/types";
 import type { NewCheckIn } from "@/lib/repo/types";
-import { addDays } from "@/lib/time";
-import { formatKm } from "@/lib/format";
-import { useStride } from "./stride-provider";
+import { MAYBE_TEST_RPE, pendingPostWorkout } from "@/lib/day-activity";
+import { actualSummary } from "./actual-workout";
+import { saveEffort } from "./effort-sheet";
+import { PainFields } from "./pain";
+import { useStride, type StrideData } from "./stride-provider";
 
 const FEELING_COLOR: Record<Feeling, string> = {
   1: "color-mix(in oklch, var(--foreground) 40%, transparent)",
@@ -26,7 +27,6 @@ const FEELING_COLOR: Record<Feeling, string> = {
 const REASONS: FeelingReason[] = ["legs", "tired", "sleep", "niggle", "other"];
 const ILLNESS: IllnessSymptom[] = ["fever", "chills", "body_aches", "vomiting_diarrhoea", "chest_cough", "head_cold"];
 const RED_FLAGS: RedFlagSymptom[] = ["chest_pain", "fainting", "unusual_breathlessness", "palpitations", "dizziness", "confusion"];
-const PAIN_FLAGS = ["altersGait", "cannotBearWeight", "swelling", "numbness", "worsening"] as const;
 
 function Chip({ pressed, onClick, disabled, children, testId }: { pressed: boolean; onClick: () => void; disabled?: boolean; children: ReactNode; testId?: string }) {
   return (
@@ -137,14 +137,13 @@ export function CheckinCard() {
   const { data, repo, reload } = useStride();
   const [skipped, setSkipped] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [painNote, setPainNote] = useState("");
   const [sheet, setSheet] = useState(false);
   const [panel, setPanel] = useState<IssuePanel>("none");
   const [busy, setBusy] = useState(false);
   if (!data) return null;
 
   const today = data.today;
-  const current: CheckIn | undefined = [...data.checkins].reverse().find((c) => c.date === today && c.kind === "pre" && !isAttestation(c));
+  const current: CheckIn | undefined = [...data.checkins].reverse().find((c) => c.date === today && c.kind === "pre" && !isAttestation(c) && !c.painDetails?.followUp);
 
   async function run(fn: () => Promise<unknown>, message?: string) {
     setBusy(true);
@@ -178,7 +177,6 @@ export function CheckinCard() {
   };
 
   const markPain = () => run(() => upsert({ pain: true }), t.checkin.painSaved);
-  const savePainNote = () => current && run(() => repo.updateCheckin(current.id, { painNote: painNote.trim() || null }), t.app.saved);
   const setPainDetail = (patch: NonNullable<CheckIn["painDetails"]>) =>
     current && run(() => repo.updateCheckin(current.id, { painDetails: { ...(current.painDetails ?? {}), ...patch } }));
 
@@ -242,53 +240,13 @@ export function CheckinCard() {
             }}
           >
             {(painOpen || (panel === "pain" && current?.pain)) && current && (
-              <>
-                <div className="flex gap-2">
-                  <label className="sr-only" htmlFor="pain-note">
-                    {t.checkin.painTitle}
-                  </label>
-                  <Input
-                    id="pain-note"
-                    className="h-11 rounded-xl"
-                    placeholder={current.painNote ?? t.checkin.painPlaceholder}
-                    value={painNote}
-                    onChange={(e) => setPainNote(e.target.value)}
-                    maxLength={500}
-                  />
-                  <Button size="lg" className="h-11" variant="outline" onClick={() => void savePainNote()} disabled={busy}>
-                    {t.app.save}
-                  </Button>
-                </div>
-                <div>
-                  <p className="mb-2 text-xs font-medium text-muted-foreground">{t.checkin.painSeverity}</p>
-                  <div className="grid grid-cols-11 gap-1" role="group" aria-label={t.checkin.painSeverity}>
-                    {Array.from({ length: 11 }, (_, n) => n).map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        disabled={busy}
-                        aria-pressed={current.painDetails?.severity === n}
-                        aria-label={`Dolor ${n}`}
-                        onClick={() => void setPainDetail({ severity: n })}
-                        className={cn(
-                          "min-h-11 rounded-lg text-sm font-bold tabular transition active:scale-95",
-                          current.painDetails?.severity === n ? "bg-foreground text-background" : "bg-card ring-1 ring-border",
-                        )}
-                        style={current.painDetails?.severity === n ? undefined : { boxShadow: `inset 0 -3px 0 color-mix(in oklch, var(--type-intervals) ${n * 9}%, transparent)` }}
-                      >
-                        {n}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {PAIN_FLAGS.map((f) => (
-                    <Chip key={f} disabled={busy} pressed={current.painDetails?.[f] === true} onClick={() => void setPainDetail({ [f]: !current.painDetails?.[f] })}>
-                      {t.checkin.painFlags[f]}
-                    </Chip>
-                  ))}
-                </div>
-              </>
+              <PainFields
+                details={current.painDetails ?? {}}
+                note={current.painNote}
+                disabled={busy}
+                onDetails={(d) => void setPainDetail(d)}
+                onNote={(painNote) => void run(() => repo.updateCheckin(current.id, { painNote }))}
+              />
             )}
           </IssueOption>
           <IssueOption
@@ -443,81 +401,173 @@ function isAttestation(c: CheckIn): boolean {
   return (c.medicalClearance || c.symptomFree || c.walkingPainFree || c.painFreeRun) === true && c.feeling == null && !c.pain;
 }
 
-/** Activity from today/yesterday still missing an effort rating. */
-export function pendingRpeActivity(activities: Activity[], checkins: CheckIn[], today: string): Activity | null {
-  const yesterday = addDays(today, -1);
-  const rated = new Set(checkins.filter((c) => c.kind === "post" && c.activityId).map((c) => c.activityId));
-  return (
-    activities
-      .filter((a) => {
-        const d = a.startLocal.slice(0, 10);
-        return (d === today || d === yesterday) && a.rpeMin == null && !rated.has(a.id);
-      })
-      .sort((a, b) => b.startLocal.localeCompare(a.startLocal))[0] ?? null
-  );
-}
+/** Low-feeling reasons offered after a workout (pain has its own chip, it feeds the safety rules). */
+const POST_REASONS: FeelingReason[] = ["legs", "tired", "sleep", "other"];
 
-/** Post-activity RPE: one tap on 1–10 saves. Skippable. */
-export function RpeCard() {
+/**
+ * Post-workout questions for the latest activity (manual, imported or synced):
+ * how it felt (one tap), why if it went badly, and effort 1–10. Answers are
+ * stored against the activity and its day; low feelings and pain go through
+ * the same consent flow as the daily check-in. Skippable.
+ */
+export function PostWorkoutCard() {
   const { data, repo, reload } = useStride();
-  const [hidden, setHidden] = useState(false);
+  const [skipped, setSkipped] = useState<ReadonlySet<string>>(new Set());
+  const [keepOpen, setKeepOpen] = useState<string | null>(null);
+  const [askTest, setAskTest] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  if (!data || hidden) return null;
-  const activity = pendingRpeActivity(data.activities, data.checkins, data.today);
-  if (!activity) return null;
+  if (!data) return null;
+  // After a low feeling the card stays on that activity (reasons, pain) even if nothing else is missing.
+  const kept = keepOpen ? data.activities.find((a) => a.id === keepOpen) : undefined;
+  const keptPending = kept && pendingPostWorkout([kept], data.checkins, data.today);
+  const pending = kept
+    ? (keptPending ?? { activity: kept, checkin: data.checkins.find((c) => c.kind === "post" && c.activityId === kept.id), needsFeeling: false, needsRpe: false })
+    : pendingPostWorkout(data.activities, data.checkins, data.today, skipped);
+  if (!pending) return null;
+  const { activity, checkin, needsFeeling, needsRpe } = pending;
 
-  async function rate(rpe: number) {
-    if (!activity || !data) return;
+  async function save(patch: Partial<NewCheckIn>, message?: string) {
     setBusy(true);
+    if (patch.feeling != null && patch.feeling <= 2) setKeepOpen(activity.id);
+    // Only a 9 or 10 can have been all-out: ask once. Anything lower is training.
+    if (patch.rpe != null && patch.rpe >= MAYBE_TEST_RPE && activity.sport === "run" && activity.effort !== "test" && activity.effort !== "race") {
+      setKeepOpen(activity.id);
+      setAskTest(activity.id);
+    }
     try {
-      await repo.addCheckin({
-        date: data.today,
-        kind: "post",
-        feeling: null,
-        reasons: [],
-        pain: false,
-        painNote: null,
-        rpe,
-        activityId: activity.id,
-      });
-      toast.success(t.checkin.rpeSaved);
+      if (checkin) await repo.updateCheckin(checkin.id, patch);
+      else
+        await repo.addCheckin({
+          date: activity.startLocal.slice(0, 10),
+          kind: "post",
+          feeling: null,
+          reasons: [],
+          pain: false,
+          painNote: null,
+          rpe: null,
+          activityId: activity.id,
+          ...patch,
+        });
+      if (message) toast.success(message);
       await reload();
     } catch {
-      toast.error(t.checkin.saveError, { action: { label: t.app.retry, onClick: () => void rate(rpe) } });
+      toast.error(t.checkin.saveError, { action: { label: t.app.retry, onClick: () => void save(patch, message) } });
     } finally {
       setBusy(false);
     }
   }
 
+  async function answerTest(effort: "test" | "race" | null) {
+    setBusy(true);
+    try {
+      if (effort) {
+        await saveEffort(repo, data as StrideData, activity.id, { effort });
+        await reload();
+        toast.success(t.app.saved);
+      }
+      setAskTest(null);
+      if (!low) setKeepOpen(null);
+    } catch {
+      toast.error(t.checkin.saveError, { action: { label: t.app.retry, onClick: () => void answerTest(effort) } });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const low = checkin?.feeling != null && checkin.feeling <= 2;
+  const asking = askTest === activity.id && !needsFeeling && !needsRpe;
+  const toggleReason = (r: FeelingReason) => {
+    const list = checkin?.reasons ?? [];
+    return save({ reasons: list.includes(r) ? list.filter((x) => x !== r) : [...list, r] });
+  };
+
   return (
-    <Card data-testid="rpe-card">
+    <Card data-testid="post-workout-card">
       <CardHeader className="flex flex-row items-center justify-between">
         <div>
-          <CardTitle className="text-lg">{t.checkin.rpeTitle}</CardTitle>
-          <p className="text-sm text-muted-foreground">
-            {activity.startLocal.replace("T", " ")} · {activity.sport === "run" ? formatKm(activity.distanceM) : activity.notes ?? ""}
-          </p>
+          <CardTitle className="text-lg">{asking ? t.effort.ask : needsFeeling || !needsRpe ? t.postWorkout.title : t.checkin.rpeTitle}</CardTitle>
+          <p className="text-sm tabular text-muted-foreground">{[t.actual.sport[activity.sport], actualSummary(activity)].filter(Boolean).join(" · ")}</p>
         </div>
-        <Button variant="ghost" size="sm" onClick={() => setHidden(true)}>
-          {t.app.skip}
+        <Button variant="ghost" size="sm" onClick={() => {
+            setKeepOpen(null);
+            setAskTest(null);
+            setSkipped(new Set([...skipped, activity.id]));
+          }}>
+          {needsFeeling || needsRpe ? t.app.skip : t.actual.done}
         </Button>
       </CardHeader>
-      <CardContent>
-        <div role="group" aria-label={t.checkin.rpeTitle} className="grid grid-cols-5 gap-2">
-          {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
-            <button
-              key={n}
-              type="button"
-              disabled={busy}
-              onClick={() => void rate(n)}
-              className="min-h-12 rounded-xl bg-secondary text-lg font-semibold tabular text-secondary-foreground transition active:scale-95 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-              aria-label={`RPE ${n}`}
-            >
-              {n}
-            </button>
-          ))}
-        </div>
-        <p className="mt-2 text-xs text-muted-foreground">{t.checkin.rpeHint}</p>
+      <CardContent className="space-y-4">
+        {needsFeeling && (
+          <div role="group" aria-label={t.postWorkout.title} className="grid grid-cols-5 gap-1.5">
+            {([1, 2, 3, 4, 5] as Feeling[]).map((f) => (
+              <button
+                key={f}
+                type="button"
+                disabled={busy}
+                onClick={() => void save({ feeling: f }, t.checkin.done)}
+                aria-label={t.postWorkout.feelingAria(t.checkin.options[f - 1])}
+                className="flex min-h-[3.75rem] flex-col items-center justify-center gap-1 rounded-xl bg-surface-2 px-0.5 text-center text-[11px] leading-tight font-semibold transition hover:bg-surface-3 active:scale-95 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+              >
+                <MoodGlyph level={f} active={false} />
+                {t.checkin.options[f - 1]}
+              </button>
+            ))}
+          </div>
+        )}
+        {asking && (
+          <div role="group" aria-label={t.effort.ask} className="grid gap-2">
+            {([null, "test", "race"] as const).map((e) => (
+              <Button key={e ?? "none"} type="button" variant="outline" size="lg" className="h-12 justify-start" disabled={busy} onClick={() => void answerTest(e)}>
+                {t.effort.answers[e ?? "none"]}
+              </Button>
+            ))}
+          </div>
+        )}
+        {low && (
+          <div>
+            <p className="mb-2 text-xs font-medium text-muted-foreground">{t.checkin.reasonTitle}</p>
+            <div className="flex flex-wrap gap-2">
+              {POST_REASONS.map((r) => (
+                <Chip key={r} disabled={busy} pressed={!!checkin?.reasons.includes(r)} onClick={() => void toggleReason(r)}>
+                  {t.checkin.reasons[r]}
+                </Chip>
+              ))}
+              <Chip disabled={busy} pressed={checkin?.pain === true} onClick={() => void save({ pain: !checkin?.pain })}>
+                {t.postWorkout.pain}
+              </Chip>
+            </div>
+            {checkin?.pain && (
+              <div className="mt-3 rounded-2xl bg-surface-2 p-3">
+                <PainFields
+                  details={checkin.painDetails ?? {}}
+                  note={checkin.painNote}
+                  disabled={busy}
+                  onDetails={(d) => void save({ painDetails: { ...(checkin.painDetails ?? {}), ...d } })}
+                  onNote={(painNote) => void save({ painNote })}
+                />
+              </div>
+            )}
+          </div>
+        )}
+        {!needsFeeling && needsRpe && (
+          <div>
+            <div role="group" aria-label={t.checkin.rpeTitle} className="grid grid-cols-5 gap-2">
+              {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void save({ rpe: n }, t.checkin.rpeSaved)}
+                  className="min-h-12 rounded-xl bg-secondary text-lg font-semibold tabular text-secondary-foreground transition active:scale-95 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                  aria-label={`RPE ${n}`}
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-muted-foreground">{t.checkin.rpeHint}</p>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

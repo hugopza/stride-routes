@@ -2,6 +2,7 @@ import Link from "next/link";
 import { ChevronRight, Flag, LogIn, Map, Settings, Smartphone } from "lucide-react";
 import { t } from "@/i18n";
 import { isSupabaseConfigured } from "@/lib/config";
+import { LocalModeNote } from "@/components/stride/local-mode-note";
 import { LogoutButton } from "@/components/stride/logout-button";
 
 const LINKS = [
@@ -43,7 +44,7 @@ export default function MorePage() {
           <LogoutButton />
         </div>
       )}
-      {!isSupabaseConfigured && <p className="mt-4 text-sm text-muted-foreground">{t.app.demoExplain}</p>}
+      {!isSupabaseConfigured && <LocalModeNote />}
     </>
   );
 }

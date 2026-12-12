@@ -1,10 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTheme } from "next-themes";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { Download, Trash2 } from "lucide-react";
+import { Download, Trash2, Upload } from "lucide-react";
 import { t } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,12 +12,16 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { IntervalsCard } from "@/components/stride/intervals-card";
+import { StravaCard } from "@/components/stride/strava-card";
 import { PageTitle, WithData } from "@/components/stride/states";
 import { engineFor, useStride, type StrideData } from "@/components/stride/stride-provider";
 import { splitByConsent } from "@/lib/safety-consent";
 import { rebuildPlan } from "@/lib/engine";
+import { planWithSyncedDone } from "@/lib/sync/synced-activities";
+import { parseBundle } from "@/lib/import-bundle";
 import { clearPrivateCaches } from "@/lib/pwa/cache";
-import type { Availability, Preferences, Profile, Weekday } from "@/lib/types";
+import type { Availability, ExportBundle, Preferences, Profile, Weekday } from "@/lib/types";
 
 const selectCls = "h-11 w-full rounded-lg border border-input bg-background px-2 text-sm";
 
@@ -37,6 +41,10 @@ function Settings({ data }: { data: StrideData }) {
   const [availability, setAvailability] = useState<Availability>(data.availability);
   const [prefs, setPrefs] = useState<Preferences>(data.preferences);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [pendingImport, setPendingImport] = useState<ExportBundle | null>(null);
+  const [merging, setMerging] = useState(false);
+  const merge = repo.mergeAll != null;
+  const fileRef = useRef<HTMLInputElement>(null);
 
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault();
@@ -65,6 +73,40 @@ function Settings({ data }: { data: StrideData }) {
     toast.success(t.plan.applied);
   }
 
+  /** Rebuild from today (undoable) with what is now stored; the state on screen is older. */
+  async function replan(reason: string) {
+    const [prof, race, av, pr, activities, checkins, plan, history] = await Promise.all([
+      repo.getProfile(), repo.getRace(), repo.getAvailability(), repo.getPreferences(), repo.listActivities(), repo.listCheckins(), repo.getActivePlan(), repo.listPlanVersions(),
+    ]);
+    const engine = engineFor({ today: data.today, profile: prof, race, availability: av, preferences: pr, activities, checkins: splitByConsent(checkins, data.decisions).planCheckins });
+    const known = planWithSyncedDone(plan, activities, data.today);
+    await repo.savePlanVersion(rebuildPlan(engine, known, history, new Date().toISOString(), reason).next);
+    return { profile: prof, availability: av, preferences: pr };
+  }
+
+  async function afterSync(first: boolean) {
+    if (first) await replan("Historial importat incorporat al pla");
+    await reload();
+  }
+
+  async function confirmMerge() {
+    if (!pendingImport || !repo.mergeAll) return;
+    setMerging(true);
+    try {
+      const added = await repo.mergeAll(pendingImport);
+      const now = await replan("Dades de la còpia incorporades al pla");
+      setTheme(now.preferences.theme);
+      setPendingImport(null);
+      await reload();
+      toast.success(t.settings.merged(added.activities, added.checkins));
+      router.push("/");
+    } catch {
+      toast.error(t.app.error);
+    } finally {
+      setMerging(false);
+    }
+  }
+
   async function exportJson() {
     const bundle = await repo.exportAll();
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
@@ -74,6 +116,30 @@ function Settings({ data }: { data: StrideData }) {
     a.download = `stride-export-${data.today}.json`;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  async function pickImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // allow picking the same file again
+    if (!file) return;
+    const r = parseBundle(await file.text());
+    if (r.ok) setPendingImport(r.bundle);
+    else toast.error(t.settings.importInvalid(r.field));
+  }
+
+  async function confirmImport() {
+    if (!pendingImport || !repo.importAll) return;
+    try {
+      await repo.importAll(pendingImport);
+    } catch {
+      toast.error(t.app.error);
+      return;
+    }
+    setTheme(pendingImport.preferences.theme);
+    setPendingImport(null);
+    await reload();
+    toast.success(t.settings.imported);
+    router.push("/");
   }
 
   async function deleteLocal() {
@@ -182,15 +248,13 @@ function Settings({ data }: { data: StrideData }) {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader><CardTitle>{t.settings.strava}</CardTitle></CardHeader>
-        <CardContent className="space-y-3">
-          <p className="text-sm text-muted-foreground">{t.settings.stravaPending}</p>
-          <Button size="lg" variant="outline" className="h-11 w-full" disabled aria-disabled>
-            {t.settings.stravaConnect}
-          </Button>
-        </CardContent>
-      </Card>
+      {repo.mode === "supabase" && (
+        <>
+          <IntervalsCard onSynced={afterSync} />
+          {/* A second source rebuilds nothing when the history was already here. */}
+          <StravaCard onSynced={(first) => afterSync(first && !data.activities.some((a) => a.provenance === "intervals"))} version={data.lastSync} />
+        </>
+      )}
 
       <Card>
         <CardHeader><CardTitle>{t.settings.data}</CardTitle></CardHeader>
@@ -199,6 +263,15 @@ function Settings({ data }: { data: StrideData }) {
           <Button size="lg" variant="outline" className="h-11 w-full" onClick={() => void exportJson()}>
             <Download aria-hidden /> {t.settings.export}
           </Button>
+          {(repo.importAll || merge) && (
+            <>
+              <input ref={fileRef} type="file" accept="application/json,.json" className="hidden" aria-label={t.settings.import}
+                data-testid="import-file" onChange={(e) => void pickImport(e)} />
+              <Button size="lg" variant="outline" className="h-11 w-full" onClick={() => fileRef.current?.click()}>
+                <Upload aria-hidden /> {t.settings.import}
+              </Button>
+            </>
+          )}
           <Button size="lg" variant="destructive" className="h-11 w-full" onClick={() => setConfirmDelete(true)}>
             <Trash2 aria-hidden /> {t.settings.deleteLocal}
           </Button>
@@ -216,6 +289,21 @@ function Settings({ data }: { data: StrideData }) {
           <dd className="break-all">{data.plan?.id ?? "—"}</dd>
         </dl>
       </details>
+
+      <Dialog open={pendingImport != null} onOpenChange={(o) => !o && setPendingImport(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{merge ? t.settings.mergeTitle : t.settings.importTitle}</DialogTitle>
+            <DialogDescription>
+              {pendingImport && (merge ? t.settings.mergeBody : t.settings.importBody)(pendingImport.profile?.displayName ?? "—", pendingImport.activities.length)}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" size="lg" onClick={() => setPendingImport(null)}>{t.app.cancel}</Button>
+            <Button size="lg" disabled={merging} onClick={() => void (merge ? confirmMerge() : confirmImport())}>{merge ? t.settings.mergeConfirm : t.settings.importConfirm}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
         <DialogContent>

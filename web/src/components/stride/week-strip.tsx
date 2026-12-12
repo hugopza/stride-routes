@@ -6,6 +6,7 @@ import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type { StrideData } from "@/components/stride/stride-provider";
 import { TYPE_COLOR } from "@/components/stride/session";
+import { unplannedOn } from "@/lib/day-activity";
 import { addDays, formatShortDate, weekStart } from "@/lib/time";
 import type { PlanItem } from "@/lib/types";
 
@@ -95,6 +96,7 @@ export function WeekStrip({
           const done = dayItems.some((x) => x.status === "done");
           const missed = dayItems.some((x) => x.status === "missed");
           const blocked = main?.blockedBySafety === true;
+          const unplanned = unplannedOn(data.activities, items, d);
           const color = main ? TYPE_COLOR[main.type] : "var(--type-rest)";
           const state = blocked ? t.home.dayBlocked : done ? t.home.dayDone : missed ? t.home.dayMissed : "";
           const label = [
@@ -103,6 +105,7 @@ export function WeekStrip({
             main ? t.plan.type[main.type] : t.home.noSessionDay,
             dayItems.filter((x) => x !== main && x.type !== "rest").map((x) => t.plan.type[x.type]).join(", "),
             state,
+            unplanned.length ? t.actual.logged(unplanned.map((a) => t.actual.sport[a.sport].toLowerCase()).join(", ")) : "",
           ]
             .filter(Boolean)
             .join(", ");
@@ -125,8 +128,8 @@ export function WeekStrip({
               >
                 <span className={cn("text-[10px] font-semibold uppercase", isSelected ? "text-background/70" : "text-muted-foreground")}>{isToday ? t.plan.today : WD_LETTER[i]}</span>
                 <span className="num-display text-lg leading-none">{Number(d.slice(8, 10))}</span>
-                {/* One marker row, same height every day: type bar · done check · missed cross · safety shield; nothing on rest days */}
-                <span className="mt-1 flex h-3.5 items-center justify-center" aria-hidden>
+                {/* One marker row, same height every day: type bar · done check · missed cross · safety shield; dot = activity outside the plan (also on rest days) */}
+                <span className="mt-1 flex h-3.5 items-center justify-center gap-1" aria-hidden>
                   {blocked ? (
                     <ShieldAlert className={cn("size-3.5", isSelected ? "text-background" : "text-destructive")} />
                   ) : done ? (
@@ -136,6 +139,7 @@ export function WeekStrip({
                   ) : main && main.type !== "rest" ? (
                     <span className="h-1.5 w-5 rounded-full" style={{ background: color }} />
                   ) : null}
+                  {unplanned.length > 0 && <span className="size-2 rounded-full bg-current" data-testid={`strip-unplanned-${d}`} />}
                 </span>
               </button>
             </li>

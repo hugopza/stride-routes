@@ -24,6 +24,7 @@ import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type { PlanItem, PlanItemStatus, PlanVersion, SessionType } from "@/lib/types";
 import { formatDuration, formatKm, formatPace } from "@/lib/format";
+import { mainWorkBlock, workBlocks } from "@/lib/core-mapping";
 import type { SessionTag } from "@/lib/safety-consent";
 
 /* ------------------------------------------------------------------ */
@@ -183,12 +184,32 @@ export function paceRangeText(item: PlanItem): string | null {
   return `${formatPace(item.paceMinSecPerKm).replace(" /km", "")}–${formatPace(item.paceMaxSecPerKm)}`;
 }
 
-export function sessionTargets(item: PlanItem): string {
+/** "3×8 min" or "5 km": the work of a quality session, without warm-up, recovery and cool-down. */
+export function workText(core: CorePlanItem | null | undefined): string | null {
+  const b = mainWorkBlock(core);
+  if (!b) return null;
+  const work = b.workMin != null ? t.session.min(b.workMin) : b.workDistanceM != null ? (b.workDistanceM >= 1000 ? formatKm(b.workDistanceM) : `${Math.round(b.workDistanceM)} m`) : null;
+  return work && `${b.reps > 1 ? t.session.reps(b.reps) : ""}${work}`;
+}
+
+/** Stretch at goal pace inside a long run: "18 min a 4:13–4:19 /km". */
+export function longGoalText(core: CorePlanItem | null | undefined): string | null {
+  const b = core?.run?.type === "long" ? workBlocks(core)[0] : undefined;
+  if (!b?.paceSPerKm || b.workMin == null) return null;
+  return t.session.at(t.session.min(b.workMin), `${formatPace(b.paceSPerKm.min).replace(" /km", "")}–${formatPace(b.paceSPerKm.max)}`);
+}
+
+/** Distance and pace of a row. With the core item, a quality session shows its work: "8,8 km · 3×8 min a 4:17–4:33 /km". */
+export function sessionTargets(item: PlanItem, core?: CorePlanItem | null): string {
   const parts: string[] = [];
   if (item.targetDistanceM != null) parts.push(formatKm(item.targetDistanceM));
   if (item.targetDurationSec != null && (item.targetDistanceM == null || item.type === "gym")) parts.push(formatDuration(item.targetDurationSec));
   const pace = paceRangeText(item);
-  if (pace) parts.push(pace);
+  const work = workText(core);
+  if (pace) parts.push(work ? t.session.at(work, pace) : pace);
+  else if (work) parts.push(work);
+  const goalStretch = longGoalText(core);
+  if (goalStretch) parts.push(goalStretch);
   return parts.join(" · ");
 }
 
@@ -223,11 +244,12 @@ export interface Segment {
   detail: string | null;
 }
 
-const ZONE_LEVEL: Record<PaceZone, 1 | 2 | 3 | 4> = { easy: 1, steady: 2, hm: 3, threshold: 3, interval: 4, test: 4 };
+const ZONE_LEVEL: Record<PaceZone, 1 | 2 | 3 | 4> = { easy: 1, steady: 2, hm: 3, goal: 3, threshold: 3, interval: 4, test: 4 };
 const ZONE_COLOR: Record<PaceZone, string> = {
   easy: "var(--type-easy)",
   steady: "var(--type-gym)",
   hm: "var(--type-tempo)",
+  goal: "var(--type-tempo)",
   threshold: "var(--type-tempo)",
   interval: "var(--type-intervals)",
   test: "var(--type-race)",
