@@ -48,18 +48,24 @@ the browser; the publishable/anon key is safe because RLS protects all rows.
 | `ORS_BASE_URL` (optional) | Override ORS host |
 | `ROUTES_RATE_LIMIT_PER_MIN` / `ROUTES_DAILY_BUDGET` | In-memory guards (defaults 5/min per user, 150 generations/day per instance) |
 
-Never put the service-role key, Strava secrets or encryption keys in `NEXT_PUBLIC_*`.
+| `INTERVALS_API_KEY` (server-only) | Personal Intervals.icu API key (Settings → Developer Settings) |
+| `INTERVALS_STRIDE_USER_ID` (server-only) | The only Stride user id allowed to use that key. Missing or malformed → sync is off for everyone |
+
+Never put the Intervals.icu key, the service-role key, Strava secrets or encryption keys in `NEXT_PUBLIC_*`.
 
 ## Supabase
 
 Schema: `supabase/migrations/0001_init.sql` + `0002_core_integration.sql` (core plan
 versions, safety check-in fields, declared efforts, insufficient prediction snapshots) — profiles, races, availability,
 preferences, source_connections (encrypted-token placeholder columns, not
-readable/writable by client roles), activities (provenance `manual|strava|demo`,
+readable/writable by client roles), activities (provenance `manual|strava|intervals|demo`,
 unique `(user_id, provenance, external_id)` for dedupe), activity_laps,
 manual_checkins, gym_sessions, workouts, rule_versions, plan_versions, plan_items,
 activity_matches, fitness_snapshots, prediction_snapshots (immutable via trigger),
-change_log, routes, route_favorites, sync_jobs.
+change_log, routes, route_favorites, sync_jobs; `0005_intervals_sync.sql`
+(`intervals` provenance, activity_sync_state; independent of 0004);
+`0006_stopped_early.sql` (`activities.stopped_early`; without it
+the "stopped early" option stays hidden).
 
 Every private table has `user_id → auth.users on delete cascade`, timestamps,
 RLS with select/insert/update/delete policies `auth.uid() = user_id`, and
@@ -148,13 +154,57 @@ supabase/           migrations + RLS tests
 e2e/                Playwright mobile specs
 ```
 
+## Strava (optional)
+
+Needs a paid Strava subscription: since June 2026 Strava asks for one to create and keep an API
+application. Without it nothing here is needed, and Settings shows one line saying so.
+**It has never been run against the real Strava**, only against made-up answers: check the first
+connection carefully.
+
+1. With the subscription active, create an application at <https://www.strava.com/settings/api>.
+   "Authorization Callback Domain": the domain of the app, without `https://` (`localhost` is always accepted).
+2. Apply `supabase/migrations/0004_strava_connection.sql` (and `0007`, if it is not applied yet).
+3. Set on the server, never as `NEXT_PUBLIC_*`, and deploy again: `STRAVA_ENABLED=1`,
+   `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `SUPABASE_SERVICE_ROLE_KEY`, and `TOKEN_ENCRYPTION_KEY`
+   (32 random bytes: `openssl rand -base64 32`). Changing that key later means connecting again.
+4. In Configuració → Strava, press "Connect with Strava".
+
+Good to know:
+
+- It reads the last 12 weeks. A run that also comes from Intervals.icu counts once; the Intervals.icu
+  copy is the one shown and it holds the effort marks and check-ins (`src/lib/sync/twins.ts`).
+- Strava allows keeping its data for 7 days, so the app has to be opened at least once a week.
+  Strava runs are not stored offline or exported.
+- Disconnecting revokes the permission and deletes the Strava runs. If some run was only in Strava,
+  the plans and predictions made since connecting are deleted too, and the plan is made again.
+- Strava's rules on combining its data with other sources and on analysing it (API policy 5.4) may not
+  allow this use, even for one person. Read `docs/strava-compliance.md` before turning it on.
+
 ## Status / known gaps
 
 - Plans, adaptations ("no puc", "més suau", "moure"), missed/extra events, safety holds,
   predictions (immutable snapshots), load and data coverage come from `@stride/core`
-  0.2.0. Every preview is checked by core `validatePlan`. Core gaps and web workarounds:
+  0.3.3. Every preview is checked by core `validatePlan`. Core gaps and web workarounds:
   `docs/reviews/integration-notes.md`.
 - Route favourites (saving a route and its start) are not implemented yet.
-- Strava is disabled ("pendent de verificació de política").
+- Strava is an optional second source, off by default: see [Strava](#strava-optional). Tested with
+  synthetic data only, never against Strava.
+- Automatic activities come from Intervals.icu (Apple Watch → Intervals Companion → Intervals.icu):
+  `src/lib/intervals` + `/api/intervals/{status,sync}`. Single user: one server-side key bound to one
+  Stride account; opening the app to more people would require their OAuth flow. Each sync re-reads the
+  last year. Activities no longer returned are deleted, except when the answer is an error,
+  malformed or empty. Strava-sourced records are skipped and counted. Needs migration
+  `0005_intervals_sync.sql`.
+- Splits per km, climb and cadence: after each sync, at most 10 runs without splits are read
+  (per-second recording, never the position) and only what is computed from them is stored
+  (`src/lib/sync/run-details.ts`, `packages/core/src/splits.ts`). The history fills in over several
+  syncs. A failure there never affects the sync. Needs migration `0007_activity_splits.sql`; without
+  it the app hides the splits. They are display only.
+- Pain: each open pain gets one question a day on Avui until the runner says it is gone
+  (`src/lib/pain.ts`, rules in SAFE-001). Stored in `manual_checkins.pain_details`, no migration.
+- "Importar còpia JSON" replaces the local data in demo mode and only adds missing data in Supabase mode
+  (`src/lib/repo/merge-bundle.ts`).
+- `src/lib/sync` holds the source-independent rules: duplicates of manual
+  entries, imported sessions never marked missed, and the sync-on-open contract used by `StrideProvider`.
 - The Supabase repository is implemented but has not been exercised against a live project;
   `supabase/tests/rls.sql` has not been run in this environment (needs Docker + Supabase CLI).

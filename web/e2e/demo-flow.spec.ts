@@ -14,13 +14,13 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
     await page.goto("/rendiment");
     await expect(page.getByTestId("prediction-card")).toBeVisible();
     await page.goto("/pla");
-    await expect(page.getByRole("heading", { name: "Pla de 14 dies" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "El teu pla" })).toBeVisible();
     await expect(page.locator("[data-kind='run']").first()).toBeVisible();
     await expect(page.getByText(/Pla actualitzat/)).toBeVisible();
-    await expect(page.getByText(/core-0\.2\.0/)).toHaveCount(0);
+    await expect(page.getByText(/core-0\.3\.3/)).toHaveCount(0);
     await page.goto("/configuracio");
     await page.getByText("Informació tècnica").click();
-    await expect(page.getByTestId("tech-info")).toContainText(/core-0\.2\.0/);
+    await expect(page.getByTestId("tech-info")).toContainText(/core-0\.3\.3/);
   });
 
   test("home: tapping another day in the week strip shows that day's session", async ({ page }) => {
@@ -39,7 +39,7 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
 
   test("plan: 'no puc' shows a validated preview, applies and can be undone", async ({ page }) => {
     await page.goto("/pla");
-    await expect(page.getByRole("heading", { name: "Pla de 14 dies" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "El teu pla" })).toBeVisible();
     const run = page.locator("[data-kind='run']").first();
     const itemId = await run.getAttribute("data-item");
     expect(itemId).toBeTruthy();
@@ -50,7 +50,8 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
     await page.getByRole("button", { name: "Aplicar canvi" }).click();
     await expect(page.getByText("Pla actualitzat", { exact: true })).toBeVisible();
     await expect(page.locator(`[data-item='${itemId}']`)).toHaveCount(0);
-    await page.getByRole("button", { name: "Desfer" }).first().click();
+    await page.getByRole("button", { name: "Desfer" }).click(); // only in the notice, no fixed button
+    await expect(page.getByRole("button", { name: "Desfer" })).toHaveCount(0);
     await expect(page.getByText("Canvi desfet")).toBeVisible();
     await expect(page.locator(`[data-item='${itemId}']`)).toHaveCount(1);
   });
@@ -60,8 +61,8 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
     await page.getByTestId("view-month").click();
     await expect(page.getByTestId("month-view")).toBeVisible();
     const title = await page.getByTestId("month-title").textContent();
-    const firstPlanned = page.locator("[data-testid^='month-day-']:not([disabled])").first();
-    await firstPlanned.click();
+    // Past days without plan open a different sheet (what was logged); today always has a plan item.
+    await page.locator("[data-testid^='month-day-'][aria-current='date']").click();
     await expect(page.getByTestId("session-sheet")).toBeVisible();
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Mes següent" }).click();
