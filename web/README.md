@@ -190,7 +190,7 @@ Good to know:
 
 - Plans, adaptations ("no puc", "més suau", "moure"), missed/extra events, safety holds,
   predictions (immutable snapshots), load and data coverage come from `@stride/core`
-  0.3.3. Every preview is checked by core `validatePlan`. Core gaps and web workarounds:
+  0.5.0. Every preview is checked by core `validatePlan`. Core gaps and web workarounds:
   `docs/reviews/integration-notes.md`.
 - Route favourites are kept on the device until migration `0010_kept_routes.sql` is applied.
 - There is no data on traffic lights, crossings or the climb of the race, and the app says so.

@@ -21,10 +21,13 @@ async function reportedAgo(page: Page, days: number, painDetails: Record<string,
 
 test("a past pain without a level is closed with one tap and nothing is proposed any more", async ({ page }) => {
   await reportedAgo(page, 3, null);
-  await expect(page.getByTestId("safety-proposal")).toContainText("sense dir-ne el nivell");
+  // Running is paused at once (a protection, nothing to accept), and the notice says why.
+  await expect(page.getByTestId("protection-notice")).toContainText(/sense dir-ne el nivell/i);
+  await expect(page.getByTestId("safety-proposal")).toHaveCount(0);
   const card = page.getByTestId("pain-follow-up");
   await card.getByRole("button", { name: "Ja no en tinc" }).click();
   await expect(card).toHaveCount(0);
+  await expect(page.getByTestId("protection-notice")).toHaveCount(0);
   await expect(page.getByTestId("safety-proposal")).toHaveCount(0);
   await page.reload();
   await expect(page.getByTestId("checkin-card")).toBeVisible();
@@ -58,5 +61,33 @@ test("per km: collapsed, pace and heart rate first, the rest on demand", async (
   await table.getByRole("button", { name: "Més detall" }).click();
   await expect(table.getByRole("columnheader")).toHaveText(["Km", "Ritme", "Ppm", "Pujada", "Passos/min"]);
   // Nothing wider than the phone.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("a past discomfort: its level first, then out of the plan, and back again", async ({ page }) => {
+  await reportedAgo(page, 4, null);
+  await page.getByTestId("pain-follow-up").getByRole("button", { name: "Ja no en tinc" }).click();
+  await expect(page.getByTestId("pain-follow-up")).toHaveCount(0);
+  await page.goto("/activitats");
+  const box = page.getByTestId("pain-history");
+  await box.getByRole("button", { name: "Digues quin nivell tenia" }).click();
+  await box.getByRole("button", { name: "Dolor 2" }).click();
+  await box.getByRole("button", { name: "No la tinguis en compte per al pla" }).click();
+  await expect(box).toContainText("el pla no la té en compte");
+  await page.reload();
+  await expect(box).toContainText("el pla no la té en compte");
+  await box.getByRole("button", { name: "Torna-la a tenir en compte" }).click();
+  await expect(box.getByRole("button", { name: "No la tinguis en compte per al pla" })).toBeVisible();
+});
+
+test("heat symptoms: reported from the app, everything waits and the notice says what is missing", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: /Alguna cosa no va bé/ }).first().click();
+  await page.getByRole("button", { name: /M'he trobat malament per la calor/ }).click();
+  await page.keyboard.press("Escape");
+  const notice = page.getByTestId("protection-notice");
+  await expect(notice).toContainText("No tenir cap símptoma");
+  await expect(notice).toContainText("confirmar que la calor i la humitat");
+  await expect(page.getByRole("button", { name: "Mantén el pla" })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });

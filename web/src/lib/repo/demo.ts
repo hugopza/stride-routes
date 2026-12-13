@@ -24,6 +24,7 @@ import type {
 export const DEMO_KEY = `${STORAGE_PREFIX}demo:v1`;
 /** Bumped when the stored shape changes (2 = @stride/core plan versions and snapshots). */
 export const DEMO_SCHEMA = 2;
+const MAX_LOCAL_VERSIONS = 30;
 
 function uid(prefix: string) {
   const rand =
@@ -182,7 +183,8 @@ export class DemoRepository implements StrideRepository {
     };
     // Same core id twice (e.g. a retried save) must not duplicate history.
     if (db.planVersions.some((x) => x.id === v.id)) v.id = `${v.id}_${v.version}`;
-    this.write((d) => void d.planVersions.push(v));
+    // The device keeps some weeks of versions: a whole preparation would not fit.
+    this.write((d) => void (d.planVersions = [...d.planVersions, v].slice(-MAX_LOCAL_VERSIONS)));
     return clone(v);
   }
   private move(m: HistoryMove | null, mark: "undo" | "redo"): PlanVersion | null {

@@ -57,6 +57,10 @@ describe("automatic sync", () => {
     expect(seen.data?.engine.classified.some((a) => a.id === "s1")).toBe(true);
     const offline = JSON.stringify(withoutSynced(seen.data!));
     expect(offline).not.toContain("15250");
+    const strava = addDays(today, -1);
+    const own = seen.data!.activities.some((a) => a.provenance !== "strava" && a.startLocal.startsWith(strava));
+    expect(seen.data!.engine.load.runDates).toContain(strava);
+    expect(withoutSynced(seen.data!).engine.load.runDates.includes(strava)).toBe(own);
   });
 
   it("is throttled: not again right after, nor when the last sync is recent", async () => {

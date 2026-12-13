@@ -1,5 +1,5 @@
 /** Following a reported pain until the runner says it is gone (core SAFE-001). */
-import { DEFAULT_RULES, openPainEpisodes, type PainEpisode, type RecoveryStatus } from "@stride/core";
+import { DEFAULT_RULES, openPainEpisodes, pastPains, type PainEpisode, type PastPain, type RecoveryStatus } from "@stride/core";
 import { t } from "@/i18n";
 import { UNSPECIFIED_PAIN_LOCATION, toCoreCheckIns } from "./core-mapping";
 import type { NewCheckIn } from "./repo/types";
@@ -37,8 +37,8 @@ export interface PainQuestion extends PainEpisode {
 
 /**
  * What to ask today: one question per open site, never on the day of the report and at most once a
- * day. After `persistentDays` without an answer it stops asking, except while running is (or is
- * proposed to be) on hold because of that pain: then a quiet line stays, so nothing is on hold unseen.
+ * day. After `persistentDays` without an answer it stops asking, except while something waits for
+ * it (running, the race or the hard sessions): then a quiet line stays, so nothing is on hold unseen.
  */
 export function painQuestions(checkins: CheckIn[], activities: Activity[], today: ISODate, onHold: boolean): PainQuestion[] {
   const out: PainQuestion[] = [];
@@ -50,7 +50,7 @@ export function painQuestions(checkins: CheckIn[], activities: Activity[], today
     const reports = own.filter((c) => c.pain).sort((a, b) => a.date.localeCompare(b.date));
     const silent = diffDays(e.goneSince ?? e.lastDate, today);
     const quiet = silent > P.persistentDays;
-    if (quiet && !(e.stop && onHold)) continue;
+    if (quiet && !onHold) continue;
     const painful = new Set(checkins.filter((c) => c.pain && c.activityId).map((c) => c.activityId));
     out.push({
       ...e,
@@ -74,6 +74,25 @@ export function stillHurts(today: ISODate, note: string | null, trend: PainTrend
 /** Today's answer when it does not. `walking`: walks without pain or limp (the re-check). */
 export function painGone(today: ISODate, note: string | null, walking = false): NewCheckIn {
   return { ...base(today, note), painDetails: { gone: true, followUp: true }, ...(walking ? { walkingPainFree: true } : {}) };
+}
+
+/** Today's answer about a past discomfort: leave it out of the plan (`aside`) or count it again. */
+export const setPainAside = (today: ISODate, note: string | null, aside: boolean): NewCheckIn => ({ ...base(today, note), painDetails: { setAside: aside } });
+
+export interface PainRecord extends PastPain {
+  note: string | null;
+  /** Reports without a level, to be completed before it can be left out. */
+  withoutLevel: CheckIn[];
+}
+/** Every discomfort reported, the latest first, with what the runner may do about it. */
+export function painRecords(checkins: CheckIn[], today: ISODate): PainRecord[] {
+  return pastPains(toCoreCheckIns(checkins), today)
+    .map((p) => ({
+      ...p,
+      note: p.location === UNSPECIFIED_PAIN_LOCATION ? null : p.location,
+      withoutLevel: checkins.filter((c) => c.pain && sameSite(c.painNote, p.location) && c.date >= p.firstDate && c.date <= p.lastDate && c.painDetails?.severity == null),
+    }))
+    .sort((a, b) => b.lastDate.localeCompare(a.lastDate));
 }
 
 /** One sentence: why a pain proposal says what it says. null = not about pain. */

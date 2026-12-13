@@ -49,7 +49,7 @@ function asVersion(next: ReturnType<typeof createInitialPlan>["next"], version =
 
 describe("riegel / Race Center (web-only helpers)", () => {
   it("delegates Riegel to core", () => {
-    expect(Math.round(riegel(10000, 2700, HALF_MARATHON_M))).toBe(5957);
+    expect(Math.round(riegel(10000, 2700, HALF_MARATHON_M))).toBe(Math.round(2700 * Math.pow(HALF_MARATHON_M / 10000, 1.07))); // one exponent everywhere, 1.07 since 0.5.0
   });
   it.each(["even", "negative"] as const)("%s splits sum exactly to the goal", (s) => {
     const rows = splitTable(5399, HALF_MARATHON_M, s);
@@ -149,8 +149,19 @@ describe("safety hold flow", () => {
     const s = computeEngineState(inputs({ checkins: [ci(TODAY, { symptoms: ["chest_pain"] })] }));
     expect(s.recovery.hold).toMatchObject({ active: true, kind: "red_flag" });
     expect(s.recovery.advice.some((a) => a.text.includes("112"))).toBe(true);
-    const cleared = computeEngineState(inputs({ checkins: [ci(TODAY, { symptoms: ["chest_pain"] }), ci(TODAY, { medicalClearance: true })] }));
-    expect(cleared.recovery.hold.active).toBe(false);
+    const held = (first: Partial<CheckIn>, second: Partial<CheckIn>) =>
+      computeEngineState(inputs({ checkins: [ci(TODAY, { ...first, createdAt: `${TODAY}T08:00:00Z` }), ci(TODAY, { ...second, createdAt: `${TODAY}T10:00:00Z` })] })).recovery.hold.active;
+    expect(held({ symptoms: ["chest_pain"] }, { medicalClearance: true })).toBe(false);
+    // An earlier clearance says nothing about a symptom that came later the same day.
+    expect(held({ medicalClearance: true }, { symptoms: ["chest_pain"] })).toBe(true);
+  });
+
+  it("the return after a severe pain counts recorded runs, not answers", () => {
+    const d = (n: number) => addDays(TODAY, -n);
+    const run = (n: number) => ({ ...inputs().activities[0], id: `r${n}`, sport: "run" as const, startLocal: `${d(n)}T07:00`, distanceM: 3000, movingTimeSec: 1100 });
+    const checkins = [ci(d(9), { pain: true, painDetails: { severity: 6 } }), ci(d(7), { walkingPainFree: true }), ...[5, 3, 1].map((n) => ci(d(n), { painFreeRun: true }))];
+    expect(computeEngineState(inputs({ checkins, activities: [] })).recovery.maxRunMinutes).not.toBeNull();
+    expect(computeEngineState(inputs({ checkins, activities: [5, 3, 1].map(run) })).recovery.maxRunMinutes).toBeNull();
   });
 
   it("pain without a score suspends running (Tier S) until a pain-free walking re-check", () => {
@@ -158,7 +169,18 @@ describe("safety hold flow", () => {
     expect(s.recovery.runningSuspended).toBe(true);
     const v1 = asVersion(createInitialPlan(computeEngineState(inputs()), NOW).next);
     const up = refreshPlan(s, v1, [v1], "2027-01-13T12:00:00.000Z")!;
-    expect(up.next.items.filter((i) => i.date >= TODAY && i.kind === "run")).toEqual([]);
+    // Paused on their days, not deleted (0.5.0).
+    const runs = up.next.items.filter((i) => i.date >= TODAY && i.kind === "run");
+    expect(runs.length).toBeGreaterThan(0);
+    expect(runs.every((i) => i.blockedBySafety)).toBe(true);
+    // The level was missing and it was mild: two days later, once it is gone, the same sessions are back.
+    const v2 = asVersion(up.next, 2, v1.id);
+    const day2 = addDays(TODAY, 2);
+    const clean = computeEngineState(inputs({ today: day2, nowIso: `${day2}T08:00:00.000Z`, checkins: [ci(TODAY, { pain: true }), ci(day2, { painDetails: { gone: true } })] }));
+    expect(clean.safetyKey).toBe("ok");
+    const back = refreshPlan(clean, v2, [v1, v2], `${day2}T08:00:00.000Z`)!;
+    const ahead = (items: typeof up.next.items) => items.filter((i) => i.date >= day2 && i.date <= v1.core!.endDate && i.kind === "run").map((i) => [i.id, i.title, i.targetDistanceM, i.blockedBySafety]);
+    expect(ahead(back.next.items)).toEqual(ahead(v1.items));
   });
 
   it("heat symptoms: no exercise today", () => {
@@ -173,6 +195,21 @@ describe("plan refresh and user adaptations (core replan + validatePlan)", () =>
 
   it("an up-to-date plan is left untouched", () => {
     expect(refreshPlan(state, v1, [v1], NOW)).toBeNull();
+  });
+
+  it("moving to new rules keeps what was marked as done today, also without an activity and in a pause", () => {
+    const run = v1.core!.items.find((i) => i.kind === "run" && i.date >= TODAY)!;
+    const today = run.date;
+    const old = { ...v1, core: { ...v1.core!, engineVersion: "0.3.3" }, items: v1.items.map((i) => (i.date === today && i.type !== "rest" ? { ...i, status: "done" as const } : i)) };
+    const done = old.items.filter((i) => i.status === "done").map((i) => i.id);
+    for (const checkins of [[], [ci(today, { heat: true })]]) {
+      const s = computeEngineState(inputs({ today, nowIso: `${today}T18:00:00.000Z`, checkins }));
+      const up = refreshPlan(s, old, [old], `${today}T18:00:00.000Z`)!;
+      expect(up.next.reason).toBe("Pla refet amb les regles noves");
+      expect(up.next.items.filter((i) => i.status === "done").map((i) => i.id), `${checkins.length}`).toEqual(done);
+      expect(up.next.core.items.find((i) => i.id === run.id)).toEqual(old.core.items.find((i) => i.id === run.id));
+      expect(up.next.core.items.filter((i) => i.date === today && i.kind === "run")).toHaveLength(1);
+    }
   });
 
   it("rolls forward the next day and records missed sessions without compensating", () => {
@@ -212,6 +249,32 @@ describe("plan refresh and user adaptations (core replan + validatePlan)", () =>
       expect(after.distanceM!).toBeLessThan(hard.distanceM!);
     }
     expect(p.issues).toEqual([]);
+  });
+
+  it("the weekly total is added up again after 'més suau' and after moving", () => {
+    const hard = v1.core!.items.find((i) => i.kind === "run" && i.isHard && i.date >= TODAY)!;
+    const free = v1.core!.items.filter((i) => i.kind === "rest" && i.date > TODAY);
+    const actions = [{ type: "soften" as const, itemId: hard.id }, ...free.map((r) => ({ type: "move" as const, itemId: hard.id, toDate: r.date }))];
+    for (const action of actions) {
+      const core = previewAdaptation(state, v1, [v1], action, NOW)!.next.core;
+      for (const w of core.summary.weeks) {
+        const km = core.items.filter((i) => i.kind === "run" && i.date >= w.startDate && i.date <= w.endDate).reduce((s, i) => s + (i.distanceM ?? 0), 0);
+        expect(w.runDistanceM).toBeCloseTo(km, 5);
+      }
+    }
+  });
+
+  it("a planned test is made easy on the day a pain is reported, and only once", () => {
+    const src = v1.core!.items.find((i) => i.kind === "run" && i.isHard && i.date > TODAY)!;
+    const items = v1.core!.items.map((i) => (i.id === src.id ? { ...i, sessionType: "test" as const, title: "Test", run: { ...i.run!, type: "test" as const } } : i));
+    const v = { ...v1, core: { ...v1.core!, items } };
+    const sore = computeEngineState(inputs({ checkins: [ci(TODAY, { pain: true, painDetails: { severity: 2 } })] }));
+    const up = refreshPlan(sore, v, [v], NOW)!;
+    const after = up.next.core.items.find((i) => i.id === src.id)!;
+    expect(after.sessionType).toBe("easy");
+    expect(after.reasons.some((r) => r.key === "test_not_ready")).toBe(true);
+    const saved = asVersion({ ...up.next }, 2, v.id);
+    expect(refreshPlan(sore, saved, [v, saved], NOW)).toBeNull();
   });
 
   it("moving a hard session next to another hard one is blocked by the core validator", () => {

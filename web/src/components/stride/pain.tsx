@@ -6,11 +6,13 @@ import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { hasStopFlag, painGone, painQuestions, painSkipped, painWord, skipPain, stillHurts, type PainQuestion, type PainTrend } from "@/lib/pain";
+import { hasStopFlag, painGone, painQuestions, painRecords, painSkipped, painWord, setPainAside, skipPain, stillHurts, type PainQuestion, type PainRecord, type PainTrend } from "@/lib/pain";
 import { browserStore } from "@/lib/repo/storage";
 import { formatShortDate } from "@/lib/time";
 import type { PainDetails } from "@/lib/types";
-import { useStride, type StrideData } from "./stride-provider";
+import { rebuildPlan } from "@/lib/engine";
+import { splitByConsent } from "@/lib/safety-consent";
+import { engineFor, useStride, type StrideData } from "./stride-provider";
 
 const MORE_FLAGS = ["cannotBearWeight", "swelling", "numbness", "worsening"] as const;
 
@@ -153,7 +155,7 @@ function Question({ q, data, onSkip }: { q: PainQuestion; data: StrideData; onSk
   if (!opened) {
     return (
       <div className="flex items-center justify-between gap-3" data-testid="pain-quiet">
-        <p className="text-sm">{t.pain.quiet(formatShortDate(q.lastDate))}</p>
+        <p className="text-sm">{(q.stop ? t.pain.quiet : q.worsening ? t.pain.quietWorse : t.pain.quietMild)(formatShortDate(q.lastDate))}</p>
         <Button type="button" variant="outline" size="lg" className="h-11 shrink-0" onClick={() => setOpened(true)}>{t.pain.answer}</Button>
       </div>
     );
@@ -245,7 +247,7 @@ export function PainFollowUpCard() {
   const [skipped, setSkipped] = useState<string | null>(null);
   if (!data) return null;
   const { today, decisionScope: scope } = data;
-  const onHold = data.engine.recovery.runningSuspended || data.proposal?.cause === "pain";
+  const onHold = data.engine.recovery.runningSuspended || data.engine.recovery.qualityPaused || data.engine.recovery.intensityPaused;
   const questions = painQuestions(data.checkins, data.activities, today, onHold);
   const asking = skipped === today || painSkipped(browserStore(), scope, today) ? questions.filter((q) => q.quiet) : questions;
   if (asking.length === 0) return null;
@@ -262,6 +264,71 @@ export function PainFollowUpCard() {
           }}
         />
       ))}
+    </section>
+  );
+}
+
+/**
+ * The discomforts reported so far. One that has passed can be left out of the plan, and counted
+ * again: the report stays. What may be left out is decided by the core (`pastPains`).
+ */
+export function PainHistory() {
+  const { data, repo, reload } = useStride();
+  const [asking, setAsking] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  if (!data) return null;
+  const records = painRecords(data.checkins, data.today);
+  if (records.length === 0) return null;
+  const T = t.pain.history;
+
+  async function save(fn: () => Promise<unknown>, message: string) {
+    setBusy(true);
+    try {
+      await fn();
+      await reload();
+      toast.success(message);
+    } catch {
+      toast.error(t.checkin.saveError);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const mark = (r: PainRecord, aside: boolean) =>
+    save(async () => {
+      const c = await repo.addCheckin(setPainAside(data.today, r.note, aside));
+      if (!data.plan) return;
+      const state = engineFor({ ...data, checkins: splitByConsent([...data.checkins, c], data.decisions).planCheckins });
+      await repo.savePlanVersion(rebuildPlan(state, data.plan, data.history, new Date().toISOString(), aside ? T.reasonAside : T.reasonBack).next);
+    }, aside ? T.asideSaved : T.backSaved);
+
+  return (
+    <section aria-label={T.title} className="surface space-y-3 rounded-2xl p-3.5" data-testid="pain-history">
+      <div>
+        <h2 className="text-base font-bold tracking-tight">{T.title}</h2>
+        <p className="text-xs text-muted-foreground">{T.help}</p>
+      </div>
+      <ul className="divide-y divide-border [&>*+*]:mt-3 [&>*+*]:pt-3">
+        {records.map((r) => (
+          <li key={r.location} className="space-y-2">
+            <p className="text-sm font-semibold">
+              {r.note ?? T.unspecified}
+              <span className="block text-xs font-normal text-muted-foreground">{`${formatShortDate(r.lastDate)} · ${T.state[r.state]}`}</span>
+            </p>
+            {r.state === "can" && <Button type="button" variant="outline" size="lg" className="h-auto min-h-12 w-full whitespace-normal" disabled={busy} onClick={() => void mark(r, true)}>{T.aside}</Button>}
+            {r.state === "aside" && <Button type="button" variant="outline" size="lg" className="h-12 w-full" disabled={busy} onClick={() => void mark(r, false)}>{T.back}</Button>}
+            {r.state === "level" && (asking === r.location ? (
+              <>
+                <p className="text-sm">{t.pain.whatLevel}</p>
+                <PainLevel value={null} disabled={busy} onChange={(severity) => void save(async () => {
+                  for (const c of r.withoutLevel) await repo.updateCheckin(c.id, { painDetails: { ...(c.painDetails ?? {}), severity } });
+                }, t.app.saved)} />
+              </>
+            ) : (
+              <Button type="button" variant="outline" size="lg" className="h-12 w-full" onClick={() => setAsking(r.location)}>{T.giveLevel}</Button>
+            ))}
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }

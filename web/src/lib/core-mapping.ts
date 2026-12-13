@@ -126,7 +126,7 @@ export interface ClassifiedResult {
 export function classifyWebActivities(
   activities: Activity[],
   checkins: CheckIn[],
-  opts: { asOf: ISODate; timezone?: string; nowIso?: string; rules?: RulesConfig },
+  opts: { asOf: ISODate; timezone?: string; nowIso?: string; rules?: RulesConfig; targetDistanceM?: number | null },
 ): ClassifiedResult {
   const rules = opts.rules ?? DEFAULT_RULES;
   const tz = opts.timezone ?? DEFAULT_TZ;
@@ -134,10 +134,12 @@ export function classifyWebActivities(
   const raws = activities.map((a) => toRawActivity(a, tz, post.get(a.id) ?? null));
   const { kept, duplicates } = dedupeActivities(normalizeActivities(raws, rules, opts.nowIso));
   const first = classifyActivities(kept, { asOf: opts.asOf }, rules);
-  const prelim = deriveFitnessProfile(first, opts.asOf, rules);
+  // Both passes use the race distance: paces and prediction come from the same estimate.
+  const aim = { targetDistanceM: opts.targetDistanceM ?? null };
+  const prelim = deriveFitnessProfile(first, opts.asOf, rules, aim);
   const second = classifyActivities(kept, { asOf: opts.asOf, thresholdPaceSPerKm: prelim.thresholdPaceSPerKm }, rules);
   const classified = markFatiguedEfforts(second, rules);
-  return { classified, fitness: deriveFitnessProfile(classified, opts.asOf, rules), duplicates };
+  return { classified, fitness: deriveFitnessProfile(classified, opts.asOf, rules, aim), duplicates };
 }
 
 /* ------------------------------------------------------------------ */
@@ -157,12 +159,15 @@ export function hasWellnessData(c: CheckIn): boolean {
     c.medicalClearance === true ||
     c.walkingPainFree === true ||
     c.painFreeRun === true ||
-    c.painDetails?.gone === true
+    c.painDetails?.gone === true ||
+    c.painDetails?.heatReturn != null ||
+    c.painDetails?.setAside != null
   );
 }
 
 export function toCoreCheckIn(c: CheckIn): CoreCheckIn {
   const out: CoreCheckIn = { date: c.date };
+  if (!Number.isNaN(Date.parse(c.createdAt))) out.at = c.createdAt;
   if (c.feeling != null) out.mood = c.feeling;
   if (c.reasons.includes("tired")) out.fatigue = REPORTED_FATIGUE_SCORE;
   if (c.reasons.includes("legs")) out.legFatigue = REPORTED_FATIGUE_SCORE;
@@ -182,6 +187,8 @@ export function toCoreCheckIn(c: CheckIn): CoreCheckIn {
   if (c.symptoms?.length) out.symptoms = [...c.symptoms];
   if (c.illness?.length) out.illnessSymptoms = [...c.illness];
   if (c.heat) out.heatSymptoms = true;
+  if (c.painDetails?.setAside != null) out.painSetAside = { location: c.painNote?.trim() || UNSPECIFIED_PAIN_LOCATION, ignored: c.painDetails.setAside };
+  if (c.painDetails?.heatReturn) out.heatReturn = { ...c.painDetails.heatReturn };
   if (c.symptomFree) out.symptomFree = true;
   if (c.medicalClearance) out.medicalClearance = true;
   if (c.walkingPainFree) out.walkingPainFree = true;

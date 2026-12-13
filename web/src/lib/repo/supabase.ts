@@ -131,6 +131,11 @@ function toPrediction(r: Row): PredictionSnapshot {
   };
 }
 
+/** Plan versions whose sessions are read together: about 45 sessions each at most. */
+const VERSIONS_PER_READ = 20;
+/** The most rows one answer holds. */
+const ROWS_PER_READ = 1000;
+
 /**
  * Supabase-backed repository. All queries run with the user's session and are
  * isolated by RLS. The last active plan is cached on-device (private cache,
@@ -335,9 +340,14 @@ export class SupabaseRepository implements StrideRepository {
     this.check(await this.sb.from("activities").update(row).eq("id", id));
   }
 
+  /** All of them: an alarm symptom or a pain without its answer still counts, however old it is. Oldest first, so one written meanwhile does not move the pages. */
   async listCheckins(): Promise<CheckIn[]> {
-    const rows = this.check(await this.sb.from("manual_checkins").select("*").order("date", { ascending: false }).limit(200)) as Row[];
-    return rows.map(toCheckin);
+    const rows: Row[] = [];
+    for (let page: Row[] | null = null; page === null || page.length === ROWS_PER_READ; ) {
+      page = this.check(await this.sb.from("manual_checkins").select("*").order("date").order("id").range(rows.length, rows.length + ROWS_PER_READ - 1)) as Row[];
+      rows.push(...page);
+    }
+    return rows.reverse().map(toCheckin);
   }
   async addCheckin(c: NewCheckIn): Promise<CheckIn> {
     const user_id = await this.uid();
@@ -375,9 +385,10 @@ export class SupabaseRepository implements StrideRepository {
 
   private async versionsWithItems(rows: Row[]): Promise<PlanVersion[]> {
     if (!rows.length) return [];
-    const items = this.check(
-      await this.sb.from("plan_items").select("*").in("plan_version_id", rows.map((r) => r.id as string)).order("date"),
-    ) as Row[];
+    // In groups: one answer holds 1000 rows at most, and a whole preparation has more sessions than that.
+    const ids = rows.map((r) => r.id as string);
+    const groups = Array.from({ length: Math.ceil(ids.length / VERSIONS_PER_READ) }, (_, k) => ids.slice(k * VERSIONS_PER_READ, (k + 1) * VERSIONS_PER_READ));
+    const items = (await Promise.all(groups.map(async (g) => this.check(await this.sb.from("plan_items").select("*").in("plan_version_id", g).order("date")) as Row[]))).flat();
     return rows.map((r) => ({
       id: String(r.id),
       version: Number(r.version),

@@ -17,8 +17,10 @@ import type {
   Race,
 } from "@/lib/types";
 import { dateInTz, DEFAULT_TZ } from "@/lib/time";
-import { computeEngineState, lastChange, rebuildPlan, refreshPlan, snapshotIfChanged, type EngineState, type PlanUpdate } from "@/lib/engine";
-import type { RecoveryStatus } from "@stride/core";
+import { computeEngineState, lastChange, rebuildPlan, refreshPlan, safetyKeyOf, snapshotIfChanged, type EngineState, type PlanUpdate } from "@/lib/engine";
+import { computeLoad, evaluateRecovery, type RecoveryStatus, withoutPainSetAside } from "@stride/core";
+import { toCoreCheckIns } from "@/lib/core-mapping";
+import { applyProtection } from "@/lib/protection";
 import { causeOf, proposalKey, readDecisions, splitByConsent, type SafetyCause, type SafetyDecision } from "@/lib/safety-consent";
 import { withActualStatus } from "@/lib/day-activity";
 import { SYNCED_IN_ENGINE, engineActivities, isSynced, planWithSyncedDone } from "@/lib/sync/synced-activities";
@@ -44,14 +46,14 @@ export interface StrideData {
   predictions: PredictionSnapshot[];
   /**
    * @stride/core state for the plan the user agreed to: classification, load,
-   * recovery (safety), fitness, prediction. Safety reports still awaiting a
-   * decision, or that the user chose not to act on, are not applied here
-   * (red flags always are).
+   * recovery (safety), fitness, prediction. Sporting advice still awaiting a
+   * decision, or that the user chose not to follow, is not applied here;
+   * protections (pain, illness, heat, alarm symptoms) always are.
    */
   engine: EngineState;
   /** Recovery status from ALL reported check-ins (used for discreet warnings). */
   reportedRecovery: RecoveryStatus;
-  /** Pending safety proposal (pain / illness / heat / low feeling), awaiting accept / keep. */
+  /** Pending advice (low feeling, tiredness, a plain cold), awaiting accept / keep. */
   proposal: SafetyProposal | null;
   /** The user's stored safety decisions (accept / keep / red-flag acknowledgement). */
   decisions: SafetyDecision[];
@@ -103,19 +105,46 @@ export function engineFor(d: Pick<StrideData, "today" | "profile" | "race" | "av
   });
 }
 
-/** Offline copy without Strava activities: their retention limit cannot be enforced on a device that stays offline. */
+/** Offline copy without the earlier plans and without Strava activities: their retention limit cannot be enforced on a device that stays offline. */
 export function withoutSynced(d: StrideData): StrideData {
   const own = <T,>(list: T[], source: (x: T) => string) => list.filter((x) => source(x) !== "strava");
   const { engine } = d;
+  const mine = own(engine.classified, (a) => a.source);
+  const ownDates = new Set(mine.map((a) => a.localDate));
+  const { runByDate, runStarts } = computeLoad(mine, engine.today);
+  const load = { ...engine.load, runDates: engine.load.runDates.filter((x) => ownDates.has(x)), runByDate, runStarts };
   return {
     ...d,
     activities: own(d.activities, (a) => a.provenance),
+    // Nothing can be changed without connection, and weeks of versions do not fit on the device.
+    history: [],
     engine: {
       ...engine,
-      classified: own(engine.classified, (a) => a.source),
-      predictionInput: engine.predictionInput && { ...engine.predictionInput, efforts: own(engine.predictionInput.efforts, (a) => a.source) },
+      classified: mine,
+      load,
+      predictionInput: engine.predictionInput && { ...engine.predictionInput, load, efforts: own(engine.predictionInput.efforts, (a) => a.source) },
       inputs: { ...engine.inputs, activities: own(engine.inputs.activities, (a) => a.provenance) },
     },
+  };
+}
+
+/**
+ * A copy read without connection: the protections are worked out again for today from its own
+ * check-ins. It may be days old, or written by a version of the app that let them be set aside.
+ */
+export function protectedCopy(d: StrideData, today: ISODate): StrideData {
+  const checkIns = withoutPainSetAside(toCoreCheckIns(splitByConsent(d.checkins, d.decisions ?? []).planCheckins), today);
+  // Copies made before 0.4.0 and 0.5.0 have fewer fields.
+  const old = d.engine.load;
+  const load = { ...old, runDates: old.runDates ?? [], runByDate: old.runByDate ?? {}, bestWeeklyRunDistanceM: old.bestWeeklyRunDistanceM ?? old.peakWeeklyRunDistanceM };
+  const recovery = evaluateRecovery(checkIns, today, undefined, { runDates: load.runDates, runStarts: load.runStarts });
+  return {
+    ...d,
+    today,
+    engine: { ...d.engine, load, checkIns, recovery, safetyKey: safetyKeyOf(recovery) },
+    plan: applyProtection(d.plan, recovery, today),
+    // Nothing can be answered from a copy.
+    proposal: null,
   };
 }
 
@@ -133,7 +162,8 @@ interface LoadOptions {
   firstImport?: boolean;
 }
 
-async function load(repo: StrideRepository, scope: string, { historyStale = false, firstImport = false }: LoadOptions = {}): Promise<StrideData> {
+/** Everything a screen needs, with the plan brought up to date. Exported for the season test, which lives day by day through it. */
+export async function load(repo: StrideRepository, scope: string, { historyStale = false, firstImport = false }: LoadOptions = {}): Promise<StrideData> {
   const [profile, race, availability, preferences, activities, checkins, predictions] = await Promise.all([
     repo.getProfile(),
     repo.getRace(),
@@ -150,7 +180,7 @@ async function load(repo: StrideRepository, scope: string, { historyStale = fals
   const decisions = readDecisions(browserStore(), scope);
   const redFlag = full.recovery.hold.active && full.recovery.hold.kind === "red_flag";
 
-  // User consent over automatic safety changes (except red flags, applied as before).
+  // The user decides about sporting advice; protections are in both and wait for nobody.
   let engine = full;
   let proposalEngine: EngineState | null = null;
   const split = splitByConsent(checkins, decisions);
@@ -204,6 +234,9 @@ async function load(repo: StrideRepository, scope: string, { historyStale = fals
     preds = [...predictions, snap];
   }
 
+  // Whatever the stored version says, what a protection covers is shown paused.
+  const shown = applyProtection(withActualStatus(plan, activities, today), engine.recovery, today);
+
   const diff = plan?.source === "auto" && plan.createdAt.slice(0, 10) === nowIso.slice(0, 10) ? lastChange(plan, history, today) : null;
   return {
     today,
@@ -213,7 +246,7 @@ async function load(repo: StrideRepository, scope: string, { historyStale = fals
     preferences,
     activities,
     checkins,
-    plan: withActualStatus(plan, activities, today),
+    plan: shown,
     history,
     autoChange: plan && diff && diff.changes.length > 0 ? { reason: plan.reason, diff } : null,
     predictions: preds,
@@ -300,7 +333,7 @@ export function StrideProvider({ children, repository, activitySync }: { childre
         if (raw) {
           try {
             const cached = JSON.parse(raw) as StrideData;
-            setData({ ...cached, today: currentDate(cached.profile?.timezone), fromCache: true });
+            setData({ ...protectedCopy(cached, currentDate(cached.profile?.timezone)), fromCache: true });
             setStatus("ready");
             return;
           } catch {

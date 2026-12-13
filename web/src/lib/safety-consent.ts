@@ -1,16 +1,18 @@
 /**
- * Safety consent (product decision, see docs/reviews/integration-notes.md):
- * a pain / illness / heat / low-feeling report produces a PROPOSAL; the user
- * accepts it or keeps the plan. Red-flag symptoms are the exception: the core
- * hold is applied automatically and only an attested medical clearance lifts it.
+ * Consent over sporting advice (owner decision, 2026-12-13; replaces the one in
+ * docs/reviews/integration-notes.md): "Mantén el pla" may set aside advice, never a protection.
  *
- * "Keep the plan" is implemented by building the plan from check-ins whose
- * safety content the user declined to act on (that content is stripped for
- * planning only; the check-ins themselves are stored unchanged).
+ * Advice, asked about and can be kept: a low feeling (1-2 of 5), "tired", "heavy legs", and a
+ * plain head cold without fever. Protections, applied at once and with no "keep" button: any pain,
+ * systemic illness, heat symptoms and alarm symptoms (SAFE-001, SAFE-008, SAFE-009). Each of those
+ * ends on its own criteria (see protection.ts); an alarm symptom, only with a later medical clearance.
+ *
+ * "Keep the plan" is implemented by building the plan from check-ins without the advice the user
+ * declined. The check-ins themselves are stored unchanged. Decisions stored by earlier versions
+ * of the app are read the same way: an old "kept" about a pain lifts nothing.
  */
 import type { PlanChange } from "@stride/core";
-import { ACUTE_PAIN, sameSite } from "./pain";
-import type { CheckIn, ISODate, PainDetails } from "./types";
+import type { CheckIn, ISODate } from "./types";
 import { STORAGE_PREFIX, type KeyValueStore } from "./repo/storage";
 
 export type SafetyCause = "pain" | "illness" | "heat" | "fatigue" | "red_flag";
@@ -52,18 +54,21 @@ export function safetyFingerprint(c: CheckIn): string | null {
   return has ? `${c.id}:${JSON.stringify(s)}` : null;
 }
 
-/** Copy of a check-in without its safety content (planning only). Mood ≥ 3 is kept. */
-export function stripSafety(c: CheckIn): CheckIn {
+/** Symptoms beyond a plain cold: rest until they are gone (SAFE-008). */
+const systemicIllness = (c: CheckIn) => !!c.illness?.some((x) => x !== "head_cold");
+
+/** What the runner may set aside. */
+export function hasAdvice(c: CheckIn): boolean {
+  return (c.feeling != null && c.feeling <= 2) || c.reasons.length > 0 || (!!c.illness?.length && !systemicIllness(c));
+}
+
+/** Copy of a check-in without the advice in it (planning only). Protections and a mood of 3 or more stay. */
+export function stripAdvice(c: CheckIn): CheckIn {
   return {
     ...c,
     feeling: c.feeling != null && c.feeling <= 2 ? null : c.feeling,
     reasons: [],
-    pain: false,
-    painNote: null,
-    painDetails: null,
-    symptoms: [],
-    illness: [],
-    heat: false,
+    illness: systemicIllness(c) ? c.illness : [],
   };
 }
 
@@ -71,66 +76,37 @@ export function hasRedFlag(c: CheckIn): boolean {
   return !!c.symptoms?.length;
 }
 
-/** Most serious cause among the given check-ins. */
+/** What a proposal is about: the advice in these check-ins. */
 export function causeOf(checkins: CheckIn[]): SafetyCause {
-  if (checkins.some(hasRedFlag)) return "red_flag";
-  if (checkins.some((c) => c.illness?.length)) return "illness";
-  if (checkins.some((c) => c.heat)) return "heat";
-  if (checkins.some((c) => c.pain)) return "pain";
-  return "fatigue";
+  return checkins.some((c) => c.illness?.length && !systemicIllness(c)) ? "illness" : "fatigue";
 }
 
 export interface ConsentSplit {
-  /** Check-ins for the plan the user agreed to (pending and kept content stripped). */
+  /** Check-ins for the plan in force: every protection, and the advice the user accepted. */
   planCheckins: CheckIn[];
-  /** Check-ins for the proposal (only kept content stripped). */
+  /** The same plus the advice still waiting for an answer. */
   proposalCheckins: CheckIn[];
-  /** Check-ins with safety content not answered yet. */
+  /** Check-ins with advice not answered yet. */
   pending: CheckIn[];
   pendingFingerprints: string[];
 }
 
-/**
- * The daily answer about a pain that is not worse than the one already decided about follows that
- * decision: "the same as yesterday" is not a new proposal every day. Anything worse asks again.
- */
-function followsDecision(c: CheckIn, earlier: CheckIn): boolean {
-  const [d, e] = [c.painDetails, earlier.painDetails ?? {}];
-  if (!c.pain || !d?.followUp || !sameSite(c.painNote, earlier.painNote) || d.worsening) return false;
-  if (c.feeling != null || c.reasons.length || c.illness?.length || c.heat) return false;
-  const level = (x: PainDetails) => x.severity ?? ACUTE_PAIN;
-  return level(d) <= level(e) && STOP_FLAGS.every((f) => !d[f] || e[f] === true);
-}
-const STOP_FLAGS = ["altersGait", "cannotBearWeight", "swelling", "numbness"] as const;
-
 export function splitByConsent(checkins: CheckIn[], decisions: SafetyDecision[]): ConsentSplit {
-  const accepted = new Set(decisions.filter((d) => d.decision === "accepted").flatMap((d) => d.fingerprints));
-  const kept = new Set(decisions.filter((d) => d.decision === "kept").flatMap((d) => d.fingerprints));
-  const decided: { c: CheckIn; kept: boolean }[] = [];
-  const pending: CheckIn[] = [];
-  const pendingFingerprints: string[] = [];
-  const planCheckins: CheckIn[] = [];
-  const proposalCheckins: CheckIn[] = [];
-  // Oldest first: a daily answer can follow what was decided about the pain it belongs to.
+  const of = (decision: SafetyDecision["decision"]) => new Set(decisions.filter((d) => d.decision === decision).flatMap((d) => d.fingerprints));
+  const [accepted, kept] = [of("accepted"), of("kept")];
+  const out: ConsentSplit = { planCheckins: [], proposalCheckins: [], pending: [], pendingFingerprints: [] };
   for (const c of [...checkins].sort((a, b) => a.date.localeCompare(b.date))) {
     const fp = safetyFingerprint(c);
-    const before = fp && !accepted.has(fp) && !kept.has(fp) ? decided.findLast((d) => followsDecision(c, d.c)) : undefined;
-    if (c.pain && fp && (before || accepted.has(fp) || kept.has(fp))) decided.push({ c, kept: before?.kept ?? kept.has(fp) });
-    // Red flags keep the core hold semantics: always applied, never "kept".
-    if (!fp || accepted.has(fp) || hasRedFlag(c) || before?.kept === false) {
-      planCheckins.push(c);
-      proposalCheckins.push(c);
-    } else if (kept.has(fp) || before) {
-      planCheckins.push(stripSafety(c));
-      proposalCheckins.push(stripSafety(c));
-    } else {
-      pending.push(c);
-      pendingFingerprints.push(fp);
-      planCheckins.push(stripSafety(c));
-      proposalCheckins.push(c);
+    const asked = fp !== null && hasAdvice(c) && !accepted.has(fp);
+    const answered = asked && kept.has(fp);
+    out.planCheckins.push(asked ? stripAdvice(c) : c);
+    out.proposalCheckins.push(answered ? stripAdvice(c) : c);
+    if (asked && !answered) {
+      out.pending.push(c);
+      out.pendingFingerprints.push(fp);
     }
   }
-  return { planCheckins, proposalCheckins, pending, pendingFingerprints };
+  return out;
 }
 
 export function proposalKey(fingerprints: string[]): string {
@@ -177,11 +153,23 @@ const CAUSE_WORD: Record<SafetyCause, string> = {
   red_flag: "seguretat",
 };
 
+/** The answered report (see `safetyFingerprint`) had a protection in it. */
+function protects(fingerprint: string): boolean {
+  try {
+    const s = JSON.parse(fingerprint.slice(fingerprint.indexOf(":{") + 1)) as ReturnType<typeof safetyContent>;
+    return s.p != null || s.s != null || s.h || !!s.i?.some((x) => x !== "head_cold");
+  } catch {
+    return false;
+  }
+}
+
 /** Small tags for a day / session derived from the user's decisions. */
 export function tagsFor(decisions: SafetyDecision[], date: ISODate, itemId?: string): SessionTag[] {
   const out: SessionTag[] = [];
   const seen = new Set<string>();
   for (const d of decisions) {
+    // Kept by an earlier version of the app in spite of a protection: it does not hold any more.
+    if (d.decision === "kept" && d.fingerprints.some(protects)) continue;
     for (const c of d.changes) {
       if (c.date !== date || (itemId && c.itemId !== itemId && c.type !== "removed")) continue;
       let text: string;

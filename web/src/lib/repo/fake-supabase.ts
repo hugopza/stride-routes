@@ -11,6 +11,8 @@ export interface FakeQuery {
   onConflict: string[];
   ignoreDuplicates: boolean;
   limit: number;
+  from?: number;
+  order?: { column: string; ascending: boolean };
 }
 export type Execute = (q: FakeQuery) => Promise<Row[]>;
 
@@ -34,7 +36,9 @@ export function fakeSupabase(execute: Execute): SupabaseClient {
       select: (c: string) => ((q.columns = c), b),
       insert: write("insert"), upsert: write("upsert"), update: write("update"), delete: write("delete"),
       eq: filter("eq"), gte: filter("gte"), lte: filter("lte"), in: filter("in"),
+      order: (c: string, o?: { ascending?: boolean }) => ((q.order ??= { column: c, ascending: o?.ascending !== false }), b),
       limit: (n: number) => ((q.limit = n), b),
+      range: (a: number, z: number) => (Object.assign(q, { from: a, limit: z - a + 1 }), b),
       maybeSingle: () => run(true),
       then: (ok: (v: unknown) => unknown, ko: (e: unknown) => unknown) => run(false).then(ok, ko),
     };
@@ -51,7 +55,13 @@ export function memoryDb(tables: Record<string, Row[]> = {}) {
     const rows = (tables[q.table] ??= []);
     const hit = (r: Row) =>
       q.filters.every((f) => (f.op === "eq" ? r[f.column] === f.value : f.op === "gte" ? String(r[f.column]) >= String(f.value) : f.op === "lte" ? r[f.column] != null && String(r[f.column]) <= String(f.value) : (f.value as unknown[]).includes(r[f.column])));
-    if (q.op === "select") return rows.filter(hit).slice(0, q.limit).map((r) => ({ ...r }));
+    if (q.op === "select") {
+      const { column, ascending } = q.order ?? { column: "", ascending: true };
+      const found = rows.filter(hit);
+      if (column) found.sort((a, b) => (ascending ? 1 : -1) * String(a[column]).localeCompare(String(b[column]), "en", { numeric: true }));
+      // The hosted API never returns more than 1000 rows, and says nothing about it.
+      return found.slice(q.from ?? 0, (q.from ?? 0) + Math.min(q.limit, 1000)).map((r) => ({ ...r }));
+    }
     log.push(`${q.op} ${q.table}`);
     if (q.op === "update") return rows.filter(hit).map((r) => Object.assign(r, q.values[0]));
     if (q.op === "delete") {

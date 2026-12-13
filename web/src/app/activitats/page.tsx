@@ -14,6 +14,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { BottomSheet, SheetFooter, SheetTitle } from "@/components/stride/bottom-sheet";
 import { EffortButton } from "@/components/stride/effort-sheet";
+import { PainHistory } from "@/components/stride/pain";
 import { RunDetailView } from "@/components/stride/run-detail";
 import { TypeIcon, toneStyle } from "@/components/stride/session";
 import { weeklyVolume } from "@/lib/engine";
@@ -327,7 +328,12 @@ export default function ActivitiesPage() {
       >
         {t.activities.title}
       </PageTitle>
-      <WithData>{(data) => <ActivityList data={data} />}</WithData>
+      <WithData>{(data) => (
+        <div className="space-y-4">
+          <ActivityList data={data} />
+          <PainHistory />
+        </div>
+      )}</WithData>
       <BottomSheet open={open} onOpenChange={setOpen}>
         <div className="space-y-4 pt-2">
           <SheetTitle>{t.activities.formTitle}</SheetTitle>

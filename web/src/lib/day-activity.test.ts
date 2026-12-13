@@ -39,6 +39,11 @@ describe("withActualStatus", () => {
     expect(out.items.map((i) => i.status)).toEqual(["done", "planned", "planned", "skipped", "planned"]);
     expect(plan.items[0].status).toBe("planned");
   });
+  it("a race that was run shows as done even when a pain reported afterwards suspends running", () => {
+    const plan = { items: [item("race", "2027-01-12", "race", { blockedBySafety: true })] } as PlanVersion;
+    expect(withActualStatus(plan, [act("a", "2027-01-12")], "2027-01-13")!.items[0]).toMatchObject({ status: "done", blockedBySafety: false });
+    expect(withActualStatus(plan, [], "2027-01-13")!.items[0]).toMatchObject({ status: "planned", blockedBySafety: true });
+  });
 });
 
 describe("unplannedOn", () => {

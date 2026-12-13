@@ -2,7 +2,7 @@
  * Engine adapter. The UI ONLY talks to the engines through this module.
  *
  * Plan generation, replanning, validation, predictions, load and recovery are
- * all delegated to `@stride/core` (v0.3.3). Type mapping lives in
+ * all delegated to `@stride/core` (v0.5.0). Type mapping lives in
  * `core-mapping.ts`; this file orchestrates core calls for the web flows.
  *
  * Web-only logic kept here (core has no equivalent):
@@ -34,6 +34,8 @@ import {
   replan,
   riegel as coreRiegel,
   stableStringify,
+  easyWeekBackOver,
+  withoutPainSetAside,
   validatePlan,
   weekdayOf as coreWeekdayOf,
   type CheckIn as CoreCheckIn,
@@ -58,9 +60,17 @@ import {
   type ValidationContext,
   type ValidationResult,
   type Violation,
-  goalPaceRange,
+  assessSessions,
+  evaluateWorkBlocks,
   planSeason,
+  racePaceInfo,
+  recentEasyPace,
+  workingPaceRange,
+  recountWeeks,
+  testReadiness,
   type SeasonPlan,
+  type SessionOutcome,
+  type WorkBlocksResult,
 } from "@stride/core";
 import type {
   Activity,
@@ -73,7 +83,7 @@ import type {
   PredictionSnapshot,
   Race,
 } from "./types";
-import { addDays, weekStart } from "./time";
+import { addDays, diffDays, weekStart } from "./time";
 import {
   DEFAULT_TZ,
   classifyWebActivities,
@@ -85,11 +95,11 @@ import {
 } from "./core-mapping";
 
 export { CORE_ENGINE_VERSION, CORE_RULES_VERSION };
-export const ENGINE_VERSION = `web-adapter-0.3.3+core-${CORE_ENGINE_VERSION}`;
+export const ENGINE_VERSION = `web-adapter-0.5.0+core-${CORE_ENGINE_VERSION}`;
 
 /** Web-only parameters (Race Center). Everything else comes from core `DEFAULT_RULES`. */
 export const RULES = {
-  version: `web-0.3.3+rules-${CORE_RULES_VERSION}`,
+  version: `web-0.5.0+rules-${CORE_RULES_VERSION}`,
   riegelExponent: DEFAULT_RULES.prediction.riegelK,
   negativeSplitDelta: 0.01,
   gpsOverDistancePct: 0.01,
@@ -144,6 +154,8 @@ export function safetyFlags(r: RecoveryStatus): string[] {
   if (r.runningSuspended) f.push("running_suspended");
   if (r.noExerciseUntil) f.push(`no_exercise<=${r.noExerciseUntil}`);
   if (r.qualityPaused) f.push("quality_paused");
+  if (r.intensityPaused) f.push("intensity_paused");
+  if (r.raceHoldUntil) f.push(`race_hold<=${r.raceHoldUntil}`);
   if (r.maxRunMinutes != null) f.push(`max_run=${r.maxRunMinutes}`);
   if (r.durationFactor < 1) f.push(`duration=${r.durationFactor}`);
   if (r.noHardUntil) f.push(`no_hard<=${r.noHardUntil}`);
@@ -157,8 +169,8 @@ export function safetyKeyOf(r: RecoveryStatus): string {
   return f.length ? f.join("|") : "ok";
 }
 
-/** Restrictions that remove sessions outright; lifting one requires rebuilding the future. */
-const REMOVING = ["hold:", "running_suspended", "no_exercise", "max_run", "duration="];
+/** Restrictions that take sessions away or soften them; lifting one brings the future back. */
+const REMOVING = ["hold:", "running_suspended", "no_exercise", "max_run", "duration=", "quality_paused", "intensity_paused"];
 
 /** True when `prevKey` had a session-removing restriction that `nextKey` no longer has. */
 export function restrictionLifted(prevKey: string | null, nextKey: string): boolean {
@@ -170,10 +182,10 @@ export function restrictionLifted(prevKey: string | null, nextKey: string): bool
 
 export function computeEngineState(inp: EngineInputs): EngineState {
   const tz = inp.timezone ?? DEFAULT_TZ;
-  const { classified, fitness } = classifyWebActivities(inp.activities, inp.checkins, { asOf: inp.today, timezone: tz, nowIso: inp.nowIso });
+  const { classified, fitness } = classifyWebActivities(inp.activities, inp.checkins, { asOf: inp.today, timezone: tz, nowIso: inp.nowIso, targetDistanceM: inp.race?.distanceM ?? null });
   const load = computeLoad(classified, inp.today);
-  const checkIns = toCoreCheckIns(inp.checkins);
-  const recovery = evaluateRecovery(checkIns, inp.today);
+  const checkIns = withoutPainSetAside(toCoreCheckIns(inp.checkins), inp.today);
+  const recovery = evaluateRecovery(checkIns, inp.today, DEFAULT_RULES, { runDates: load.runDates, runStarts: load.runStarts });
   let prediction: CorePrediction | null = null;
   let predictionInput: PredictionInput | null = null;
   if (inp.race) {
@@ -232,9 +244,22 @@ export function pendingAvailabilityOverrides(active: PlanVersion | null, history
   return out;
 }
 
+/** How the hard sessions of `plan` went (HEUR-021), with the work blocks when the run has its detail. */
+export function sessionOutcomes(state: EngineState, plan: CorePlanVersion | null | undefined): SessionOutcome[] {
+  if (!plan) return [];
+  const blocks: Record<string, WorkBlocksResult | null> = {};
+  const details = new Map(state.inputs.activities.filter((a) => a.detail).map((a) => [a.id, a.detail!]));
+  for (const a of state.classified) {
+    const detail = details.get(a.id);
+    const item = detail && plan.items.find((i) => i.kind === "run" && i.run && i.date === a.localDate);
+    if (detail && item?.run) blocks[a.id] = evaluateWorkBlocks(item.run, detail);
+  }
+  return assessSessions({ items: plan.items.filter((i) => i.date <= state.today), activities: state.classified, checkIns: state.checkIns, asOf: state.today, blocks });
+}
+
 export function buildPlanInput(
   state: EngineState,
-  opts: { startDate?: ISODate; createdAt: string; overrides?: Record<LocalDate, CoreDayAvailability> },
+  opts: { startDate?: ISODate; createdAt: string; overrides?: Record<LocalDate, CoreDayAvailability>; /** Plan being changed: what came of its sessions, and the start of its season. */ plan?: CorePlanVersion | null },
 ): PlanInput {
   const i = state.inputs;
   return {
@@ -248,6 +273,8 @@ export function buildPlanInput(
     load: state.load,
     fitness: state.fitness,
     checkIns: state.checkIns,
+    outcomes: sessionOutcomes(state, opts.plan),
+    anchor: opts.plan?.summary.anchor ?? null,
   };
 }
 
@@ -340,6 +367,20 @@ function isRunActivity(a: ClassifiedActivity) {
   return a.sport === "run" || a.sport === "trail_run";
 }
 
+/**
+ * The plan as it was before a short pause: nothing else has changed it since, so once all is well
+ * the same sessions come back instead of new ones. null = it has to be built again.
+ */
+function beforePause(active: PlanVersion, history: PlanVersion[], today: ISODate): CorePlanVersion | null {
+  const prev = active.core as CorePlanVersion;
+  for (const v of lineage(active, history)) {
+    if (!v.core || diffDays(v.core.startDate, today) > 7) return null;
+    if (v.safetyKey === "ok") return v.core.endDate < today ? null : { ...v.core, id: prev.id, version: prev.version, events: [], items: [...prev.items.filter((i) => i.date < today), ...v.core.items.filter((i) => i.date >= today)] };
+    if (v.source === "user") return null;
+  }
+  return null;
+}
+
 /** Missed planned runs (past, not done, nothing logged that day) and unplanned logged activities. */
 export function detectEvents(state: EngineState, active: PlanVersion, history: PlanVersion[]): PlanEvent[] {
   const core = active.core;
@@ -387,9 +428,10 @@ export function detectEvents(state: EngineState, active: PlanVersion, history: P
   return events.sort((a, b) => a.date.localeCompare(b.date));
 }
 
-function autoReason(events: PlanEvent[], safetyChanged: boolean, rolled: boolean): string {
+function autoReason(events: PlanEvent[], safetyChanged: boolean, rolled: boolean, testOff: boolean): string {
   const parts: string[] = [];
   if (safetyChanged) parts.push("Estat de seguretat actualitzat");
+  if (testOff) parts.push("Test ajornat");
   if (events.some((e) => e.type === "missed")) parts.push("Sessió no feta (no es recupera)");
   if (events.some((e) => e.type === "extra")) parts.push("Activitat fora del pla");
   if (!parts.length && rolled) parts.push("Actualització diària del pla");
@@ -414,14 +456,28 @@ export function refreshPlan(state: EngineState, active: PlanVersion | null, hist
   if (prev.engineVersion !== CORE_ENGINE_VERSION && !SAME_PLAN_VERSIONS.includes(prev.engineVersion) && !history.some((v) => v.core?.engineVersion === CORE_ENGINE_VERSION)) {
     return rebuildPlan(state, active, history, createdAt, "Pla refet amb les regles noves", events);
   }
-  if (!rolled && !safetyChanged && events.length === 0) return null;
+  // SAFE-009: a planned test is not left standing until tomorrow once the runner is not ready for it.
+  const testOff = prev.items.some(
+    (i) => i.sessionType === "test" && i.date >= today && !i.locked && !i.blockedBySafety && !testReadiness(state.load, state.checkIns, i.date, today).ok,
+  );
+  // A run logged today already says something about the next days: the plan answers the same day,
+  // and a new version is kept only when something really changes.
+  const ranToday = state.classified.some((a) => isRunActivity(a) && a.localDate === today);
+  const onlyToday = !rolled && !safetyChanged && !testOff && events.length === 0;
+  if (onlyToday && !ranToday) return null;
 
   const overrides = pendingAvailabilityOverrides(active, history, today);
-  const input = buildPlanInput(state, { createdAt, overrides });
-  const why = autoReason(events, safetyChanged, rolled);
+  const input = buildPlanInput(state, { createdAt, overrides, plan: prev });
+  const why = onlyToday ? "Pla ajustat a com ha anat la sessió d'avui" : autoReason(events, safetyChanged, rolled, testOff);
   let core: CorePlanVersion;
   let ctx: ValidationContext;
-  if (state.recovery.status !== "stop" && restrictionLifted(active.safetyKey, state.safetyKey)) {
+  const lifted = state.recovery.status !== "stop" && restrictionLifted(active.safetyKey, state.safetyKey);
+  // The first day back from the heat is only easier than it was: the rest of the plan is the same.
+  const same = state.safetyKey === "ok" || state.recovery.reasons.some((x) => x.key === "heat.return");
+  const before = lifted && same ? beforePause(active, history, today) : null;
+  // The easy week after a short break is over: the next ones are not planned from it.
+  if (!lifted && state.recovery.status === "ok" && easyWeekBackOver(input, prev.startDate)) return rebuildPlan(state, active, history, createdAt, "Tornes al volum d'abans dels dies sense córrer", events);
+  if (lifted && !before) {
     // Core `replan` never re-adds sessions to days it emptied for safety: rebuild the future.
     const gen = generatePlan({ ...input, priorItems: prev.items.filter((i) => i.date < today && i.date >= addDays(today, -7)) });
     const past = prev.items.filter((i) => i.date < today);
@@ -430,9 +486,14 @@ export function refreshPlan(state: EngineState, active: PlanVersion | null, hist
     // "compensation" (see docs/reviews/integration-notes.md). The past is copied verbatim.
     ctx = validationContextFor(state, input, null);
   } else {
-    const r = replan({ previous: prev, events, input, today, createdAt, reason: why });
+    const r = replan({ previous: before ?? prev, events, input, today, createdAt, reason: why });
     core = r.version;
     ctx = r.validationContext;
+    if (onlyToday) {
+      // What was planned for today stays as it was: it is already done.
+      core = { ...core, items: [...core.items.filter((i) => i.date < today), ...prev.items.filter((i) => i.date === today), ...core.items.filter((i) => i.date > today)] };
+      if (diffPlans(prev, core, { fromDate: today }).changes.length === 0) return null;
+    }
   }
   const items = toWebItems(core.items, active.items);
   const missedIds = new Set(events.flatMap((e) => (e.type === "missed" ? [e.itemId] : [])));
@@ -456,11 +517,15 @@ export function rebuildPlan(state: EngineState, active: PlanVersion | null, hist
   }
   const prev = active.core;
   const today = state.today;
-  const ranToday = !state.recovery.hold.active && prev.items.some((i) => i.date === today) && state.classified.some((a) => isRunActivity(a) && a.localDate === today);
+  const done = new Set(active.items.filter((i) => i.date === today && i.status === "done").map((i) => i.id));
+  const kept = prev.items.filter((i) => i.date === today && i.kind !== "rest" && done.has(i.id));
+  const ranToday = !state.recovery.hold.active && prev.items.some((i) => i.date === today) && (kept.some((i) => i.kind === "run") || state.classified.some((a) => isRunActivity(a) && a.localDate === today));
   const startDate = ranToday ? addDays(today, 1) : today;
-  const input = buildPlanInput(state, { startDate, createdAt, overrides: pendingAvailabilityOverrides(active, history, today) });
+  const input = buildPlanInput(state, { startDate, createdAt, overrides: pendingAvailabilityOverrides(active, history, today), plan: prev });
   const gen = generatePlan({ ...input, priorItems: prev.items.filter((i) => i.date < startDate && i.date >= addDays(startDate, -7)) });
-  const core = childVersion(prev, { ...gen, startDate: today }, [...prev.items.filter((i) => i.date < startDate), ...gen.items], events, why, createdAt);
+  // What was marked as done today stays, even when a pause or the new plan would leave the day empty.
+  const future = startDate > today || kept.length === 0 ? gen.items : [...kept, ...gen.items.filter((i) => i.date > today || (i.kind !== "rest" && !kept.some((k) => k.kind === i.kind)))];
+  const core = childVersion(prev, { ...gen, startDate: today }, [...prev.items.filter((i) => i.date < startDate), ...future], events, why, createdAt);
   const items = toWebItems(core.items, active.items);
   const missed = new Set(events.flatMap((e) => (e.type === "missed" ? [e.itemId] : [])));
   for (const i of items) if (missed.has(i.id)) i.status = "missed";
@@ -473,9 +538,9 @@ export function rebuildPlan(state: EngineState, active: PlanVersion | null, hist
 }
 
 /** Outline up to race day (HEUR-016): the goal, its checkpoints and its limits. Never a prediction. */
-export function seasonOutline(state: EngineState): SeasonPlan | null {
-  return planSeason(buildPlanInput(state, { createdAt: state.inputs.nowIso }), DEFAULT_RULES, {
-    conservative: state.load.unknownGap === true,
+export function seasonOutline(state: EngineState, plan: CorePlanVersion | null = null): SeasonPlan | null {
+  return planSeason(buildPlanInput(state, { createdAt: state.inputs.nowIso, plan }), DEFAULT_RULES, {
+    underWay: plan?.summary.anchor != null && plan.summary.anchor.setOn < state.today,
     frozen: state.recovery.freezeProgression,
   });
 }
@@ -522,10 +587,12 @@ function paceContextOf(state: EngineState): { easyPaceSPerKm: number; paces: Par
   // Mirrors core `paceContext` (not exported).
   const paces: Partial<Record<PaceZone, Range | null>> = {};
   for (const pr of state.fitness.paceRanges) paces[pr.zone] = pr.paceSPerKm;
-  const goal = goalPaceRange(toRaceGoal(state.inputs.race));
+  const race = toRaceGoal(state.inputs.race);
+  const goal = race ? workingPaceRange(racePaceInfo(race, state.fitness.thresholdPaceSPerKm, race.raceDate)) : null;
   if (goal) paces.goal = goal;
   if (paces.easy) return { easyPaceSPerKm: (paces.easy.min + paces.easy.max) / 2, paces };
-  if (state.load.avgRunPaceSPerKm28 != null && state.load.avgRunPaceSPerKm28 > 0) return { easyPaceSPerKm: state.load.avgRunPaceSPerKm28 * 1.05, paces: {} };
+  const recent = recentEasyPace(state.load);
+  if (recent != null) return { easyPaceSPerKm: recent, paces: {} };
   return { easyPaceSPerKm: DEFAULT_RULES.training.fallbackEasyPaceSPerKm, paces: {} };
 }
 
@@ -547,7 +614,7 @@ export function previewAdaptation(
   const today = state.today;
   const target = prev.items.find((i) => i.id === action.itemId);
   if (!target || target.date < today || target.kind === "rest" || target.kind === "race") return null;
-  const input = buildPlanInput(state, { createdAt, overrides: pendingAvailabilityOverrides(active, history, today) });
+  const input = buildPlanInput(state, { createdAt, overrides: pendingAvailabilityOverrides(active, history, today), plan: prev });
   const why = new Map<string, Reason[]>();
   let core: CorePlanVersion;
   let ctx: ValidationContext;
@@ -634,7 +701,7 @@ export function previewAdaptation(
       for (const i of moved) why.set(i.id, [r]);
       for (const i of [...moving, ...swapping]) why.set(i.id, [r]);
     }
-    core = childVersion(prev, base.version, items, [], label, createdAt);
+    core = recountWeeks(childVersion(prev, base.version, items, [], label, createdAt));
   }
 
   const diff = diffPlans(prev, core, { fromDate: today, why });

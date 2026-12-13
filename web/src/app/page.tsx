@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { CalendarOff, ChevronRight, Moon } from "lucide-react";
-import { RedFlagNotice, SafetyProposalCard } from "@/components/stride/safety-banner";
+import { ProtectionNotice, RedFlagNotice, SafetyProposalCard } from "@/components/stride/safety-banner";
 import { t } from "@/i18n";
 import { WithData } from "@/components/stride/states";
 import { CheckinCard, PostWorkoutCard } from "@/components/stride/checkin-card";
@@ -108,6 +108,7 @@ function Today({ data }: { data: StrideData }) {
       <WeekStrip data={data} selected={selected} onSelect={setSelected} offset={offset} onOffset={setOffset} />
       <RedFlagNotice />
       {selected === data.today && <PainFollowUpCard />}
+      <ProtectionNotice />
       <SafetyProposalCard />
       {selected === data.today && <CheckinCard />}
       {selected === data.today && <PostWorkoutCard />}

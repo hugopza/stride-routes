@@ -129,6 +129,16 @@ export interface PainDetails {
   followUp?: boolean;
   /** With `pain: false`: the runner says the pain at `painNote` is gone. */
   gone?: boolean;
+  /**
+   * Answer about a PAST discomfort at `painNote`, in a check-in of its own: true = leave it out of
+   * the plan, false = count it again. The core decides whether it may be left out.
+   */
+  setAside?: boolean;
+  /**
+   * Not a pain: the two answers that end a pause after heat symptoms (SAFE-008 Branch H), in a
+   * check-in of their own. They live here because this column holds free JSON: no migration.
+   */
+  heatReturn?: { symptomFree?: boolean | null; conditionsOk?: boolean | null };
 }
 
 export interface CheckIn {

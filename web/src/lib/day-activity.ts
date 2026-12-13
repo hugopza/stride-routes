@@ -23,14 +23,16 @@ export function unplannedOn(activities: Activity[], items: PlanItem[], date: ISO
 /**
  * Display only: a planned session with a matching logged activity shows as
  * done. Nothing is stored, so deleting the activity reverts it. Explicit user
- * statuses (skipped…) and safety holds are respected.
+ * statuses (skipped…) and safety holds are respected, except on a race already run.
  */
 export function withActualStatus(plan: PlanVersion | null, activities: Activity[], today: ISODate): PlanVersion | null {
   if (!plan) return null;
   return {
     ...plan,
     items: plan.items.map((i) =>
-      i.status === "planned" && !i.blockedBySafety && i.date <= today && activities.some((a) => fulfils(a, i)) ? { ...i, status: "done" as const } : i,
+      i.status === "planned" && (!i.blockedBySafety || i.type === "race") && i.date <= today && activities.some((a) => fulfils(a, i))
+        ? { ...i, status: "done" as const, blockedBySafety: false }
+        : i,
     ),
   };
 }

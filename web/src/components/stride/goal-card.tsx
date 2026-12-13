@@ -14,11 +14,12 @@ import type { StrideData } from "./stride-provider";
 export function GoalCard({ data }: { data: StrideData }) {
   const goal = data.race?.goalTimeSec;
   if (!data.race || !goal) return null;
-  const season = seasonOutline(data.engine);
+  const season = seasonOutline(data.engine, data.plan?.core);
   if (!season) return null;
   const p = data.engine.prediction;
   const estimate = p?.status === "ok" ? p.expectedTimeS : null;
   const gap = estimate != null ? estimate - goal : null;
+  const { racePace } = season;
   return (
     <section className="surface rounded-[1.5rem] p-4" data-testid="goal-card">
       <h2 className="mb-3 flex items-center gap-1.5 eyebrow">
@@ -37,7 +38,19 @@ export function GoalCard({ data }: { data: StrideData }) {
         </div>
       </dl>
       <p className="mt-3 text-sm">{gap == null ? t.goalCard.unknown : gap >= 1 ? t.goalCard.gap(formatDuration(gap)) : t.goalCard.reached}</p>
-      <p className="mt-1 text-sm text-muted-foreground">{t.goalCard.honest}</p>
+      <p className="mt-1 text-sm text-muted-foreground" data-testid="working-pace">
+        {racePace.workingPaceSPerKm == null
+          ? t.goalCard.honest
+          : racePace.basis === "form"
+            ? t.goalCard.workingForm(formatPace(racePace.workingPaceSPerKm))
+            : t.goalCard.workingGoal(formatPace(racePace.workingPaceSPerKm))}
+      </p>
+      {racePace.proposal && (
+        <div className="mt-3 rounded-xl bg-surface-2 px-3 py-2 text-sm" data-testid="race-pace-proposal">
+          <p className="font-semibold">{t.goalCard.proposal(formatPace(racePace.proposal.paceSPerKm), formatDuration(racePace.proposal.timeS))}</p>
+          <p className="text-muted-foreground">{t.goalCard.proposalHelp}</p>
+        </div>
+      )}
       {season.checkpoints.length > 0 && (
         <>
           <h3 className="mt-4 mb-2 eyebrow">{t.goalCard.checkpoints}</h3>

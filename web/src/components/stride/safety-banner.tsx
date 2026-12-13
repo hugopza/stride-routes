@@ -13,6 +13,7 @@ import { browserStore } from "@/lib/repo/storage";
 import { hasRedFlag, proposalKey, safetyFingerprint, writeDecision, type SafetyDecision } from "@/lib/safety-consent";
 import { toWebItem } from "@/lib/core-mapping";
 import { painWhy } from "@/lib/pain";
+import { protectionKey, protectionOf, returnSteps, type ProtectionLevel, type ReturnSteps } from "@/lib/protection";
 import { formatShortDate } from "@/lib/time";
 import { BottomSheet, SheetTitle } from "./bottom-sheet";
 import { TYPE_COLOR, sessionTargets } from "./session";
@@ -91,9 +92,9 @@ function ChangeRow({ c }: { c: PlanChange }) {
 }
 
 /**
- * One proposal card on Avui after a pain / illness / heat / low-feeling report:
- * "Et proposem … perquè …", affected sessions, and the user's choice. The
- * decision is stored and the card disappears for good.
+ * One proposal card on Avui with sporting advice (tiredness, a low day, a plain cold):
+ * "Et proposem … perquè …", affected sessions, and the user's choice. The decision is stored and
+ * the card disappears for good. Protections are never asked here: see `ProtectionNotice`.
  */
 export function SafetyProposalCard() {
   const { data, repo, reload } = useStride();
@@ -101,7 +102,6 @@ export function SafetyProposalCard() {
   if (!data?.proposal) return null;
   const p = data.proposal;
   const changes = p.update.diff?.changes ?? [];
-  const suspend = p.cause === "illness" || p.cause === "heat";
   const reasons = uniqueTexts(p.recovery.reasons, p.recovery.advice);
 
   async function decide(decision: SafetyDecision["decision"]) {
@@ -138,10 +138,10 @@ export function SafetyProposalCard() {
           <Sparkles className="size-3.5" aria-hidden /> {t.safety.proposalEyebrow}
         </p>
         <h2 id="proposal-title" className="text-lg leading-snug font-bold tracking-tight">
-          {t.safety.proposalLead} {summaryText(changes, suspend)}
+          {t.safety.proposalLead} {summaryText(changes, false)}
           <span className="font-medium text-muted-foreground">
             {" "}
-            — {t.safety.because} {(p.cause === "pain" && painWhy(p.recovery)) || t.safety.causes[p.cause]}.
+            — {t.safety.because} {t.safety.causes[p.cause]}.
           </span>
         </h2>
         <div>
@@ -172,6 +172,120 @@ export function SafetyProposalCard() {
           {t.safety.accept}
         </Button>
       </div>
+    </section>
+  );
+}
+
+/** Why a protection is on, in one sentence. */
+function protectionWhy(level: ProtectionLevel, r: StrideData["engine"]["recovery"]): string | null {
+  if (level === "illness" || level === "illness_return") return t.safety.causes.illness;
+  if (level === "heat" || level === "heat_return") return t.safety.causes.heat;
+  return painWhy(r) ?? (level === "mild" ? t.safety.causes.pain : null);
+}
+
+function MissingSteps({ steps }: { steps: string[] }) {
+  return (
+    <div data-testid="return-steps">
+      <p className="mb-1.5 eyebrow">{t.protection.missing}</p>
+      <ol className="list-decimal space-y-1 pl-5 text-sm">
+        {steps.map((x) => (
+          <li key={x}>{x}</li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+/**
+ * The two answers that end a pause after heat symptoms. Both are needed, and the second counts for
+ * today only: the app does not know the weather, and says so.
+ */
+function HeatReturn({ busy, attest }: ReturnType<typeof useAttest>) {
+  const { data } = useStride();
+  const p = data?.engine.recovery.reasons.find((x) => x.key === "heat.exhaustion")?.params;
+  const T = t.protection.heat;
+  const answer = (heatReturn: NonNullable<NonNullable<NewCheckIn["painDetails"]>["heatReturn"]>) => void attest({ painDetails: { heatReturn } }, T.saved);
+  const ask = (title: string, value: unknown, yes: string, no: string, set: (v: boolean) => void) => (
+    <div className="space-y-1.5">
+      <p className="text-sm font-semibold">{title}</p>
+      <div className="grid grid-cols-2 gap-2" role="group" aria-label={title}>
+        {[true, false].map((v) => (
+          <Button key={String(v)} variant={value === v ? "default" : "outline"} size="lg" aria-pressed={value === v} className="h-auto min-h-12 whitespace-normal" disabled={busy} onClick={() => set(v)}>
+            {v ? yes : no}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+  return (
+    <div className="space-y-3" data-testid="heat-return">
+      {ask(T.well, p?.symptomFree, T.wellYes, T.wellNo, (symptomFree) => answer({ symptomFree }))}
+      {p?.symptomFree === false && <p className="text-xs text-muted-foreground">{T.notWell}</p>}
+      {ask(T.conditions, p?.conditionsOk, T.conditionsYes, T.conditionsNo, (conditionsOk) => answer({ conditionsOk }))}
+      <p className="text-xs text-muted-foreground">{p?.conditionsOk === false ? T.notToday : T.conditionsHint}</p>
+    </div>
+  );
+}
+
+/** The one answer that moves the return on today. When it would not count yet, the day it will. */
+function ReturnAction({ next, busy, attest }: { next: ReturnSteps } & ReturnType<typeof useAttest>) {
+  if (next.from) return <p className="text-xs text-muted-foreground">{t.protection.later(formatShortDate(next.from))}</p>;
+  const buttons = {
+    symptomFree: { label: t.safety.symptomFreeButton, patch: { symptomFree: true }, saved: t.safety.symptomFreeSaved, hint: t.safety.symptomFreeHint },
+    walking: { label: t.safety.walkingButton, patch: { walkingPainFree: true }, saved: t.safety.walkingSaved, hint: null },
+    painFreeRun: { label: t.safety.painFreeRunButton, patch: { painFreeRun: true }, saved: t.safety.painFreeRunSaved, hint: t.safety.painFreeRunHint },
+  };
+  if (next.action === "heat") return <HeatReturn busy={busy} attest={attest} />;
+  if (!next.action || next.action === "clearance") return null;
+  const b = buttons[next.action];
+  return (
+    <div className="space-y-1">
+      <Button variant="outline" size="lg" className="h-auto min-h-12 w-full whitespace-normal" disabled={busy} onClick={() => void attest(b.patch, b.saved)}>
+        {b.label}
+      </Button>
+      {b.hint && <p className="text-xs text-muted-foreground">{b.hint}</p>}
+    </div>
+  );
+}
+
+/**
+ * A protection that has just started or changed step (pain, illness, heat): what is paused, why,
+ * and what is missing to return. It is not a question, so there is no "keep the plan". "Entesos"
+ * only puts the notice away; the header chip keeps the same information while it lasts.
+ */
+export function ProtectionNotice() {
+  const { data, reload } = useStride();
+  const { busy, attest } = useAttest();
+  if (!data || data.fromCache) return null;
+  const r = data.engine.recovery;
+  const level = protectionOf(r);
+  if (!level || level === "red_flag") return null;
+  const key = protectionKey(level, data.checkins, data.today);
+  if (data.decisions.some((d) => d.decision === "acknowledged" && d.key === key)) return null;
+  const why = protectionWhy(level, r);
+  const next = returnSteps(r, data.today);
+
+  async function acknowledge() {
+    if (!data) return;
+    writeDecision(browserStore(), data.decisionScope, { key, decision: "acknowledged", at: new Date().toISOString(), date: data.today, cause: r.hold.active ? "illness" : "pain", fingerprints: [], changes: [] });
+    await reload();
+  }
+
+  return (
+    <section aria-labelledby="protection-title" aria-live="polite" data-testid="protection-notice" className="animate-rise space-y-3 rounded-[1.5rem] border border-warning/40 bg-card p-4 shadow-(--shadow-card)">
+      <p className="flex items-center gap-1.5 text-xs font-bold tracking-wider text-warning uppercase">
+        <ShieldAlert className="size-3.5" aria-hidden /> {t.protection.eyebrow}
+      </p>
+      <div className="space-y-1">
+        <h2 id="protection-title" className="text-lg leading-snug font-bold tracking-tight">{t.protection.title[level]}</h2>
+        <p className="text-sm">{t.protection.body[level]}</p>
+        {why && <p className="text-sm text-muted-foreground">{`${why.charAt(0).toUpperCase()}${why.slice(1)}.`}</p>}
+      </div>
+      <MissingSteps steps={next.steps} />
+      <ReturnAction next={next} busy={busy} attest={attest} />
+      <Button size="lg" className="h-12 w-full" disabled={busy} onClick={() => void acknowledge()}>
+        {t.safety.understood}
+      </Button>
     </section>
   );
 }
@@ -260,17 +374,9 @@ export function SafetyStatusChip() {
   if (r.status === "ok") return null;
   const redFlag = r.hold.active && r.hold.kind === "red_flag";
   const texts = uniqueTexts(r.redFlags, r.reasons, r.advice);
-  const title = r.hold.active
-    ? redFlag
-      ? t.safety.redFlagTitle
-      : t.safety.illnessTitle
-    : r.runningSuspended
-      ? t.safety.runningSuspendedTitle
-      : r.noExerciseUntil
-        ? t.safety.heatTitle
-        : r.maxRunMinutes != null || r.qualityPaused
-          ? t.safety.returnTitle
-          : t.safety.cautionTitle;
+  const level = protectionOf(r);
+  const next = returnSteps(r, data.today);
+  const title = level ? t.protection.title[level] : t.safety.cautionTitle;
 
   return (
     <>
@@ -320,24 +426,8 @@ export function SafetyStatusChip() {
               {t.safety.clearanceButton}
             </Button>
           )}
-          {r.hold.active && !redFlag && (
-            <div className="space-y-1">
-              <Button variant="outline" size="lg" className="h-auto min-h-12 w-full whitespace-normal" disabled={busy} onClick={() => void attest({ symptomFree: true }, t.safety.symptomFreeSaved)}>
-                {t.safety.symptomFreeButton}
-              </Button>
-              <p className="text-xs text-muted-foreground">{t.safety.symptomFreeHint}</p>
-            </div>
-          )}
-          {!r.hold.active && r.runningSuspended && (
-            <Button variant="outline" size="lg" className="h-auto min-h-12 w-full whitespace-normal" disabled={busy} onClick={() => void attest({ walkingPainFree: true }, t.safety.walkingSaved)}>
-              {t.safety.walkingButton}
-            </Button>
-          )}
-          {!r.hold.active && !r.runningSuspended && r.maxRunMinutes != null && (
-            <Button variant="outline" size="lg" className="h-auto min-h-12 w-full whitespace-normal" disabled={busy} onClick={() => void attest({ painFreeRun: true }, t.safety.painFreeRunSaved)}>
-              {t.safety.painFreeRunButton}
-            </Button>
-          )}
+          {next.steps.length > 0 && <MissingSteps steps={next.steps} />}
+          <ReturnAction next={next} busy={busy} attest={attest} />
           {r.hold.active && <p className="text-xs text-muted-foreground">{t.safety.raceSuspended}</p>}
         </div>
       </BottomSheet>

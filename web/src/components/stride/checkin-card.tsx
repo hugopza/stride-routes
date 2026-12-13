@@ -6,7 +6,7 @@ import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Bandage, Check, ChevronRight, HeartPulse, Phone, Siren, Thermometer, type LucideIcon } from "lucide-react";
+import { Bandage, Check, ChevronRight, HeartPulse, Phone, Siren, Sun, Thermometer, type LucideIcon } from "lucide-react";
 import { BottomSheet, SheetDescription, SheetTitle } from "./bottom-sheet";
 import type { CheckIn, Feeling, FeelingReason, IllnessSymptom, RedFlagSymptom } from "@/lib/types";
 import type { NewCheckIn } from "@/lib/repo/types";
@@ -26,7 +26,7 @@ const FEELING_COLOR: Record<Feeling, string> = {
 
 const REASONS: FeelingReason[] = ["legs", "tired", "sleep", "niggle", "other"];
 const ILLNESS: IllnessSymptom[] = ["fever", "chills", "body_aches", "vomiting_diarrhoea", "chest_cough", "head_cold"];
-const RED_FLAGS: RedFlagSymptom[] = ["chest_pain", "fainting", "unusual_breathlessness", "palpitations", "dizziness", "confusion"];
+const RED_FLAGS: RedFlagSymptom[] = ["chest_pain", "fainting", "unusual_breathlessness", "palpitations", "dizziness", "confusion", "collapse"];
 
 function Chip({ pressed, onClick, disabled, children, testId }: { pressed: boolean; onClick: () => void; disabled?: boolean; children: ReactNode; testId?: string }) {
   return (
@@ -188,7 +188,13 @@ export function CheckinCard() {
   const toggleRedFlag = (s: RedFlagSymptom) => {
     const list = current?.symptoms ?? [];
     const next = list.includes(s) ? list.filter((x) => x !== s) : [...list, s];
-    return run(() => upsert({ symptoms: next }), next.length > list.length ? t.checkin.alertSaved : undefined);
+    // Added after a medical clearance: a report of its own, so that its time says it came later.
+    const cleared = next.length > list.length && current && data.checkins.some((c) => c.medicalClearance && c.createdAt >= current.createdAt);
+    const save = () =>
+      cleared
+        ? repo.addCheckin({ date: today, kind: "pre", feeling: current.feeling, reasons: current.reasons, pain: false, painNote: null, rpe: null, activityId: null, symptoms: [s] })
+        : upsert({ symptoms: next });
+    return run(save, next.length > list.length ? t.checkin.alertSaved : undefined);
   };
 
   const showPicker = !skipped && (!current || current.feeling == null || editing);
@@ -196,6 +202,7 @@ export function CheckinCard() {
   const extras = [
     current?.pain ? t.checkin.extrasText.pain : null,
     current?.illness?.length ? t.checkin.extrasText.ill : null,
+    current?.heat ? t.checkin.extrasText.heat : null,
     current?.symptoms?.length ? t.checkin.extrasText.alert : null,
   ].filter(Boolean) as string[];
 
@@ -269,6 +276,16 @@ export function CheckinCard() {
               </div>
             )}
           </IssueOption>
+          <IssueOption
+            id="issue-heat"
+            icon={Sun}
+            tone="var(--type-long)"
+            title={t.checkin.issues.heat.title}
+            desc={t.checkin.issues.heat.desc}
+            pressed={current?.heat === true}
+            disabled={busy}
+            onClick={() => void run(() => upsert({ heat: !current?.heat }), current?.heat ? undefined : t.checkin.heatSaved)}
+          />
           <IssueOption
             id="issue-alert"
             icon={Siren}
@@ -398,7 +415,7 @@ export function CheckinCard() {
 
 /** Attestation-only check-ins (clearance, symptom-free, re-checks) are kept separate from the daily check-in. */
 function isAttestation(c: CheckIn): boolean {
-  return (c.medicalClearance || c.symptomFree || c.walkingPainFree || c.painFreeRun) === true && c.feeling == null && !c.pain;
+  return (c.medicalClearance || c.symptomFree || c.walkingPainFree || c.painFreeRun || c.painDetails?.heatReturn != null || c.painDetails?.setAside != null) === true && c.feeling == null && !c.pain;
 }
 
 /** Low-feeling reasons offered after a workout (pain has its own chip, it feeds the safety rules). */

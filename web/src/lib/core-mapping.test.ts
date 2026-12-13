@@ -1,3 +1,4 @@
+import { hasWellnessData } from "./core-mapping";
 import { describe, expect, it } from "vitest";
 import { computeLoad, generatePlan, type PlanItem as CorePlanItem } from "@stride/core";
 import {
@@ -60,7 +61,7 @@ describe("activities → core RawActivity", () => {
 describe("check-ins → core CheckIn", () => {
   it("feeling → mood; Cansament/Cames → fatigue / legFatigue; sleep hours never invented", () => {
     const c = toCoreCheckIn(ci({ feeling: 2, reasons: ["tired", "legs", "sleep"] }));
-    expect(c).toEqual({ date: "2027-01-12", mood: 2, fatigue: REPORTED_FATIGUE_SCORE, legFatigue: REPORTED_FATIGUE_SCORE });
+    expect(c).toEqual({ date: "2027-01-12", at: ci({}).createdAt, mood: 2, fatigue: REPORTED_FATIGUE_SCORE, legFatigue: REPORTED_FATIGUE_SCORE });
     expect(c.sleepHours).toBeUndefined();
   });
 
@@ -69,8 +70,16 @@ describe("check-ins → core CheckIn", () => {
     expect(c.pain).toEqual({ location: UNSPECIFIED_PAIN_LOCATION });
     const d = toCoreCheckIn(ci({ pain: true, painNote: "genoll", painDetails: { severity: 2, altersGait: true } }));
     expect(d.pain).toEqual({ location: "genoll", severity: 2, altersGait: true });
-    expect(toCoreCheckIn(ci({ painNote: "genoll", painDetails: { gone: true, followUp: true } }))).toEqual({ date: "2027-01-12", painResolved: ["genoll"] });
+    expect(toCoreCheckIn(ci({ painNote: "genoll", painDetails: { gone: true, followUp: true } }))).toEqual({ date: "2027-01-12", at: ci({}).createdAt, painResolved: ["genoll"] });
     expect(toCoreCheckIn(ci({ pain: true, painDetails: { severity: 1, followUp: true } })).pain).toMatchObject({ followUp: true });
+  });
+
+  it("the answers after the heat reach the engine and are not a pain", () => {
+    const c = ci({ painDetails: { heatReturn: { symptomFree: true, conditionsOk: false } } });
+    expect(hasWellnessData(c)).toBe(true);
+    expect(toCoreCheckIn(c)).toMatchObject({ heatReturn: { symptomFree: true, conditionsOk: false } });
+    expect(toCoreCheckIn(c).pain).toBeUndefined();
+    expect(toCoreCheckIn(c).painResolved).toBeUndefined();
   });
 
   it("maps illness, heat, red flags and attestations", () => {
@@ -80,6 +89,11 @@ describe("check-ins → core CheckIn", () => {
     expect(toCoreCheckIn(ci({ medicalClearance: true, symptomFree: true, walkingPainFree: true, painFreeRun: true }))).toMatchObject({
       medicalClearance: true, symptomFree: true, walkingPainFree: true, painFreeRun: true,
     });
+  });
+
+  it("when it was recorded is passed on; an unknown time is never invented", () => {
+    expect(toCoreCheckIn(ci({ createdAt: "2027-01-12T08:00:00Z" })).at).toBe("2027-01-12T08:00:00Z");
+    for (const createdAt of ["", "ahir"]) expect(toCoreCheckIn(ci({ createdAt }))).not.toHaveProperty("at");
   });
 
   it("a bare post-activity RPE is not a check-in day (coverage is not inflated)", () => {

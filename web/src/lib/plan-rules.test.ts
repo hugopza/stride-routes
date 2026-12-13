@@ -31,9 +31,16 @@ describe("plans made with older rules", () => {
     const prev = { ...old, id: "p3", core: { ...old.core, id: "p3", engineVersion: "0.3.1", rulesVersion: "0.3.1" } };
     expect(refreshPlan(state, prev, [old, prev], NOW)?.next.core.engineVersion).toBe(CORE_VERSION);
   });
-  it("stay as they are when only the pain follow-up changed (0.3.2 → 0.3.3)", () => {
-    const same = { ...old, core: { ...old.core, engineVersion: "0.3.2", rulesVersion: "0.3.2" } };
-    expect(refreshPlan(state, same, [same], NOW)).toBeNull();
+  it("also those made with 0.3.2 to 0.4.0: the way of planning changed in 0.5.0", () => {
+    for (const v of ["0.3.2", "0.3.3", "0.4.0"]) {
+      const summary = { ...old.core.summary, anchor: undefined };
+      const before = { ...old, core: { ...old.core, engineVersion: v, rulesVersion: v, summary } };
+      const up = refreshPlan(state, before, [before], NOW)!;
+      expect(up.next.reason).toBe("Pla refet amb les regles noves");
+      expect(up.next.core.summary.anchor?.setOn).toBe(TODAY);
+      expect(up.validation.errors).toEqual([]);
+      expect(refreshPlan(state, saved(up.next, 2), [before, saved(up.next, 2)], NOW)).toBeNull();
+    }
   });
   it("are rebuilt once, keep the past and can be undone for good", () => {
     const up = refreshPlan(state, old, [old], NOW)!;

@@ -65,7 +65,7 @@ function Settings({ data }: { data: StrideData }) {
     await repo.savePreferences(prefs);
     // Re-plan so the calendar respects the new availability/preferences.
     // Past days are history: core keeps them verbatim; today/future are rebuilt.
-    // Same consent rule as the provider: unanswered or declined safety reports are not applied.
+    // Same rule as the provider: protections always count, advice only when it was accepted.
     const engine = engineFor({ ...data, availability, preferences: prefs, checkins: splitByConsent(data.checkins, data.decisions).planCheckins });
     await repo.savePlanVersion(rebuildPlan(engine, data.plan, data.history, new Date().toISOString(), "Disponibilitat o preferències actualitzades").next);
     setTheme(prefs.theme);

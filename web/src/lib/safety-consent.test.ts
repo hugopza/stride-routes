@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { causeOf, safetyFingerprint, splitByConsent, stripSafety, tagsFor, type SafetyDecision } from "./safety-consent";
+import { causeOf, safetyFingerprint, splitByConsent, stripAdvice, tagsFor, type SafetyDecision } from "./safety-consent";
 import type { CheckIn } from "./types";
 
 const ci = (id: string, patch: Partial<CheckIn> = {}): CheckIn => ({
@@ -14,38 +14,24 @@ describe("safety consent", () => {
     expect(safetyFingerprint(ci("a", { pain: true }))).not.toBe(safetyFingerprint(ci("a", { pain: true, painDetails: { severity: 6 } })));
   });
 
-  it("pending content is stripped for the plan and kept for the proposal", () => {
-    const pain = ci("p", { pain: true });
-    const s = splitByConsent([pain], []);
-    expect(s.pending).toHaveLength(1);
-    expect(s.planCheckins[0].pain).toBe(false);
-    expect(s.proposalCheckins[0].pain).toBe(true);
+  it("advice waiting for an answer is out of the plan and in the proposal; a pain is in both", () => {
+    const tired = splitByConsent([ci("p", { reasons: ["tired"] })], []);
+    expect(tired.pending).toHaveLength(1);
+    expect(tired.planCheckins[0].reasons).toEqual([]);
+    expect(tired.proposalCheckins[0].reasons).toEqual(["tired"]);
+    const pain = splitByConsent([ci("p", { pain: true })], []);
+    expect(pain.pending).toEqual([]);
+    expect(pain.planCheckins[0].pain).toBe(true);
   });
 
-  it("accepted content is applied, kept content is not", () => {
-    const pain = ci("p", { pain: true });
-    const fp = safetyFingerprint(pain)!;
-    const d = (decision: SafetyDecision["decision"]): SafetyDecision => ({ key: fp, decision, at: "", date: "2027-01-10", cause: "pain", fingerprints: [fp], changes: [] });
-    expect(splitByConsent([pain], [d("accepted")]).planCheckins[0].pain).toBe(true);
-    const kept = splitByConsent([pain], [d("kept")]);
-    expect(kept.planCheckins[0].pain).toBe(false);
+  it("accepted advice is applied, kept advice is not", () => {
+    const tired = ci("p", { reasons: ["tired"] });
+    const fp = safetyFingerprint(tired)!;
+    const d = (decision: SafetyDecision["decision"]): SafetyDecision => ({ key: fp, decision, at: "", date: "2027-01-10", cause: "fatigue", fingerprints: [fp], changes: [] });
+    expect(splitByConsent([tired], [d("accepted")]).planCheckins[0].reasons).toEqual(["tired"]);
+    const kept = splitByConsent([tired], [d("kept")]);
+    expect(kept.planCheckins[0].reasons).toEqual([]);
     expect(kept.pending).toHaveLength(0);
-  });
-
-  it("a daily answer follows the decision about the same pain, unless it is worse", () => {
-    const first = ci("p", { pain: true, painNote: "genoll", painDetails: { severity: 5 } });
-    const next = (d: CheckIn["painDetails"], painNote: string | null = "genoll") => ci("n", { date: "2027-01-11", pain: true, painNote, painDetails: { followUp: true, ...d } });
-    for (const decision of ["kept", "accepted"] as const) {
-      const d: SafetyDecision[] = [{ key: "k", decision, at: "", date: "2027-01-10", cause: "pain", fingerprints: [safetyFingerprint(first)!], changes: [] }];
-      for (const same of [{ severity: 5 }, { severity: 2 }]) {
-        const s = splitByConsent([next(same), first], d);
-        expect(s.pending).toEqual([]);
-        expect(s.planCheckins.find((c) => c.id === "n")?.pain).toBe(decision === "accepted");
-      }
-      for (const worse of [{ severity: 6 }, { severity: 5, worsening: true }, { severity: 3, altersGait: true }]) expect(splitByConsent([first, next(worse)], d).pending).toHaveLength(1);
-      expect(splitByConsent([first, next({ severity: 2 }, "turmell")], d).pending).toHaveLength(1);
-      expect(splitByConsent([first, { ...next({ severity: 5 }), painDetails: { severity: 5 } }], d).pending).toHaveLength(1);
-    }
   });
 
   it("red flags are always applied (core hold semantics)", () => {
@@ -53,12 +39,16 @@ describe("safety consent", () => {
     const s = splitByConsent([rf], []);
     expect(s.pending).toHaveLength(0);
     expect(s.planCheckins[0].symptoms).toEqual(["chest_pain"]);
-    expect(causeOf([rf])).toBe("red_flag");
   });
 
-  it("strip keeps mood ≥ 3 and the record id", () => {
-    const c = stripSafety(ci("x", { feeling: 4, reasons: ["legs"], pain: true }));
-    expect(c).toMatchObject({ id: "x", feeling: 4, reasons: [], pain: false });
+  it("a proposal is about a cold or about how you feel", () => {
+    expect(causeOf([ci("a", { illness: ["head_cold"] })])).toBe("illness");
+    expect(causeOf([ci("a", { pain: true, feeling: 1 })])).toBe("fatigue");
+  });
+
+  it("strip keeps mood >= 3, the record id and every protection", () => {
+    const c = stripAdvice(ci("x", { feeling: 4, reasons: ["legs"], pain: true, heat: true, illness: ["fever", "head_cold"] }));
+    expect(c).toMatchObject({ id: "x", feeling: 4, reasons: [], pain: true, heat: true, illness: ["fever", "head_cold"] });
   });
 
   it("tags describe the decision per day", () => {

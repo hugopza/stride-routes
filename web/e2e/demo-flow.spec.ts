@@ -17,10 +17,10 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
     await expect(page.getByRole("heading", { name: "El teu pla" })).toBeVisible();
     await expect(page.locator("[data-kind='run']").first()).toBeVisible();
     await expect(page.getByText(/Pla actualitzat/)).toBeVisible();
-    await expect(page.getByText(/core-0\.3\.3/)).toHaveCount(0);
+    await expect(page.getByText(/core-\d+\.\d+\.\d+/)).toHaveCount(0);
     await page.goto("/configuracio");
     await page.getByText("Informació tècnica").click();
-    await expect(page.getByTestId("tech-info")).toContainText(/core-0\.3\.3/);
+    await expect(page.getByTestId("tech-info")).toContainText(/core-\d+\.\d+\.\d+/);
   });
 
   test("home: tapping another day in the week strip shows that day's session", async ({ page }) => {
@@ -71,15 +71,15 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
     await expect(page.locator("[data-kind='run']").first()).toBeVisible();
   });
 
-  test("illness: proposal → accept puts the plan on a safety hold (no banners elsewhere)", async ({ page }) => {
+  test("illness: the plan goes on a safety hold at once (no banners elsewhere)", async ({ page }) => {
     await page.goto("/");
     await page.getByRole("button", { name: "Alguna cosa no va bé?" }).click();
     await page.getByRole("button", { name: "Estic malalt/a" }).click();
     await page.getByRole("button", { name: "Febre" }).click();
     await page.keyboard.press("Escape");
-    const card = page.getByTestId("safety-proposal");
-    await expect(card).toContainText("Et proposem");
-    await card.getByRole("button", { name: "Accepta el canvi" }).click();
+    const card = page.getByTestId("protection-notice");
+    await expect(card).toContainText("Què falta per tornar");
+    await card.getByRole("button", { name: "Entesos" }).click();
     await expect(card).toHaveCount(0);
     await expect(page.getByTestId("safety-chip")).toContainText("Aturat");
     await page.goto("/rendiment");
@@ -111,30 +111,19 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
     await expect(page.locator("[data-kind='run']").first()).toBeVisible();
   });
 
-  test("pain: proposal → 'Mantén el pla' keeps running sessions with a discreet tag", async ({ page }) => {
+  test("pain: running is paused at once, with what is missing and no 'keep' button", async ({ page }) => {
     await page.goto("/");
     await page.getByRole("button", { name: "Alguna cosa no va bé?" }).click();
     await page.getByRole("button", { name: "Tinc dolor o una molèstia" }).click();
     await page.keyboard.press("Escape");
-    const card = page.getByTestId("safety-proposal");
-    await expect(card).toContainText("Et proposem");
-    await card.getByRole("button", { name: "Mantén el pla" }).click();
-    await expect(card).toHaveCount(0);
-    await page.goto("/pla");
-    await expect(page.locator("[data-kind='run']").first()).toBeVisible();
-    await expect(page.getByTestId("session-tag").first()).toContainText("Mantinguda");
-  });
-
-  test("pain: proposal → accept suspends running and tags affected days", async ({ page }) => {
-    await page.goto("/");
-    await page.getByRole("button", { name: "Alguna cosa no va bé?" }).click();
-    await page.getByRole("button", { name: "Tinc dolor o una molèstia" }).click();
-    await page.keyboard.press("Escape");
-    await page.getByTestId("safety-proposal").getByRole("button", { name: "Accepta el canvi" }).click();
+    const notice = page.getByTestId("protection-notice");
+    await expect(notice).toContainText("Què falta per tornar");
+    await expect(page.getByRole("button", { name: "Mantén el pla" })).toHaveCount(0);
+    await notice.getByRole("button", { name: "Entesos" }).click();
+    await expect(notice).toHaveCount(0);
     await expect(page.getByTestId("safety-chip")).toBeVisible();
     await page.goto("/pla");
-    await expect(page.locator("[data-kind='run']")).toHaveCount(0);
-    await expect(page.getByTestId("session-tag").first()).toContainText("molèstia");
+    await expect(page.getByTestId("blocked-by-safety").first()).toBeAttached();
   });
 
   test("performance: coverage per metric and no 0 for missing volume", async ({ page }) => {

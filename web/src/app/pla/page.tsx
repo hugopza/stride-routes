@@ -392,7 +392,7 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
   const close = () => setSelectedId(null);
   const actions = usePlanActions(data, close);
 
-  const hold = data.engine.recovery.hold.active;
+  const hold = data.engine.recovery.hold.active || data.engine.recovery.runningSuspended || items.some((i) => i.type === "race" && i.blockedBySafety);
   const selected = items.find((i) => i.id === selectedId) ?? null;
   const raceDate = data.race?.startLocal.slice(0, 10) ?? null;
   const currentPhase = items.find((i) => i.date === data.today)?.phase ?? items[0]?.phase;

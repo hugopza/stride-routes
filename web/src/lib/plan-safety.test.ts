@@ -6,7 +6,7 @@ const v = (over: Partial<Violation> = {}): Violation => ({
   ruleId: "SAFE-004", severity: "error", category: "safety", date: "2027-01-14", itemIds: ["x"], message: "Dues sessions exigents seguides.", explanation: "Cal separació.", ...over,
 });
 const result = (over: Partial<ValidationResult> = {}): ValidationResult => ({
-  ok: true, violations: [], errors: [], warnings: [], infos: [], blockedBySafety: [], rulesVersion: "0.3.3", ...over,
+  ok: true, violations: [], errors: [], warnings: [], infos: [], blockedBySafety: [], rulesVersion: "0.5.0", ...over,
 });
 
 describe("plan safety (delegated to core validatePlan)", () => {
