@@ -23,7 +23,7 @@ describe('training: 14-day plan for synthetic user A (intermediate)', () => {
   it('covers 14 days with versioned metadata and passes the validator', () => {
     expect(plan.startDate).toBe(TODAY);
     expect(plan.endDate).toBe(addDays(TODAY, 13));
-    expect(plan).toMatchObject({ version: 1, parentId: null, engineVersion: '0.3.3', rulesVersion: '0.3.3', timezone: 'Europe/Madrid', reason: 'initial' });
+    expect(plan).toMatchObject({ version: 1, parentId: null, engineVersion: '0.5.0', rulesVersion: '0.5.0', timezone: 'Europe/Madrid', reason: 'initial' });
     for (let d = 0; d < 14; d++) expect(on(plan, addDays(TODAY, d)).length).toBeGreaterThan(0);
     const v = validatePlan(plan, { ...input });
     expect(v.ok).toBe(true);
@@ -133,16 +133,25 @@ describe('training: progression from completed runs', () => {
     const input = planInput();
     const plan = generatePlan(input);
     const ceiling = input.load.longestRun30d!.distanceM * 1.1;
-    // week 2 is NOT allowed to build on week 1's planned long run
-    for (const r of runs(plan)) expect(r.distanceM!).toBeLessThanOrEqual(ceiling);
+    // Only a later long run may count on the planned one before it, one step, and it says that it is provisional.
+    for (const r of week(plan, 0).filter((i) => i.kind === 'run')) expect(r.distanceM!).toBeLessThanOrEqual(ceiling);
+    const first = week(plan, 0).find((i) => i.sessionType === 'long')!.distanceM!;
+    for (const r of week(plan, 1).filter((i) => i.kind === 'run')) {
+      if (r.distanceM! <= ceiling) continue;
+      expect(r.sessionType).toBe('long');
+      expect(r.distanceM!).toBeLessThanOrEqual(first * 1.1);
+      expect(r.reasons.map((x) => x.key)).toContain('long_provisional');
+    }
     expect(Math.max(...week(plan, 1).map((i) => i.distanceM ?? 0))).toBeGreaterThan(input.load.longestRun30d!.distanceM);
-    // and the validator raises no SAFE-002 alert on generator output
-    expect(validatePlan(plan, { ...input }).violations.filter((v) => v.ruleId === 'SAFE-002')).toEqual([]);
+    // and the validator raises at most a notice, on a provisional long run only
+    const alerts = validatePlan(plan, { ...input }).violations.filter((v) => v.ruleId === 'SAFE-002');
+    expect(alerts.every((v) => v.severity === 'info')).toBe(true);
+    for (const id of alerts.flatMap((v) => v.itemIds)) expect(plan.items.find((i) => i.id === id)!.reasons.map((x) => x.key)).toContain('long_provisional');
     const wider = generatePlan(input, mergeRules({ training: { longRun: { stepPct: 5 } } }));
-    for (const r of runs(wider)) expect(r.distanceM!).toBeLessThanOrEqual(input.load.longestRun30d!.distanceM * 1.05);
+    for (const r of week(wider, 0).filter((i) => i.kind === 'run')) expect(r.distanceM!).toBeLessThanOrEqual(input.load.longestRun30d!.distanceM * 1.05);
   });
   it('PREF-020 range never forces a spike: the goal time does not inflate volume', () => {
-    const easy = generatePlan(planInput({ goal: null }, 'novice'));
+    const easy = generatePlan(planInput({ goal: { raceDate: addDays(TODAY, 80), distanceM: 21097.5, targetTimeS: 7200 } }, 'novice'));
     const ambitious = generatePlan(planInput({ goal: { raceDate: addDays(TODAY, 80), distanceM: 21097.5, targetTimeS: 4800 } }, 'novice'));
     expect(ambitious.summary.weeks.map((w) => w.runDistanceM)).toEqual(easy.summary.weeks.map((w) => w.runDistanceM));
   });
@@ -220,9 +229,9 @@ describe('training: phases and taper', () => {
       quality(generatePlan(planInput({ goal: { raceDate: addDays(TODAY, raceInDays), distanceM: 21097.5 }, preferences: { ...PREFS_A, allowTests: false } })).items)
         .map((r) => r.sessionType)
         .sort();
-    expect(types(120)).toEqual(['progressive', 'tempo']);
-    expect(types(70)).toEqual(['intervals', 'tempo']);
-    expect(types(35)).toEqual(['hm_specific', 'tempo']);
+    // Strategy D: capacity work first, tempo with a faster session now and then.
+    for (const far of [120, 70]) for (const t of types(far)) expect(['tempo', 'intervals'], `${far}`).toContain(t);
+    expect(types(28)).toContain('hm_specific'); // race block: from the week after the test
   });
 });
 
@@ -366,8 +375,12 @@ describe('training: safety holds and stop/return paths (rules v0.2.0)', () => {
     expect(on(plan, TODAY).filter((i) => i.blockedBySafety !== true).map((i) => i.kind)).toEqual([]);
     expect(on(plan, TODAY).every((i) => i.blockedBySafety === true)).toBe(true);
     expect(on(plan, addDays(TODAY, 1)).some((i) => i.isHard)).toBe(false);
-    expect(runs(plan).filter((r) => r.date > TODAY).length).toBeGreaterThan(0);
     noErrors(plan, input);
+    // the pause waits for the runner; with both answers the next day, the week is there again
+    expect(runs(plan).filter((r) => r.date > TODAY && r.blockedBySafety !== true)).toEqual([]);
+    const next = addDays(TODAY, 1);
+    const back = planInput({ startDate: next, checkIns: [{ date: TODAY, heatSymptoms: true }, { date: next, heatReturn: { symptomFree: true, conditionsOk: true } }] });
+    expect(runs(generatePlan(back)).length).toBeGreaterThan(0);
     // a plan that still trains that day is an error
     const v = validatePlan(base, { ...input });
     expect(v.errors.some((e) => e.ruleId === 'SAFE-008' && e.date === TODAY)).toBe(true);
@@ -638,5 +651,16 @@ describe('training: session library', () => {
       }
     }
     expect(DEFAULT_STRENGTH_SPLIT.find((t) => t.key === 'legs_core')!.legsLoad).toBe('moderate');
+  });
+});
+
+describe('race week with three runs a week', () => {
+  it('keeps its short session at race pace: the race is one of the runs, it does not take the session away', () => {
+    for (const ahead of [6, 13]) {
+      const p = generatePlan(planInput({ goal: { raceDate: addDays(TODAY, ahead), distanceM: 21097.5, targetTimeS: 6300 }, preferences: { ...planInput().preferences, runDaysPerWeek: { min: 3, max: 3 } } }));
+      const last = p.items.filter((i) => i.kind === 'run' && i.date > addDays(TODAY, ahead - 7) && i.date < addDays(TODAY, ahead));
+      expect(last.filter((i) => i.isHard || i.sessionType === 'taper').length, `${ahead}`).toBe(1);
+      expect(last.length, `${ahead}`).toBeGreaterThanOrEqual(2);
+    }
   });
 });

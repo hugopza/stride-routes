@@ -1,8 +1,8 @@
 /**
  * Per-kilometre splits and work blocks from the per-second recording of a run.
  *
- * Display only: nothing here feeds paces, load, predictions or plans. It therefore has its own
- * version (a change must not trigger the plan rebuild tied to ENGINE_VERSION).
+ * Nothing here feeds paces, load or predictions, so it has its own version. The only link with
+ * the plan is `assessSessions`: whether the planned blocks came out (HEUR-021).
  *
  * Pauses: a stop of at least `pauseMinS` (the watch stopped recording, or it did not move) is
  * taken OUT of every time used for pace and reported apart (`pausedS`). Shorter stops stay in:

@@ -104,7 +104,7 @@ export const SESSION_LIBRARY: Record<RunSessionType, RunSessionTemplate> = {
     continuous: false,
     warmupMin: 15,
     cooldownMin: 10,
-    variants: [reps(2, 15, 3, 'threshold'), reps(3, 10, 2, 'threshold'), reps(3, 8, 2, 'threshold'), reps(2, 8, 2, 'threshold'), reps(2, 6, 2, 'threshold')],
+    variants: [reps(4, 8, 2, 'threshold'), reps(2, 15, 3, 'threshold'), reps(3, 10, 2, 'threshold'), reps(3, 8, 2, 'threshold'), reps(2, 10, 2, 'threshold'), reps(2, 8, 2, 'threshold'), reps(2, 6, 2, 'threshold')],
     rpe: { min: 6, max: 7 },
     purpose: t('purpose.tempo', 'Millorar el ritme sostenible prop del llindar, de forma controlada (no és un test).'),
     shortening: t('shorten.tempo', 'Treu una repetició o escurça els blocs; mantén escalfament i tornada a la calma.'),
@@ -175,7 +175,7 @@ export const SESSION_LIBRARY: Record<RunSessionType, RunSessionTemplate> = {
   },
   goal_pace: {
     type: 'goal_pace',
-    title: 'Ritme objectiu',
+    title: 'Ritme de cursa',
     intensity: 'hard',
     isHard: true,
     continuous: false,
@@ -200,7 +200,7 @@ export const SESSION_LIBRARY: Record<RunSessionType, RunSessionTemplate> = {
       reps(6, 1, 2, 'goal'),
     ],
     rpe: { min: 6, max: 8 },
-    purpose: t('purpose.goal_pace', 'Acostumar el cos al ritme de l’objectiu, amb una mica més de temps cada cop.'),
+    purpose: t('purpose.goal_pace', 'Acostumar el cos al ritme de la cursa, amb una mica més de temps cada cop.'),
     shortening: t('shorten.goal_pace', 'Treu un bloc abans que córrer més ràpid els altres.'),
     adaptations: [t('adapt.goal_pace_stop', 'Si passes de RPE 8 o el ritme cau, deixa els blocs i acaba suau: és informació útil, no un fracàs.'), ...COMMON_ADAPT],
   },
@@ -354,8 +354,8 @@ export function buildRunSession(type: RunSessionType, opts: BuildRunSessionOptio
     for (const raw of variant) {
       const b = { ...raw, zone: zoneOf(raw.zone) };
       const pace = zonePace(b.zone);
-      const workDistanceM = b.workDistanceM ?? (type === 'test' ? (opts.testDistanceM ?? rules.training.tests.distanceM) : null);
-      const distBased = b.workDistanceM !== undefined && workDistanceM !== null;
+      const workDistanceM = type === 'test' ? (opts.testDistanceM ?? rules.training.tests.distanceM) : (b.workDistanceM ?? null);
+      const distBased = workDistanceM !== null;
       const workMin = distBased ? ((workDistanceM as number) / 1000) * pace / 60 : (b.workMin as number);
       const recTotal = b.recoveryMin * Math.max(0, b.reps - 1);
       minutes += b.reps * workMin + recTotal;
@@ -484,6 +484,37 @@ export const DEFAULT_STRENGTH_SPLIT: StrengthTemplate[] = [
     ],
   },
 ];
+
+const part = (key: string, exercises: number[], sets?: number) => {
+  const tpl = DEFAULT_STRENGTH_SPLIT.find((t) => t.key === key) as StrengthTemplate;
+  return exercises.map((i) => ({ ...(tpl.exercises[i] as StrengthExercise), ...(sets ? { sets } : {}) }));
+};
+
+/**
+ * Built-in split for the sessions a week really holds: every muscle group is trained and, from
+ * two sessions on, chest twice. Legs stay as maintenance, far from failure. With four or more
+ * the full split is used. No weekday preferences: the planner puts each one where it fits.
+ */
+export function strengthSplitFor(sessions: number): StrengthTemplate[] {
+  if (sessions >= 4) return DEFAULT_STRENGTH_SPLIT;
+  const tpl = (key: string, title: string, muscleGroups: StrengthTemplate['muscleGroups'], legsLoad: StrengthTemplate['legsLoad'], exercises: StrengthExercise[]): StrengthTemplate => ({ key, title, muscleGroups, legsLoad, durationMin: 60, exercises });
+  if (sessions === 3) {
+    return [
+      tpl('chest_back', 'Pit i esquena', ['chest', 'back'], 'none', [...part('chest_triceps', [0, 1]), ...part('back_biceps_core', [0, 1, 2])]),
+      tpl('legs_core_light', 'Cames i core (manteniment)', ['legs', 'core'], 'moderate', part('legs_core', [0, 1, 3, 4, 5])),
+      tpl('chest_shoulders_arms', 'Pit, espatlla i braços', ['chest', 'shoulders', 'arms'], 'none', [...part('chest_shoulders', [0, 2, 3]), ...part('back_biceps_core', [3]), ...part('chest_triceps', [3])]),
+    ];
+  }
+  if (sessions === 2) {
+    return [
+      tpl('upper_core', 'Pit, espatlla, braços i core', ['chest', 'shoulders', 'arms', 'core'], 'none', [...part('chest_triceps', [0]), ...part('chest_shoulders', [2]), ...part('back_biceps_core', [3]), ...part('chest_triceps', [3]), ...part('legs_core', [4])]),
+      tpl('legs_back_chest', 'Cames, esquena i pit', ['legs', 'back', 'chest'], 'moderate', [...part('legs_core', [0, 1], 2), ...part('back_biceps_core', [1]), ...part('chest_shoulders', [1]), ...part('legs_core', [3], 2)]),
+    ];
+  }
+  return [
+    tpl('full_body', 'Cos sencer', ['legs', 'chest', 'back', 'shoulders', 'arms', 'core'], 'moderate', [...part('chest_triceps', [0], 3), ...part('back_biceps_core', [1]), ...part('legs_core', [0, 3], 2), ...part('chest_shoulders', [2], 2), ...part('back_biceps_core', [3], 2), ...part('legs_core', [4], 2)]),
+  ];
+}
 
 const allDay = { windows: [{ startMin: 7 * 60, endMin: 22 * 60 }], gymOpen: true };
 

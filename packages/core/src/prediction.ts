@@ -22,6 +22,7 @@ import { DEFAULT_RULES, RULE_IDS } from './rules';
 import { diffDays } from './dates';
 import { clone, deepFreeze, hashString, stableStringify } from './hash';
 import { formatDistance, formatDuration } from './units';
+import { effortTimeS, formEstimate, formTimeAt } from './estimate';
 import { ENGINE_VERSION } from './version';
 
 /**
@@ -67,30 +68,17 @@ interface Candidate {
   declared: boolean;
 }
 
-/**
- * Time that represents an effort (only with `trainingEvidence: 'floor'`). Races and tests are
- * timed on the clock. In a training run a short stop (a traffic light) is ignored; with longer
- * stops the whole time counts, because the rest helped.
- */
-function effortTimeS(a: ClassifiedActivity, rules: RulesConfig): number | null {
-  const elapsed = a.elapsedTimeS ?? a.movingTimeS;
-  if (a.classification.effortKind === 'max_test' || a.movingTimeS === null || elapsed === null) return elapsed;
-  const stopPct = ((elapsed - a.movingTimeS) / elapsed) * 100;
-  return stopPct >= 0 && stopPct <= rules.prediction.floor.shortStopPct ? a.movingTimeS : elapsed;
-}
-
-function candidates(input: PredictionInput, rules: RulesConfig): Candidate[] {
+function candidates(input: PredictionInput, rules: RulesConfig, used: ReadonlySet<string>): Candidate[] {
   const p = rules.prediction;
   const out: Candidate[] = [];
   for (const a of input.efforts) {
     const ek = a.classification.effortKind;
-    // Tests and races are timed on the clock: elapsed first.
-    const time = p.trainingEvidence === 'floor' ? effortTimeS(a, rules) : (a.elapsedTimeS ?? a.movingTimeS);
+    const time = effortTimeS(a, rules);
     if (!ek || a.localDate === null || a.distanceM === null || time === null) continue;
     if (a.sport !== 'run') continue;
     if (a.localDate > input.asOf) continue; // never use the future
     if (a.fatiguedContext) continue; // SAFE-005: fatigued key result is ineligible
-    if (diffDays(input.asOf, a.localDate) > p.maxAgeDays) continue;
+    if (diffDays(input.asOf, a.localDate) > p.maxAgeDays && !used.has(a.id)) continue;
     if (a.distanceM < p.minSourceDistanceM) continue;
     if (a.flags.some((f) => f.code === 'implausible_pace' || f.severity === 'error')) continue;
     out.push({ activityId: a.id, localDate: a.localDate, distanceM: a.distanceM, timeS: time, effortKind: ek, isOfficialRace: a.isOfficialRace, declared: a.classification.effortDeclared });
@@ -128,19 +116,14 @@ const scenarioAssumption = (key: string, text: string): Reason => ({ key, text, 
  *    excluded only by ratio is listed as `exploratory` and never used.
  * 2. Ranking: kind (official race > max test > controlled > estimate), distance-ratio
  *    closeness, recency.
- * 3. Selection: the top-ranked effort is the selected source (`primary`). If another
- *    eligible equivalent is more than `disagreementPct` slower, the slower one is the
- *    estimate shown and the reason is given. No blending, no hidden factors.
+ * 3. Value: the single form estimate (`formEstimate`), the same one that sets the paces. The
+ *    effort behind it is `primary`. It gets worse only on real evidence, never with time.
  * 4. Safety gate: with `safetyHoldActive` the card is `onHold` and no test is suggested.
- * Bounds (HEUR-004) differ only in the Riegel exponent and are labelled by resulting
- * time; never probabilities. Confidence (HEUR-003) is data coverage of the selected source.
+ * Bounds (HEUR-004) come from the exponent and a fixed margin, wider when the evidence is
+ * old or in doubt; never probabilities. Confidence (HEUR-003) is data coverage of the selected source.
  */
 export function predict(input: PredictionInput, rulesIn: RulesConfig = DEFAULT_RULES): Prediction {
-  // Proposal switched off by default: a wider distance limit for training evidence.
-  const floorMode = rulesIn.prediction.trainingEvidence === 'floor';
-  const rules: RulesConfig = floorMode
-    ? { ...rulesIn, prediction: { ...rulesIn.prediction, maxDistanceRatio: rulesIn.prediction.floor.maxDistanceRatio } }
-    : rulesIn;
+  const rules = rulesIn;
   const p = rules.prediction;
   for (const k of [p.riegelK, p.kLow, p.kHigh]) {
     if (!(k >= p.kRange.min && k <= p.kRange.max)) throw new Error(`predict: exponent ${k} outside allowed range`);
@@ -160,7 +143,12 @@ export function predict(input: PredictionInput, rulesIn: RulesConfig = DEFAULT_R
     rulesVersion: rules.version,
   };
   const targets = intermediateTargets(input, rules);
-  const cands = candidates(input, rules);
+  const est = formEstimate(input.efforts, input.asOf, rules, {
+    targetDistanceM: target,
+    ...(input.confirmedInactivity ? { confirmedInactivity: input.confirmedInactivity } : {}),
+    ...(input.excludeDates ? { excludeDates: input.excludeDates } : {}),
+  });
+  const cands = candidates(input, rules, new Set(est?.usedIds ?? []));
 
   const insufficient = (contribs: PredictionContribution[]): Prediction => {
     const insufficiency: Reason[] = [
@@ -243,47 +231,22 @@ export function predict(input: PredictionInput, rulesIn: RulesConfig = DEFAULT_R
       a.activityId.localeCompare(b.activityId),
   );
   const eligible = contributions.filter((c) => !c.exploratory);
-  if (eligible.length === 0) return insufficient(contributions);
-  // Selected source: top-ranked eligible effort. Confidence is computed on it.
-  let selected = eligible[0] as PredictionContribution;
-  // Floor mode: without a race or test, training runs only show what the runner can do at
-  // least. Among the runs close to the best one, the closest distance is the source.
-  const training = floorMode ? eligible.filter((c) => c.effortKind === 'controlled') : [];
-  const quickest = (list: PredictionContribution[]) => list.reduce<PredictionContribution | null>((m, c) => (m === null || c.equivalentTimeS < m.equivalentTimeS ? c : m), null);
-  // Runs much shorter than the target widen the fast end, but decide only when there is nothing longer.
-  const ratioOf = (c: PredictionContribution) => Math.max(target / c.distanceM, c.distanceM / target);
-  const near = training.filter((c) => ratioOf(c) <= rulesIn.prediction.maxDistanceRatio);
-  const pool = near.length > 0 ? near : training;
-  const fastestTraining = quickest(pool);
-  const trainingOnly = floorMode && selected.effortKind === 'controlled' && fastestTraining !== null;
-  const cluster = trainingOnly ? pool.filter((c) => c.equivalentTimeS <= (fastestTraining as PredictionContribution).equivalentTimeS * (1 + p.floor.clusterPct / 100)) : [];
-  if (trainingOnly) selected = cluster[0] as PredictionContribution; // `eligible` is sorted by distance closeness
-  selected.primary = true;
-  // A secondary eligible equivalent slower by more than disagreementPct → the slower one is shown.
-  let primary = selected;
-  for (const c of eligible) {
-    if (floorMode && c.effortKind !== 'max_test') continue; // never a ceiling
-    if ((c.equivalentTimeS - selected.equivalentTimeS) / selected.equivalentTimeS > p.disagreementPct / 100 && c.equivalentTimeS > primary.equivalentTimeS) {
-      primary = c;
-    }
-  }
-  const disagreement: PredictionContribution | null = primary === selected ? null : primary;
+  const primary = eligible.find((c) => c.activityId === est?.primaryId);
+  if (!est || !primary) return insufficient(contributions);
+  const selected = primary;
+  primary.primary = true;
 
-  // ── scenarios (exponent only)
+  // ── scenarios
   const ratio = target / primary.distanceM;
-  const tK = (k: number) => primary.timeS * Math.pow(ratio, k);
-  // Between the two ends of the evidence, not simply the fastest run.
-  const anchor = trainingOnly ? (fastestTraining as PredictionContribution) : primary;
-  const expected = trainingOnly ? Math.sqrt(primary.equivalentTimeS * anchor.equivalentTimeS) : tK(p.riegelK);
-  const candA = tK(p.kLow);
-  const candB = tK(p.kHigh);
+  const expected = formTimeAt(est, target, rules);
+  const tK = (k: number) => (expected / Math.pow(ratio, p.riegelK)) * Math.pow(ratio, k);
   const v = p.dayToDayVariationPct;
-  const weak = trainingOnly && cluster.length < 2 ? p.floor.weakSpreadPct / 100 : 0;
-  const anchorFast = floorMode ? Math.min(Infinity, ...training.map((c) => c.equivalentTimeS * Math.pow(ratioOf(c), p.kLow - p.riegelK))) : Infinity;
-  const fast = Math.min(candA, candB, expected, anchorFast) * (1 - v - weak);
-  const slow = Math.max(candA, candB, expected) * (1 + v + weak);
-  const fastK = candA <= candB ? p.kLow : p.kHigh;
-  const slowK = candA <= candB ? p.kHigh : p.kLow;
+  const ruled = est.basis === 'measured';
+  const margin = ruled ? { fastPct: p.range.measuredPct, slowPct: p.range.measuredPct } : p.range;
+  const fastK = tK(p.kLow) <= tK(p.kHigh) ? p.kLow : p.kHigh;
+  const slowK = fastK === p.kLow ? p.kHigh : p.kLow;
+  const fast = Math.min(tK(fastK), expected * (1 - margin.fastPct / 100)) * (1 - v);
+  const slow = Math.max(tK(slowK), expected * (1 + margin.slowPct / 100)) * (1 + v + est.slowExtraPct / 100);
   const scenarioKind: PredictionKind = raceDate && raceDate > input.asOf ? 'conditional_projection' : 'current_form_estimate';
   const horizon =
     scenarioKind === 'conditional_projection'
@@ -303,7 +266,7 @@ export function predict(input: PredictionInput, rulesIn: RulesConfig = DEFAULT_R
     v > 0 ? [scenarioAssumption('variation', `Variació del dia de ±${(v * 100).toFixed(1)} % (supòsit configurable, no una probabilitat).`)] : [];
   const scenarios: PredictionScenario[] = [
     mk('conservative', slow, slowK, [
-      scenarioAssumption('k_conservative', `Exponent de Riegel ${slowK}: la resistència no acompanya del tot l’extrapolació de distància.`),
+      scenarioAssumption('k_conservative', `Exponent de Riegel ${slowK}, i com a mínim un ${margin.slowPct} % més lent: la resistència no acompanya del tot.`),
       scenarioAssumption('adherence_partial', 'Adherència irregular al pla o recuperació pobra.'),
       ...varNote,
     ]),
@@ -312,7 +275,7 @@ export function predict(input: PredictionInput, rulesIn: RulesConfig = DEFAULT_R
       scenarioAssumption('adherence_ok', 'Es manté la forma actual amb adherència normal i volum suficient per a la distància.'),
     ]),
     mk('optimistic', fast, fastK, [
-      scenarioAssumption('k_optimistic', `Exponent de Riegel ${fastK}: bona base aeròbica i tirades llargues suficients.`),
+      scenarioAssumption('k_optimistic', `Exponent de Riegel ${fastK}, i com a mínim un ${margin.fastPct} % més ràpid: bona base aeròbica i tirades llargues suficients.`),
       scenarioAssumption('adherence_full', 'Adherència completa, bona recuperació i bon dia.'),
       ...varNote,
     ]),
@@ -333,8 +296,7 @@ export function predict(input: PredictionInput, rulesIn: RulesConfig = DEFAULT_R
   const weeks = input.load ? input.load.weeksWithRuns8 : null;
   const longest = input.load ? input.load.longestRun42dM : null;
   const isMax = selected.effortKind === 'max_test';
-  const guessed = floorMode && cands.find((c) => c.activityId === selected.activityId)?.declared === false;
-  const isReal = selected.effortKind !== 'estimate' && !guessed;
+  const isReal = selected.effortKind !== 'estimate';
   const pct = (n: number) => `${Math.round(n)} %`;
   const crit = (id: string, met: boolean, yes: string, no: string): ConfidenceCriterion => ({ id, met, text: met ? yes : no });
   const criteria: ConfidenceCriterion[] = [
@@ -398,12 +360,21 @@ export function predict(input: PredictionInput, rulesIn: RulesConfig = DEFAULT_R
     assumption('no_probabilities', 'Els escenaris són supòsits explícits; no s’hi assignen probabilitats.'),
     assumption('not_a_promise', 'Cap predicció és una promesa de marca.'),
   ];
-  if (disagreement) {
+  if (est.pending) {
     assumptions.push({
-      key: 'conservative_source',
+      key: 'worse_mark_part',
       ruleId: RULE_IDS.predictionSource,
-      text: `Un altre esforç elegible (${formatDistance(disagreement.distanceM)} en ${formatDuration(disagreement.timeS)}, fa ${disagreement.ageDays} dies) dona un equivalent més d’un ${p.disagreementPct} % més lent que la font seleccionada: es mostra l’estimació més lenta i es llisten totes dues.`,
+      text: `L’última marca és més d’un ${p.mark.fullDropPct} % pitjor que l’anterior. De moment compta en part, fins que una altra prova ho confirmi.`,
     });
+  }
+  if (est.reasons.includes('comparable_runs')) {
+    assumptions.push({ key: 'comparable_runs', ruleId: RULE_IDS.predictionSource, text: 'Diverses sortides suaus comparables et costen més que abans: l’estimació baixa una mica. Un control ho aclariria.' });
+  }
+  if (est.reasons.includes('confirmed_break')) {
+    assumptions.push({ key: 'confirmed_break', ruleId: RULE_IDS.predictionSource, text: 'Has estat dies sense córrer i l’estimació ho té en compte.' });
+  }
+  if (est.slowExtraPct > 0 && !est.pending) {
+    assumptions.push({ key: 'wider_range', ruleId: RULE_IDS.predictionSource, text: 'Fa temps que no hi ha cap referència nova: el valor no canvia, però el marge és més ample.' });
   }
   if (contributions.some((c) => c.exploratory)) {
     assumptions.push({

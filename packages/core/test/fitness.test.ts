@@ -181,7 +181,7 @@ describe('fitness: profile, ranges, dedupe', () => {
     expect(p.basis?.activityId).toBe('test5k');
     expect(p.confidence).toBe('high');
     // threshold pace = pace of the Riegel-equivalent 60-minute effort
-    const d60 = 5000 * Math.pow(3600 / 1260, 1 / 1.06);
+    const d60 = 5000 * Math.pow(3600 / 1260, 1 / 1.07);
     expect(p.thresholdPaceSPerKm).toBeCloseTo(3600 / (d60 / 1000), 6);
     const zone = (z: string) => p.paceRanges.find((r) => r.zone === z)!;
     expect(zone('easy').paceSPerKm!.min).toBeCloseTo(p.thresholdPaceSPerKm! * 1.2, 6);

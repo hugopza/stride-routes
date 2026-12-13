@@ -227,9 +227,9 @@ describe('SAFE-001 recovery status from check-ins', () => {
     expect(done.maxRunMinutes).toBeNull();
     expect(done.status).toBe('ok');
   });
-  it('mild pain below the threshold does not restrict by itself', () => {
+  it('mild pain below the threshold only holds new intensity back (0.5.0)', () => {
     const r = evaluateRecovery([ci(T, { pain: { location: 'turmell', severity: 2 } })], T);
-    expect(r.status).toBe('ok');
+    expect(r).toMatchObject({ status: 'caution', intensityPaused: true, runningSuspended: false, qualityPaused: false, noHardUntil: null, volumeFactor: 1, evaluationRecommended: false });
   });
   it('SAFE-001 missing NRS is treated conservatively', () => {
     const r = evaluateRecovery([ci(T, { pain: { location: 'maluc' } })], T);

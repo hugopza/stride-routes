@@ -4,6 +4,7 @@ import { WEEKDAYS, addDays, diffDays } from '../src/dates';
 import { classifyActivities, deriveFitnessProfile, normalizeActivities } from '../src/fitness';
 import { computeLoad } from '../src/load';
 import { predict } from '../src/prediction';
+import { assessSessions } from '../src/outcomes';
 import { buildSeason, goalPaceDose, goalPaceRange, goalPaceSPerKm } from '../src/season';
 import { generatePlan } from '../src/training';
 import { validatePlan } from '../src/validator';
@@ -47,7 +48,8 @@ function roll(history: RawActivity[], goal: RaceGoal, over: Partial<PlanInput> =
       raws.push({ id: `lived-${day}`, source: 'demo', sport: 'Run', start: day, distance: { value: i.distanceM as number, unit: 'm' }, movingTime: t, elapsedTime: t, declaredKind: i.sessionType === 'long' ? 'long' : i.isHard ? 'quality' : 'easy' });
     }
     const today = addDays(day, 1);
-    const input = inputFor(raws, today, { goal, ...over });
+    const seen = classifyActivities(normalizeActivities(raws), { asOf: day });
+    const input = inputFor(raws, today, { goal, outcomes: assessSessions({ items: plan.items.filter((i) => i.date < today), activities: seen, asOf: today }), ...over });
     const r = replan({ previous: plan, events: [], input, today, createdAt: CREATED_AT });
     errors.push(...validatePlan(r.version, r.validationContext).errors.map((e) => `${today} ${e.ruleId} ${e.message}`));
     plan = r.version;
@@ -101,11 +103,14 @@ describe('season: outline built backwards from race day (HEUR-016)', () => {
     expect(s.peakLongRunM).toBeLessThanOrEqual((80 * 60 * 1000) / 350 + 1);
     expect(s.notes.map((n) => n.key)).toContain('season_long_day');
   });
-  it('an extreme goal keeps its pace but shortens the repetitions', () => {
+  it('an extreme goal stays written down, but the work is done at the pace the form supports', () => {
     const extreme = { ...goal, targetTimeS: 4200 };
     const s = buildSeason({ startDate: TODAY, goal: extreme, load: input.load, easyPaceSPerKm: 350, thresholdPaceSPerKm: 270, runDaysPerWeek: 4 })!;
     expect(s.goalPaceSPerKm).toBeCloseTo(4200 / 21.0975, 3);
-    expect(Math.max(...s.weeks.map((w) => w.goalPaceMin ?? 0))).toBeLessThan(Math.max(...season.weeks.map((w) => w.goalPaceMin ?? 0)));
+    expect(s.racePace).toMatchObject({ basis: 'form', goalPaceSPerKm: s.goalPaceSPerKm });
+    expect(s.racePace.workingPaceSPerKm!).toBeGreaterThan(s.goalPaceSPerKm! * 1.1);
+    expect(s.racePace.workingPaceSPerKm).toBe(season.racePace.formPaceSPerKm);
+    expect(Math.max(...s.weeks.map((w) => w.goalPaceMin ?? 0))).toBeLessThanOrEqual(Math.max(...season.weeks.map((w) => w.goalPaceMin ?? 0)));
   });
   it('has checkpoints in date order and no race → no outline', () => {
     expect(season.checkpoints.length).toBeGreaterThanOrEqual(3);
@@ -120,13 +125,15 @@ describe('season: a plan lived day by day up to the race', () => {
   const runs = plan.items.filter((i) => i.kind === 'run' && i.date < goal.raceDate);
 
   it('never breaks a safety rule on the way', () => expect(errors).toEqual([]));
-  it('1) goal-pace work progresses', () => {
+  it('1) capacity first, then race-pace work that progresses', () => {
     const perWeek = Array.from({ length: 12 }, (_, w) => runs.filter((i) => i.date >= addDays(TODAY, w * 7) && i.date < addDays(TODAY, w * 7 + 7)).reduce((s, i) => s + goalMin(i), 0));
-    const early = Math.max(...perWeek.slice(0, 4));
-    const late = Math.max(...perWeek.slice(6, 10));
-    expect(early).toBeGreaterThan(0);
-    expect(late).toBeGreaterThanOrEqual(early * 1.5);
-    expect(late).toBeGreaterThanOrEqual(30);
+    const key = (w: number) => runs.filter((i) => i.date >= addDays(TODAY, w * 7) && i.date < addDays(TODAY, w * 7 + 7)).map((i) => i.sessionType);
+    for (let w = 0; w < 5; w++) expect(key(w).some((t) => t === 'tempo' || t === 'intervals'), `week ${w}`).toBe(true);
+    expect(Math.max(...perWeek.slice(0, 5))).toBe(0);
+    const specific = perWeek.slice(6, 11).filter((m) => m > 0);
+    expect(specific.length).toBeGreaterThanOrEqual(3);
+    expect(Math.max(...specific)).toBeGreaterThanOrEqual(30);
+    expect(Math.max(...specific)).toBeGreaterThanOrEqual(specific[0]!);
   });
   it('2) the long run grows to a distance that prepares for the race', () => {
     const longs = runs.filter((i) => i.sessionType === 'long');
@@ -251,13 +258,16 @@ describe('four runs and three gym sessions in one week (PREF-001, HEUR-013)', ()
       const p = generatePlan(inputFor(raws.map((r) => ({ ...r, start: addDays(String(r.start), s) })), start, { goal: { ...goal, raceDate: addDays(goal.raceDate, s) }, ...over }));
       for (const from of [start, addDays(start, 7)]) {
         const w = week(p, from);
-        expect(days(w, 'run'), `${start} ${from}`).toHaveLength(3);
+        // HEUR-018: with 9 km done the days before, the first seven days may only have room for two.
+        const n = days(w, 'run').length;
+        expect(n, `${start} ${from}`).toBeLessThanOrEqual(3);
+        expect(n, `${start} ${from}`).toBeGreaterThanOrEqual(from === start ? 2 : 3);
         expect(days(w, 'strength').length, `${start} ${from}`).toBe(3);
-        expect(new Set([...days(w, 'run'), ...days(w, 'strength')]).size).toBe(6);
-        expect(days(w, 'rest')).toHaveLength(1);
+        expect(new Set([...days(w, 'run'), ...days(w, 'strength')]).size).toBe(n + 3);
+        expect(days(w, 'rest')).toHaveLength(4 - n);
         const long = w.find((i) => i.sessionType === 'long')!;
         const total = w.reduce((a, i) => a + (i.kind === 'run' ? i.distanceM! : 0), 0);
-        expect(long.distanceM!, `${start} ${from}`).toBeGreaterThanOrEqual(total * 0.45);
+        expect(long.distanceM!, `${start} ${from}`).toBeGreaterThanOrEqual(total * 0.44);
       }
       expect(validatePlan(p, { ...inputFor(raws, start, { goal, ...over }) }).errors).toEqual([]);
       const note = p.summary.notes.find((n) => n.key === 'run_days_short')!;
@@ -282,7 +292,7 @@ describe('four runs and three gym sessions in one week (PREF-001, HEUR-013)', ()
       if (!test) expect(long(b!), `week ${w}`).toBeGreaterThanOrEqual(long(a!) * 0.98);
     }
   });
-  it('lived to race day: no safety error, the fourth run comes in and stays, gym gives way, no jump', () => {
+  it('lived to race day: no safety error, the fourth run comes in when it fits, gym gives way, no jump', () => {
     const { plan, errors } = roll(raws, goal, over);
     expect(errors).toEqual([]);
     const km: number[] = [];
@@ -295,7 +305,13 @@ describe('four runs and three gym sessions in one week (PREF-001, HEUR-013)', ()
       km.push(items.filter((i) => i.kind === 'run').reduce((a, i) => a + i.distanceM!, 0));
     }
     expect(counts.indexOf(4)).toBeGreaterThan(0);
-    expect(counts.slice(counts.indexOf(4)).every((n) => n === 4), `${counts}`).toBe(true);
+    // HEUR-019: afterwards it is only missing when the easy running left does not give two runs of 25 min.
+    for (let w = counts.indexOf(4); w < counts.length; w++) {
+      if (counts[w]! >= 4) continue;
+      const easy = week(plan, addDays(TODAY, w * 7)).filter((i) => i.kind === 'run' && i.sessionType === 'easy');
+      const pace = easy[0]!.run!.paceSPerKm!;
+      expect(easy.reduce((a, i) => a + i.distanceM!, 0), `week ${w}: ${counts}`).toBeLessThan((2 * 25 * 60 * 1000) / ((pace.min + pace.max) / 2) + 500);
+    }
     for (let w = 1; w < km.length; w++) expect(km[w]!, `week ${w}: ${km}`).toBeLessThanOrEqual(Math.max(...km.slice(0, w)) * 1.15 + 100);
     const three = roll(raws, goal, { ...over, preferences: { ...prefs, runDaysPerWeek: { min: 3, max: 3 } } });
     const total = (p: PlanVersion) => weekKm(p, TODAY);
@@ -328,24 +344,20 @@ describe('effort stopped early', () => {
   });
 });
 
-describe('prediction proposal (trainingEvidence: floor), off by default', () => {
+describe('undeclared training as evidence (HEUR-002)', () => {
   const asOf = addDays(TODAY, -1);
-  const on = { ...DEFAULT_RULES, prediction: { ...DEFAULT_RULES.prediction, trainingEvidence: 'floor' as const } };
   const acts = (raws: RawActivity[]) => classifyActivities(normalizeActivities(raws), { asOf });
   const controlled = (back: number, km: number, pace: string, extra: Partial<RawActivity> = {}) => run(addDays(TODAY, -back), km, pace, { declaredKind: 'quality', declaredEffort: 'controlled', ...extra });
-  const go = (raws: RawActivity[], rules = DEFAULT_RULES) => predict({ efforts: acts(raws), asOf, targetDistanceM: 21097.5 }, rules);
-  it('is off by default', () => expect(DEFAULT_RULES.prediction.trainingEvidence).toBe('selected'));
-  it('a controlled run no longer works as a ceiling', () => {
-    const raws = [controlled(5, 10, '4:40'), controlled(9, 14, '5:10')];
-    const before = go(raws);
-    const after = go(raws, on);
-    expect(after.expectedTimeS!).toBeLessThan(before.expectedTimeS!);
-    expect(after.range!.fastS).toBeLessThan(after.expectedTimeS!);
-    expect(after.range!.slowS).toBeGreaterThan(after.expectedTimeS!);
+  const go = (raws: RawActivity[]) => predict({ efforts: acts(raws), asOf, targetDistanceM: 21097.5 });
+  it('a slower controlled run is not a ceiling', () => {
+    const fast = go([controlled(5, 10, '4:40')]);
+    const both = go([controlled(5, 10, '4:40'), controlled(9, 14, '5:10')]);
+    expect(both.expectedTimeS!).toBeCloseTo(fast.expectedTimeS!, 6);
+    expect(both.range!.fastS).toBeLessThan(both.expectedTimeS!);
+    expect(both.range!.slowS).toBeGreaterThan(both.expectedTimeS!);
   });
   it('a real test still decides', () => {
-    const raws = [test5k(addDays(TODAY, 30), '21:30'), controlled(9, 14, '5:10')];
-    const source = (p: ReturnType<typeof go>) => p.contributions.find((c) => c.primary)?.activityId;
-    expect(source(go(raws, on))).toBe(source(go(raws)));
+    const t = test5k(addDays(TODAY, 30), '21:30');
+    expect(go([t, controlled(9, 14, '5:10')]).contributions.find((c) => c.primary)?.activityId).toBe(String(t.id));
   });
 });

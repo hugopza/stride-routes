@@ -18,7 +18,8 @@ import type {
 import { DEFAULT_RULES, RULE_IDS } from './rules';
 import { addDays, diffDays, weekdayOf } from './dates';
 import { stableStringify } from './hash';
-import { checkSessionSpike, evaluateRecovery } from './load';
+import { loadSeries, rollingCapM, windowM } from './rolling';
+import { checkSessionSpike, evaluateRecovery, hasFastWork, suspendedBySafety, testReadiness } from './load';
 
 const HIGH_TYPES: ReadonlySet<string> = new Set(['intervals', 'test', 'race']);
 const km = (m: number) => `${(m / 1000).toFixed(1)} km`;
@@ -92,7 +93,7 @@ export function validatePlan(
   }
 
   // ── SAFE-001 / SAFE-008 safety holds and stop/return paths
-  const recovery = evaluateRecovery(ctx.checkIns, today, rules);
+  const recovery = evaluateRecovery(ctx.checkIns, today, rules, load ? { runDates: load.runDates, runStarts: load.runStarts } : {});
   const holdRule = recovery.hold.ruleId ?? RULE_IDS.redFlagStop;
   if (recovery.hold.active) {
     for (const i of active) {
@@ -103,10 +104,14 @@ export function validatePlan(
     for (const i of active) {
       if (recovery.noExerciseUntil !== null && i.date <= recovery.noExerciseUntil) {
         add(RULE_IDS.illnessHold, 'error', i.date, [i], 'Exercici el mateix dia d’uns símptomes d’esgotament per calor.', 'Després de símptomes d’esgotament per calor no es torna a fer exercici el mateix dia.');
-      } else if (i.kind === 'run' && recovery.runningSuspended) {
+      } else if ((i.kind === 'run' || i.kind === 'race') && recovery.runningSuspended) {
         add(RULE_IDS.painNoHard, 'error', i.date, [i], 'Cursa planificada amb un criteri d’aturada per dolor actiu.', 'Coixesa, dolor que augmenta corrent, inflor, formigueig, no poder carregar pes o dolor alt aturen la cursa fins que la revisió confirmi que camines sense dolor.');
       } else if (isHardRun(i) && i.kind === 'run' && (recovery.qualityPaused || (recovery.noHardUntil !== null && i.date <= recovery.noHardUntil))) {
         add(RULE_IDS.painNoHard, 'error', i.date, [i], 'Sessió exigent amb dolor, malaltia o recuperació pobra registrats.', 'No es planifiquen sessions exigents ni tests fins que es completi el retorn; es prioritza la seguretat sobre la progressió.');
+      } else if (recovery.intensityPaused && i.kind === 'run' && ((i.isHard && i.sessionType !== 'long') || hasFastWork(i))) {
+        add(RULE_IDS.painNoHard, 'error', i.date, [i], 'Sessió de ritme amb una molèstia lleu oberta.', 'Amb dolor d’1 a 3 sobre 10 es pot córrer suau, però cap sèrie, ritme ni test fins que diguis que ja no et fa mal.');
+      } else if (i.kind === 'race' && suspendedBySafety(recovery, i)) {
+        add(RULE_IDS.painNoHard, 'error', i.date, [i], 'Cursa recomanada abans d’acabar el retorn.', 'La cursa torna quan es completa el retorn després del dolor, la malaltia o la calor.');
       } else if (i.kind === 'run' && recovery.maxRunMinutes !== null && inLimits(i.date) && i.durationMin > recovery.maxRunMinutes) {
         add(RULE_IDS.painNoHard, 'error', i.date, [i], 'Rodatge massa llarg per al retorn després de dolor.', `Durant el retorn, els rodatges són suaus i de com a màxim ${recovery.maxRunMinutes} min.`);
       }
@@ -211,6 +216,15 @@ export function validatePlan(
       if (hours < T.strength.keyAfterHeavyLegsHours) {
         add(RULE_IDS.noTestAfterLegs, i.kind === 'race' ? 'warning' : 'error', i.date, items, 'Sessió clau massa a prop d’una sessió pesada de cames.', `Calen com a mínim ${T.strength.keyAfterHeavyLegsHours} h entre cames pesades (${h.date}) i un test o cursa (ara ${Math.round(hours)} h): la fatiga residual invalida el resultat, que no seria elegible per a prediccions.`);
       }
+    }
+  }
+
+  // ── SAFE-009 a max test needs a runner who is ready
+  if (load) {
+    for (const i of active) {
+      if (i.sessionType !== 'test') continue;
+      const gate = testReadiness(load, ctx.checkIns, i.date, today, rules);
+      if (!gate.ok) add(RULE_IDS.testGate, 'error', i.date, [i], 'Test màxim sense estar a punt.', `No es fa un test màxim ara: ${gate.missing.map((m) => m.text).join('; ')}.`);
     }
   }
 
@@ -320,6 +334,18 @@ export function validatePlan(
           add(RULE_IDS.muscleFrequency, 'info', from, strength, `Grup muscular "${group}": ${count}/${target} sessions aquesta setmana.`, 'Preferència de freqüència no assolida aquesta setmana.');
         }
       }
+    }
+  }
+
+  // ── HEUR-018 seven days in a row over the cap. The engine never leaves one: this catches changes by hand.
+  if (load?.runByDate) {
+    const series = loadSeries(load, plan.items, today);
+    for (let d = today; d <= plan.endDate; d = addDays(d, 1)) {
+      const inside = plan.items.filter((i) => i.kind === 'run' && i.date >= today && i.date <= d && i.date > addDays(d, -7) && i.blockedBySafety !== true);
+      const cap = rollingCapM(series, d, rules);
+      if (inside.length === 0 || windowM(series, d) <= cap + rules.validator.distanceToleranceM) continue;
+      add(RULE_IDS.rollingLoad, 'warning', d, inside, `Massa quilòmetres en 7 dies: ${km(windowM(series, d))}.`, `Del ${addDays(d, -6)} al ${d} el màxim recomanat és ${km(cap)}: un ${rules.training.rolling.maxPct} % o ${km(rules.training.rolling.minStepM)} més que el millor dels quatre períodes anteriors.`);
+      break; // one notice is enough: the windows that follow share the same runs
     }
   }
 

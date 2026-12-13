@@ -12,9 +12,9 @@ const status = (list: CheckIn[], n: number) => evaluateRecovery(list, day(n));
 const open = (list: CheckIn[], n: number) => openPainEpisodes(list, day(n));
 
 describe('SAFE-001 pain followed day by day', () => {
-  it('mild and gone the next day: never a restriction, and the episode closes', () => {
+  it('mild and gone the next day: only new intensity waits until then, and the episode closes', () => {
     const list = [pain(0, 2), gone(1)];
-    expect(status(list, 0).status).toBe('ok');
+    expect(status(list, 0)).toMatchObject({ status: 'caution', intensityPaused: true, runningSuspended: false, qualityPaused: false, volumeFactor: 1 });
     expect(open(list, 0)).toMatchObject([{ location: 'genoll', lastSeverity: 2, stop: false, unknownLevel: false, reviewFrom: null, goneSince: null }]);
     expect(status(list, 1).status).toBe('ok');
     expect(open(list, 1)).toEqual([]);
@@ -87,7 +87,7 @@ describe('SAFE-001 pain followed day by day', () => {
   it('unanswered for a week: silence is not recovery', () => {
     expect(status([pain(0, 6)], 7).runningSuspended).toBe(true);
     expect(open([pain(0, 2)], 7)).toMatchObject([{ stop: false, lastDate: day(0) }]);
-    expect(status([pain(0, 2)], 7).status).toBe('ok');
+    expect(status([pain(0, 2)], 7)).toMatchObject({ intensityPaused: true, qualityPaused: false, runningSuspended: false, freezeProgression: false });
   });
 
   it('two sites: closing one leaves the other', () => {

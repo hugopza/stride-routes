@@ -28,7 +28,7 @@ const LEGS = `${day(2)}:strength`; // Wednesday
 describe('validator: structure and availability (SAFE-101)', () => {
   it('a generated plan is valid; violations carry rule, severity, category and explanation', () => {
     const v = check(plan);
-    expect(v).toMatchObject({ ok: true, errors: [], rulesVersion: '0.3.3', blockedBySafety: [] });
+    expect(v).toMatchObject({ ok: true, errors: [], rulesVersion: '0.5.0', blockedBySafety: [] });
     const bad = check(patch(QUALITY, { date: day(6), weekday: 'sun', id: `${day(6)}:run` }));
     expect(bad.ok).toBe(false);
     for (const x of bad.violations) {
@@ -306,10 +306,10 @@ describe('prediction pipeline and rules config (v0.2.0)', () => {
   const tenK = classify([effort('ten', '2031-01-30', 10, '41:00')], AS_OF);
 
   it('versions and renamed parameters', () => {
-    expect(ENGINE_VERSION).toBe('0.3.3');
-    expect(RULES_VERSION).toBe('0.3.3');
-    expect(DEFAULT_RULES.version).toBe('0.3.3');
-    expect(DEFAULT_RULES.prediction).toMatchObject({ riegelK: 1.06, kLow: 1.05, kHigh: 1.08, maxAgeDays: 120, maxDistanceRatio: 4.5, minSourceDistanceM: 3000, disagreementPct: 3 });
+    expect(ENGINE_VERSION).toBe('0.5.0');
+    expect(RULES_VERSION).toBe('0.5.0');
+    expect(DEFAULT_RULES.version).toBe('0.5.0');
+    expect(DEFAULT_RULES.prediction).toMatchObject({ riegelK: 1.07, kLow: 1.05, kHigh: 1.1, maxAgeDays: 120, maxDistanceRatio: 4.5, minSourceDistanceM: 3000 });
     expect(DEFAULT_RULES.training.spacing).toEqual({ minHoursBetweenHard: 36, minHoursAfterHighIntensity: 48 });
     expect(DEFAULT_RULES.training.return).toMatchObject({ disruptionDays: 7, returnWeekPct: 70, noQualityDays: 7 });
     expect(DEFAULT_RULES.training.longRun.stepPct).toBe(10);
@@ -322,31 +322,34 @@ describe('prediction pipeline and rules config (v0.2.0)', () => {
     expect(validateRules(DEFAULT_RULES)).toEqual([]);
   });
   it('HEUR-004 rejects kLow > riegelK; HEUR-001 k range validated', () => {
-    expect(() => mergeRules({ prediction: { kLow: 1.07 } })).toThrow(/kLow/);
+    expect(() => mergeRules({ prediction: { kLow: 1.08 } })).toThrow(/kLow/);
     expect(() => mergeRules({ prediction: { kHigh: 1.05 } })).toThrow(/kLow ≤ riegelK ≤ kHigh/);
     expect(() => mergeRules({ prediction: { riegelK: 1.2, kHigh: 1.2 } })).toThrow(/outside/);
     expect(mergeRules({ prediction: { riegelK: 1.07 } }).prediction.riegelK).toBe(1.07);
-    const bad = { ...DEFAULT_RULES, prediction: { ...DEFAULT_RULES.prediction, kLow: 1.07 } };
+    const bad = { ...DEFAULT_RULES, prediction: { ...DEFAULT_RULES.prediction, kLow: 1.08 } };
     expect(() => predict({ efforts: tenK, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF }, bad)).toThrow(/kLow/);
   });
   it('HEUR-004 bounds labelled by time for shorter target; HEUR-004 equal distance yields ties', () => {
     const longer = predict({ efforts: classify([effort('five', '2031-02-20', 5, '20:00')], AS_OF), targetDistanceM: HALF_MARATHON_M, asOf: AS_OF });
     const byBound = (p: typeof longer) => Object.fromEntries(p.scenarios.map((s) => [s.bound, s]));
     expect(byBound(longer).faster!.exponent).toBe(1.05);
-    expect(byBound(longer).slower!.exponent).toBe(1.08);
-    expect(Math.round(byBound(longer).expected!.timeS)).toBe(5520);
+    expect(byBound(longer).slower!.exponent).toBe(1.1);
+    expect(Math.round(byBound(longer).expected!.timeS)).toBe(5600);
     expect(Math.round(byBound(longer).faster!.timeS)).toBe(5441); // 1:30:41
-    expect(byBound(longer).slower!.timeS).toBeCloseTo(5681.5, 0); // 1:34:41.5
+    expect(byBound(longer).slower!.timeS).toBeCloseTo(5880.3, 0); // 5 % slower
     // shorter target: the higher exponent gives the FASTER time, and the labels stay correct
     const hm = classify([effort('hm', '2031-02-20', 21.0975, '1:30:00')], AS_OF);
     const shorter = predict({ efforts: hm, targetDistanceM: 10000, asOf: AS_OF });
-    expect(byBound(shorter).faster!.exponent).toBe(1.08);
+    expect(byBound(shorter).faster!.exponent).toBe(1.1);
     expect(byBound(shorter).slower!.exponent).toBe(1.05);
-    expect(Math.round(byBound(shorter).faster!.timeS)).toBe(2411); // 40:11
-    expect(byBound(shorter).slower!.timeS / 60).toBeCloseTo(41 + 5.8 / 60, 1); // 41:05.8
+    expect(Math.round(byBound(shorter).faster!.timeS)).toBe(2368); // 2.5 % faster than 40:29
+    expect(Math.round(byBound(shorter).slower!.timeS)).toBe(2551); // 5 % slower
     expect(byBound(shorter).faster!.timeS).toBeLessThan(byBound(shorter).expected!.timeS);
     const same = predict({ efforts: tenK, targetDistanceM: 10000, asOf: AS_OF });
-    expect(new Set(same.scenarios.map((s) => s.timeS))).toEqual(new Set([2460]));
+    // a measured mark keeps its own narrow margin
+    expect(same.expectedTimeS).toBe(2460);
+    expect(byBound(same).faster!.timeS).toBeCloseTo(2460 * 0.98, 6);
+    expect(byBound(same).slower!.timeS / 2460).toBeLessThan(1.06); // 2 %, plus a month without any other run
     for (const s of [...longer.scenarios, ...shorter.scenarios]) expect(JSON.stringify(s)).not.toMatch(/probab(?!ilitats)/i);
   });
   it('HEUR-002 ranking kind > ratio > recency', () => {
@@ -373,12 +376,12 @@ describe('prediction pipeline and rules config (v0.2.0)', () => {
     // a break before the source date, or shorter than disruptionDays, does not count
     expect(predict({ efforts: tenK, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF, load, confirmedInactivity: [{ from: '2031-01-10', to: '2031-01-25' }] }).confidence.level).toBe('high');
     expect(predict({ efforts: tenK, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF, load, confirmedInactivity: [{ from: '2031-02-05', to: '2031-02-08' }] }).confidence.level).toBe('high');
-    // confidence follows the SELECTED source even when a slower secondary is the estimate shown
+    // a worse, newer mark is the source: it is the latest real evidence
     const two = classify([effort('ten', '2031-01-30', 10, '41:00'), effort('five', '2031-02-20', 5, '21:30')], AS_OF);
     const dis = predict({ efforts: two, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF, load });
-    expect(dis.contributions.find((c) => c.primary)!.activityId).toBe('ten');
-    expect(dis.expectedTimeS).toBeCloseTo(riegel(1290, 5000, HALF_MARATHON_M), 6);
-    expect(dis.confidence.level).toBe('high');
+    expect(dis.contributions.find((c) => c.primary)!.activityId).toBe('five');
+    expect(dis.expectedTimeS!).toBeGreaterThan(riegel(2460, 10000, HALF_MARATHON_M));
+    expect(dis.expectedTimeS!).toBeLessThan(riegel(1290, 5000, HALF_MARATHON_M));
   });
   it('HEUR-003 gpsBestEffort caps at low; HEUR-003 insufficient returns no time', () => {
     const est = classify([effort('gps', '2031-02-20', 10, '43:00', { declaredKind: 'easy', declaredEffort: 'estimate' })], AS_OF);

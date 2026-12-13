@@ -1,4 +1,4 @@
-import type {
+import type { Comeback,
   CheckIn,
   ClassifiedActivity,
   InactivityPeriod,
@@ -6,16 +6,19 @@ import type {
   RedFlagSymptom,
   LoadAlert,
   LoadSummary,
+  IsoInstant,
   LocalDate,
   PainEpisode,
+  PlanItem,
   Reason,
   RecoveryStatus,
   RulesConfig,
+  TestReadiness,
   WindowLoad,
 } from './types';
 import { DEFAULT_RULES, RULE_IDS } from './rules';
-import { addDays, diffDays, maxDate } from './dates';
-import { formatDistance, rpeMid } from './units';
+import { addDays, diffDays, localDateTimeToInstant, maxDate } from './dates';
+import { formatDistance, rpeMid, rpeMin } from './units';
 
 const isRun = (a: ClassifiedActivity) => a.sport === 'run' || a.sport === 'trail_run';
 const minutesOf = (a: ClassifiedActivity): number | null => {
@@ -36,7 +39,8 @@ function windowLoad(acts: ClassifiedActivity[], days: number): WindowLoad {
     if (a.localDate) active.add(a.localDate);
     if (isRun(a)) {
       runCount++;
-      if (a.distanceM !== null) runDistanceM += a.distanceM;
+      // An impossible pace means a wrong distance: the time counts, the kilometres do not.
+      if (a.distanceM !== null && !badGps(a)) runDistanceM += a.distanceM;
       if (m !== null) runMinutes += m;
     }
   }
@@ -127,6 +131,67 @@ export function checkSessionSpike(
  * user's timezone, so DST changes do not shift them. Activities after `asOf` are ignored.
  * Descriptive trends only: no acute:chronic ratio and no injury-risk claim (SAFE-003).
  */
+/**
+ * A run without distance is not a day of zero metres: for the seven-day cap alone it counts as its
+ * minutes at the runner's own recent pace. Totals and averages keep it as unknown.
+ */
+function withUnknownDistance(runs: ClassifiedActivity[], known: Record<LocalDate, number>, sPerM: number | null): Record<LocalDate, number> {
+  if (sPerM === null) return known;
+  const out = { ...known };
+  for (const a of runs) {
+    const t = a.movingTimeS ?? a.elapsedTimeS;
+    if (a.distanceM === null && t !== null) out[a.localDate as string] = (out[a.localDate as string] ?? 0) + Math.round(t / sPerM);
+  }
+  return out;
+}
+
+/**
+ * SAFE-002 ahead of time: longest completed run that will still be inside the window on `date`.
+ * A long run from before a break counts today and not two weeks from now.
+ */
+export function longestStillCounting(load: Pick<LoadSummary, 'longestRun30d' | 'runByDate'>, date: LocalDate, rules: RulesConfig = DEFAULT_RULES): number | null {
+  const longest = load.longestRun30d;
+  if (!longest) return null;
+  const from = addDays(date, -(rules.load.sessionSpike.windowDays - 1));
+  if (longest.localDate >= from) return longest.distanceM;
+  const m = Math.max(0, ...Object.entries(load.runByDate).filter(([d]) => d >= from && d < date).map(([, x]) => x));
+  return m > 0 ? Math.min(m, longest.distanceM) : null;
+}
+
+/**
+ * HEUR-022: the last break of a week or more without a run, with the level before it and the one
+ * reached since. The empty days belong to the break: they say nothing about the weeks run since.
+ */
+function comebackOf(runs: ClassifiedActivity[], asOf: LocalDate, rules: RulesConfig): Comeback | null {
+  const R = rules.training.return;
+  const byDate = new Map<LocalDate, number>();
+  for (const a of runs) byDate.set(a.localDate as string, (byDate.get(a.localDate as string) ?? 0) + (a.distanceM as number));
+  const dates = [...byDate.keys()].sort();
+  const weekM = (end: LocalDate) => Array.from({ length: 7 }, (_, k) => byDate.get(addDays(end, -k)) ?? 0).reduce((a, m) => a + m, 0);
+  const mean2 = (xs: number[]) => {
+    const top = xs.slice().sort((a, b) => b - a).slice(0, 2);
+    return top.length > 0 ? top.reduce((a, m) => a + m, 0) / top.length : 0;
+  };
+  for (let i = dates.length - 1; i >= 0; i--) {
+    const lastBefore = dates[i] as LocalDate;
+    if (diffDays(asOf, lastBefore) > R.lookbackDays) return null;
+    const firstAfter = dates[i + 1] ?? null;
+    const off = firstAfter ? diffDays(firstAfter, lastBefore) - 1 : diffDays(asOf, lastBefore);
+    if (off < R.disruptionDays) continue;
+    const beforeWeeklyM = mean2([0, 1, 2, 3].map((w) => weekM(addDays(lastBefore, -7 * w))));
+    if (firstAfter === null) return { lastBefore, firstAfter, beforeWeeklyM, sinceWeeklyM: 0 };
+    const known = Math.min(4, Math.ceil((diffDays(asOf, firstAfter) + 1) / 7));
+    const weeks = Array.from({ length: known }, (_, w) => {
+      const end = addDays(asOf, -7 * w);
+      return Array.from({ length: 7 }, (_, k) => addDays(end, -k)).filter((d) => d >= firstAfter).reduce((a, d) => a + (byDate.get(d) ?? 0), 0);
+    });
+    // The same guard as without a break: one big week among small ones is not a level, unless it is one of the last two.
+    const level = Math.max((weeks.reduce((a, m) => a + m, 0) / known) * rules.training.startMeanFactor, weeks[0] ?? 0, weeks[1] ?? 0);
+    return { lastBefore, firstAfter, beforeWeeklyM, sinceWeeklyM: Math.min(level, Math.max(...weeks), mean2(weeks) * (1 + rules.training.weeklyGrowthTargetPct)) };
+  }
+  return null;
+}
+
 export function computeLoad(
   activities: ClassifiedActivity[],
   asOf: LocalDate,
@@ -146,7 +211,7 @@ export function computeLoad(
   const longestIn = (days: number) => {
     let best: LoadSummary['longestRun30d'] = null;
     for (const a of inWindow(days)) {
-      if (isRun(a) && !badGps(a) && a.distanceM !== null && (best === null || a.distanceM > best.distanceM)) {
+      if (isRun(a) && !badGps(a) && a.distanceM !== null && (best === null || a.distanceM > best.distanceM || (a.distanceM === best.distanceM && (a.localDate as string) > best.localDate))) {
         best = { distanceM: a.distanceM, activityId: a.id, localDate: a.localDate as LocalDate };
       }
     }
@@ -154,17 +219,24 @@ export function computeLoad(
   };
   const longestRun30d = longestIn(rules.load.sessionSpike.windowDays);
 
+  const longestTrained = inWindow(42).reduce<number | null>((m, a) => (isRun(a) && !badGps(a) && !a.isOfficialRace && a.distanceM !== null ? Math.max(m ?? 0, a.distanceM) : m), null);
   // Usual week and usual long run: the two highest of the last four rolling weeks.
   const weekly: Array<{ totalM: number; longestM: number }> = [0, 1, 2, 3].map((w) => {
     const to = addDays(asOf, -7 * w);
     const from = addDays(to, -6);
-    const ds = dated.filter((a) => isRun(a) && a.distanceM !== null && (a.localDate as string) >= from && (a.localDate as string) <= to);
-    const ok = ds.filter((a) => !badGps(a)).map((a) => a.distanceM as number);
-    return { totalM: ds.reduce((s, a) => s + (a.distanceM as number), 0), longestM: ok.length > 0 ? Math.max(...ok) : 0 };
+    const ds = dated.filter((a) => isRun(a) && !badGps(a) && a.distanceM !== null && (a.localDate as string) >= from && (a.localDate as string) <= to);
+    // A race is not training volume: it counts as much as the longest training run around it.
+    const trained = longestTrained ?? Infinity;
+    const volume = (a: ClassifiedActivity) => (a.isOfficialRace ? Math.min(a.distanceM as number, trained) : (a.distanceM as number));
+    return { totalM: ds.reduce((s, a) => s + volume(a), 0), longestM: ds.length > 0 ? Math.max(...ds.map((a) => a.distanceM as number)) : 0 };
   });
   const top2 = (xs: number[]) => xs.slice().sort((a, b) => b - a).slice(0, 2).reduce((s, x) => s + x, 0) / 2;
   const peakOf = (xs: number[]) => Math.min(Math.max(...xs), top2(xs) * (1 + rules.training.weeklyGrowthTargetPct));
   const usualLong = top2(weekly.map((w) => w.longestM));
+  // One big week among small ones is not a level: the start stays near the mean of the known weeks.
+  const firstRun = dated.filter((a) => isRun(a)).reduce<LocalDate | null>((m, a) => (m === null || (a.localDate as string) < m ? (a.localDate as string) : m), null);
+  const knownWeeks = firstRun === null ? 4 : Math.min(4, Math.max(1, Math.ceil((diffDays(asOf, firstRun) + 1) / 7)));
+  const startCap = (weekly.reduce((s, w) => s + w.totalM, 0) / knownWeeks) * rules.training.startMeanFactor;
 
   const srpe = (acts: ClassifiedActivity[]) => {
     let load: number | null = null;
@@ -208,15 +280,28 @@ export function computeLoad(
   if (dated.length > 0) {
     for (let d = asOf; !activeDates.has(d) && !confirmed(d) && trailingNoData < 400; d = addDays(d, -1)) trailingNoData++;
   }
-  const unknownGap = trailingNoData >= rules.load.data.gapDays;
+  // Cycling or gym every day says nothing about running: the runner is asked all the same.
+  let trailingNoRun = 0;
+  if (dated.some(isRun)) {
+    const ran = new Set(dated.filter(isRun).map((a) => a.localDate as string));
+    for (let d = asOf; !ran.has(d) && !confirmed(d) && trailingNoRun < 400; d = addDays(d, -1)) trailingNoRun++;
+  }
+  const gapDays = Math.max(trailingNoData, trailingNoRun);
+  const unknownGap = gapDays >= rules.load.data.gapDays;
 
   let paceDist = 0;
   let paceTime = 0;
+  let easyDist = 0;
+  let easyTime = 0;
   for (const a of w28) {
     const t = a.movingTimeS ?? a.elapsedTimeS;
     if (isRun(a) && a.distanceM !== null && t !== null && !badGps(a)) {
       paceDist += a.distanceM;
       paceTime += t;
+      if (a.classification.kind === 'easy' || a.classification.kind === 'long') {
+        easyDist += a.distanceM;
+        easyTime += t;
+      }
     }
   }
 
@@ -228,6 +313,16 @@ export function computeLoad(
   }
   const runs = dated.filter(isRun);
   const lastRunDate = maxDate(...runs.map((a) => a.localDate));
+  const comeback = comebackOf(dated.filter((a) => isRun(a) && !badGps(a) && a.distanceM !== null), asOf, rules);
+  const runByDate: Record<LocalDate, number> = {};
+  for (const a of runs) if (a.distanceM !== null && !badGps(a)) runByDate[a.localDate as string] = (runByDate[a.localDate as string] ?? 0) + a.distanceM;
+
+  const runStarts: Record<LocalDate, IsoInstant[]> = {};
+  for (const d of new Set(runs.map((a) => a.localDate as string))) {
+    const starts = runs.filter((a) => a.localDate === d).map((a) => a.startInstant);
+    // A run written down with its day only is placed at noon: its hour is not known.
+    if (starts.every((x, i) => x !== null && x !== localDateTimeToInstant(d, 12 * 60, runs.filter((a) => a.localDate === d)[i]?.timezone ?? rules.timezone))) runStarts[d] = starts as IsoInstant[];
+  }
 
   const dataNotes: Reason[] = [];
   const note = (key: string, text: string, params?: Reason['params']) =>
@@ -241,7 +336,7 @@ export function computeLoad(
     }
   }
   if (unknownGap) {
-    note('gap', `${trailingNoData} dies sense dades: no corries o falten dades? El buit s’indica, no s’omple ni es considera descans.`, { days: trailingNoData });
+    note('gap', `${gapDays} dies sense ${trailingNoData === gapDays ? 'dades' : 'cap cursa registrada'}: no corries o falten dades? El buit s’indica, no s’omple ni es considera descans.`, { days: gapDays });
   }
   const noDur = w28.filter((a) => minutesOf(a) === null).length;
   if (noDur > 0) note('missing_duration', `${noDur} sessió/ns sense durada: no compten en minuts ni en càrrega sRPE.`, { count: noDur });
@@ -263,19 +358,27 @@ export function computeLoad(
   }
 
   const dates = (acts: ClassifiedActivity[]) => acts.map((a) => a.localDate);
+  const allOut = (a: ClassifiedActivity) =>
+    a.classification.effortKind === 'max_test' || (a.stoppedEarly && a.classification.isHard) || (rpeMin(a.rpe) ?? 0) >= rules.training.tests.gate.allOutRpeMin;
   return {
     asOf,
     last7,
     last28,
     weeklyAvgRunDistanceM: last28.runDistanceM / 4,
-    usualWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, top2(weekly.map((w) => w.totalM))),
+    usualWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, Math.min(startCap, top2(weekly.map((w) => w.totalM)))),
     usualLongRunM: usualLong > 0 ? usualLong : null,
-    peakWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, peakOf(weekly.map((w) => w.totalM))),
+    peakWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, Math.min(Math.max(startCap, weekly[0]?.totalM ?? 0, weekly[1]?.totalM ?? 0), peakOf(weekly.map((w) => w.totalM)))),
+    bestWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, peakOf(weekly.map((w) => w.totalM))),
+    comeback,
     peakLongRunM: usualLong > 0 ? peakOf(weekly.map((w) => w.longestM)) : null,
     longestRun30d,
     longestRun42dM: longestIn(42)?.distanceM ?? null,
     weeksWithRuns8,
     lastRunDate,
+    runDates: [...new Set(runs.map((a) => a.localDate as string))].sort(),
+    runStarts,
+    runByDate: withUnknownDistance(runs, runByDate, easyDist > 0 ? easyTime / easyDist : paceDist > 0 ? paceTime / paceDist : null),
+    lastAllOutDate: maxDate(...dates(runs.filter(allOut))),
     sessionRpe: {
       load7: s7.load,
       load28: s28.load,
@@ -300,6 +403,7 @@ export function computeLoad(
     lastMaxTestDate: maxDate(...dates(dated.filter((a) => a.classification.effortKind === 'max_test'))),
     lastHeavyLegsDate: maxDate(...dates(dated.filter(isHeavyLegs))),
     avgRunPaceSPerKm28: paceDist > 0 ? paceTime / (paceDist / 1000) : null,
+    easyRunPaceSPerKm28: easyDist > 0 ? easyTime / (easyDist / 1000) : null,
     dataNotes,
     alerts,
     rulesVersion: rules.version,
@@ -329,14 +433,16 @@ interface PainView {
   unknownOnly: (c: CheckIn) => boolean;
   /** First "it is gone" for a site later than a date. */
   resolved: (site: string, after: LocalDate, minDays?: number) => CheckIn | undefined;
+  /** Got worse (said so, or rising over three reports) and nobody has said since that it is gone. */
+  worseOpen: (site: string) => boolean;
   /** Reports of a site that belong together with `c` (gaps ≤ persistentDays). */
   episode: (site: string, c: CheckIn) => CheckIn[];
 }
 
-const siteKey = (location: string) => location.trim().toLowerCase();
+export const siteKey = (location: string) => location.trim().toLowerCase();
 
 /** What the pain reports amount to. `all`: sorted, up to the evaluation date. */
-function painView(all: CheckIn[], P: RulesConfig['load']['pain']): PainView {
+export function painView(all: CheckIn[], P: RulesConfig['load']['pain']): PainView {
   const reviewDays = Math.max(1, Math.ceil(P.stopReviewHours / 24));
   const sev = (c: CheckIn): number => (c.pain ? (c.pain.severity ?? P.acutePainNrs) : 0);
   const flagged = (c: CheckIn): boolean => {
@@ -352,6 +458,11 @@ function painView(all: CheckIn[], P: RulesConfig['load']['pain']): PainView {
     bySite.set(site, [...(bySite.get(site) ?? []), c]);
   }
   const resolved: PainView['resolved'] = (site, after, minDays = 1) => all.find((c) => diffDays(c.date, after) >= minDays && (c.painResolved ?? []).some((l) => siteKey(l) === site));
+  const worseOpen: PainView['worseOpen'] = (site) => {
+    const open = (bySite.get(site) ?? []).filter((c) => resolved(site, c.date) === undefined);
+    const [a, b, c] = open.slice(-3).map(sev);
+    return open.some((x) => x.pain?.worsening === true) || (a !== undefined && b !== undefined && c !== undefined && a < b && b < c);
+  };
   const episode: PainView['episode'] = (site, c) => {
     const list = bySite.get(site) ?? [];
     const i = list.indexOf(c);
@@ -370,7 +481,7 @@ function painView(all: CheckIn[], P: RulesConfig['load']['pain']): PainView {
   const stops = all.filter((c) => tierS(c) && !dismissed(c));
   const lastS = stops[stops.length - 1];
   const recheck = lastS && all.find((c) => c.walkingPainFree === true && !tierS(c) && diffDays(c.date, lastS.date) >= reviewDays);
-  return { bySite, stops, recheck, sev, tierS, unknownOnly, resolved, episode };
+  return { bySite, stops, recheck, sev, tierS, unknownOnly, resolved, worseOpen, episode };
 }
 
 /** Pain still open as of a date, one per site. Silence never closes one: the caller decides for how long to ask. */
@@ -398,6 +509,7 @@ export function openPainEpisodes(checkIns: CheckIn[] | null | undefined, asOf: L
       painDays: new Set(episode.map((c) => c.date)).size,
       stop: lastStop !== undefined,
       unknownLevel: stops.length > 0 && stops.every(v.unknownOnly) && episode.every((c) => c.pain?.worsening !== true),
+      worsening: v.worseOpen(site),
       reviewFrom: lastStop ? addDays(lastStop.date, Math.max(1, Math.ceil(P.stopReviewHours / 24))) : null,
       goneSince: gone?.date ?? null,
     });
@@ -412,17 +524,21 @@ export function openPainEpisodes(checkIns: CheckIn[] | null | undefined, asOf: L
  * Safety holds (suspend ALL exercise, including easy and locked sessions; no
  * acknowledgement, lock or config clears them, only the rule's own clearance):
  * - SAFE-001 Tier R / SAFE-008 Branch E: red-flag symptom (even an old or retroactive
- *   one) with no later ATTESTED medical clearance.
+ *   one) with no ATTESTED medical clearance recorded after it. Same day and unknown order: held.
  * - SAFE-008 Branch I: systemic illness until a later check-in attests being
  *   symptom-free ≥ illnessSymptomFreeHours after the last report; then an easy-only,
  *   shortened return of illnessReturnDays.
- * - SAFE-008 Branch H: heat-exhaustion symptoms → no exercise the same day, easy the next.
+ * - SAFE-008 Branch H: heat-exhaustion symptoms, never the same day, until `heatReturn` says there
+ *   are no symptoms left and, for that very day, that the conditions allow running; that day is easy
+ *   and short, and a run on it ends the pause. Otherwise the conditions are asked again the next day.
  *
  * SAFE-001 Tier S (stop-now, independent of the pain score: altered gait always
  * triggers): all running suspended until a re-check ≥ stopReviewHours later reports
- * pain-free walking; then short easy test runs until returnPainFreeRuns are pain-free.
+ * pain-free walking; then short easy test runs until returnPainFreeRuns are pain-free: different
+ * days, each with the runner's word and, when `opts.runDates` is given, a recorded run.
  * SAFE-001 Tier P (persistent/worsening): professional evaluation recommended, no
- * quality, no progression; easy running allowed when Tier S is not met.
+ * quality, no progression; easy running allowed when Tier S is not met. Once it got worse,
+ * silence does not end it: only "it is gone" or the pain-free runs do.
  * A missing pain score is treated as at/above the threshold. Never a diagnosis.
  * "It is gone" (painResolved) closes a site with no restriction only when nothing in that
  * episode met Tier S or was worsening. If the only Tier S reason was the missing score, it
@@ -435,6 +551,7 @@ export function evaluateRecovery(
   checkIns: CheckIn[] | null | undefined,
   asOf: LocalDate,
   rules: RulesConfig = DEFAULT_RULES,
+  opts: { runDates?: LocalDate[]; runStarts?: Record<LocalDate, IsoInstant[]> } = {},
 ): RecoveryStatus {
   const L = rules.load;
   const P = L.pain;
@@ -456,13 +573,16 @@ export function evaluateRecovery(
   let freeze = false;
   let runningSuspended = false;
   let qualityPaused = false;
+  let raceHoldUntil: LocalDate | null = null;
   const dayCeil = (hours: number) => Math.max(1, Math.ceil(hours / 24));
 
   // ── Tier R / Branch E: cleared only by a later attested medical clearance
-  const lastClearance = maxDate(...all.filter((c) => c.medicalClearance === true).map((c) => c.date));
+  const clearances = all.filter((c) => c.medicalClearance === true);
+  const clearedAfter = (c: CheckIn) =>
+    clearances.some((k) => k !== c && k.date >= c.date && (k.at && c.at ? Date.parse(k.at) > Date.parse(c.at) : k.date > c.date));
   let suppressFluidAdvice = false;
   for (const c of all) {
-    if (lastClearance !== null && c.date <= lastClearance) continue;
+    if (clearedAfter(c)) continue;
     for (const s of c.symptoms ?? []) {
       if (P.redFlagSymptoms.includes(s)) {
         if (FLUID_SENSITIVE.includes(s)) suppressFluidAdvice = true;
@@ -477,14 +597,23 @@ export function evaluateRecovery(
   const lastIll = maxDate(...all.filter(systemic).map((c) => c.date));
   let illnessHold = false;
   if (lastIll !== null) {
-    const clear = all.find((c) => c.symptomFree === true && diffDays(c.date, lastIll) >= dayCeil(I.illnessSymptomFreeHours));
+    // With both times known the hours count, not the calendar: ten minutes past midnight is not a day.
+    // The check-in has a local date and a UTC time: 14 hours of difference at most, or it was told later.
+    const toldThatDay = (c: CheckIn) => {
+      const t = Date.parse(c.at ?? '') - Date.parse(`${c.date}T00:00:00Z`);
+      return t >= -14 * 3_600_000 && t < 38 * 3_600_000;
+    };
+    const illAt = Math.max(...all.filter((c) => systemic(c) && c.date === lastIll && toldThatDay(c)).map((c) => Date.parse(c.at as string)));
+    const tooSoon = (c: CheckIn) => Number.isFinite(illAt) && Boolean(c.at) && Date.parse(c.at as string) - illAt < I.illnessSymptomFreeHours * 3_600_000;
+    const clear = all.find((c) => c.symptomFree === true && diffDays(c.date, lastIll) >= dayCeil(I.illnessSymptomFreeHours) && !tooSoon(c));
     if (!clear) {
       illnessHold = true;
-      reasons.push({ key: 'illness.hold', ruleId: RULE_IDS.illnessHold, text: `Símptomes de malaltia sistèmica el ${lastIll}: tot l’exercici queda suspès fins a ${I.illnessSymptomFreeHours} h sense símptomes (sense antitèrmics).`, params: { date: lastIll } });
+      reasons.push({ key: 'illness.hold', ruleId: RULE_IDS.illnessHold, text: `Símptomes de malaltia sistèmica el ${lastIll}: tot l’exercici queda suspès fins a ${I.illnessSymptomFreeHours} h sense símptomes (sense antitèrmics).`, params: { date: lastIll, at: Number.isFinite(illAt) ? new Date(illAt).toISOString() : null } });
     } else {
       const until = addDays(clear.date, I.illnessReturnDays - 1);
       if (until >= asOf) {
         noHardUntil = maxDate(noHardUntil, until);
+        raceHoldUntil = maxDate(raceHoldUntil, until);
         limitsUntil = maxDate(limitsUntil, until);
         durationFactor = Math.min(durationFactor, I.illnessReturnDurationPct / 100);
         reasons.push({ key: 'illness.return', ruleId: RULE_IDS.illnessHold, text: `Retorn després de malaltia: ${I.illnessReturnDays} dies només suaus i a ≤ ${I.illnessReturnDurationPct} % de la durada habitual, sense qualitat ni tests.`, params: { until } });
@@ -500,16 +629,46 @@ export function evaluateRecovery(
     durationFactor = Math.min(durationFactor, I.illnessReturnDurationPct / 100);
     reasons.push({ key: 'illness.mild', ruleId: RULE_IDS.illnessHold, text: 'Refredat lleu sense febre: només rodatges suaus i més curts, sense qualitat ni tests, fins que es resolgui.', params: { date: lastCold.date } });
   }
-  // ── SAFE-008 Branch H: heat exhaustion → no same-day return, easy only the next day
-  for (const c of all) {
-    if (c.heatSymptoms !== true || addDays(c.date, 1) < asOf) continue;
-    if (c.date >= asOf) noExerciseUntil = maxDate(noExerciseUntil, c.date);
-    noHardUntil = maxDate(noHardUntil, addDays(c.date, 1));
-    reasons.push({ key: 'heat.exhaustion', ruleId: RULE_IDS.illnessHold, text: `Símptomes d’esgotament per calor el ${c.date}: atura’t i refresca’t; cap exercici el mateix dia i només suau l’endemà si no hi ha símptomes.`, params: { date: c.date } });
+  // ── SAFE-008 Branch H: heat exhaustion. Nothing ends it but the runner: no symptoms left, and
+  // conditions that allow running. The first lasts until told otherwise; the weather changes every
+  // day, so the second counts for its own day only. One run on a confirmed day closes it.
+  const lastHeat = maxDate(...all.filter((c) => c.heatSymptoms === true).map((c) => c.date));
+  let heatHold = false;
+  if (lastHeat !== null) {
+    const time = (c: CheckIn) => (c.at ? Date.parse(c.at) || 0 : 0);
+    const answers = all.filter((c) => c.heatReturn && c.date > lastHeat).sort((a, b) => a.date.localeCompare(b.date) || time(a) - time(b));
+    const last = <T>(xs: T[]): T | null => (xs.length > 0 ? (xs[xs.length - 1] as T) : null);
+    // null is an answer too ("I do not know"); undefined is a question not answered that time.
+    const wellOn = (d: LocalDate, by = Infinity) => last(answers.filter((c) => c.date <= d && time(c) <= by && c.heatReturn?.symptomFree !== undefined))?.heatReturn?.symptomFree ?? null;
+    const coolOn = (d: LocalDate, by = Infinity) => last(answers.filter((c) => c.date === d && time(c) <= by && c.heatReturn?.conditionsOk !== undefined))?.heatReturn?.conditionsOk ?? null;
+    const ready = (d: LocalDate, by?: number) => wellOn(d, by) === true && coolOn(d, by) === true;
+    // A run before the answers was not the first one back. Without its hour, the day is enough.
+    const back = [...new Set(answers.map((c) => c.date))].find((d) => d < asOf && opts.runDates?.includes(d) && (opts.runStarts?.[d]?.some((x) => ready(d, Date.parse(x))) ?? ready(d)));
+    if (back === undefined && !ready(asOf)) {
+      heatHold = true;
+      if (lastHeat >= asOf) noExerciseUntil = maxDate(noExerciseUntil, lastHeat);
+      reasons.push({
+        key: 'heat.exhaustion',
+        ruleId: RULE_IDS.illnessHold,
+        text: `Símptomes d’esgotament per calor el ${lastHeat}: tot queda en pausa fins que diguis que ja no tens símptomes i que les condicions permeten córrer. Mai el mateix dia.`,
+        params: { date: lastHeat, symptomFree: wellOn(asOf), conditionsOk: coolOn(asOf) },
+      });
+    } else if (back === undefined) {
+      noHardUntil = maxDate(noHardUntil, asOf);
+      raceHoldUntil = maxDate(raceHoldUntil, asOf);
+      limitsUntil = maxDate(limitsUntil, asOf);
+      durationFactor = Math.min(durationFactor, I.illnessReturnDurationPct / 100);
+      reasons.push({ key: 'heat.return', ruleId: RULE_IDS.illnessHold, text: `Primera sortida després dels símptomes per calor del ${lastHeat}: només suau i més curta. La confirmació de les condicions val per a avui.`, params: { date: lastHeat } });
+    }
   }
 
   // ── SAFE-001 Tier S: musculoskeletal stop-now
-  const { bySite, stops, recheck, sev, unknownOnly, resolved, episode } = painView(all, P);
+  const { bySite, stops, recheck, sev, tierS, unknownOnly, resolved, worseOpen, episode } = painView(all, P);
+  /** Different days from `first` on with a pain-free run and no contrary report about that site. */
+  const painFreeRunDays = (site: string, first: LocalDate): number => {
+    const sore = new Set((bySite.get(site) ?? []).filter((c) => tierS(c) || sev(c) > P.returnMaxPainNrs).map((c) => c.date));
+    return new Set(all.filter((c) => c.painFreeRun === true && c.date >= first && !sore.has(c.date) && (!opts.runDates || opts.runDates.includes(c.date))).map((c) => c.date)).size;
+  };
   const lastS = stops[stops.length - 1];
   if (lastS) {
     const pain = lastS.pain as NonNullable<CheckIn['pain']>;
@@ -527,13 +686,13 @@ export function evaluateRecovery(
         advice.push({ key: 'pain_recheck', ruleId: RULE_IDS.painNoHard, text: 'Revisió: camines sense dolor i sense coixesa? Si no, o si està igual o pitjor, la cursa continua suspesa i es recomana valoració professional.' });
       }
     } else {
-      const okRuns = all.filter((c) => c.date >= recheck.date && c.painFreeRun === true).length;
+      const okRuns = painFreeRunDays(siteKey(pain.location), recheck.date);
       if (okRuns < P.returnPainFreeRuns) {
         maxRunMinutes = P.returnTestRunMin;
         qualityPaused = true;
         freeze = true;
         reduceLegsUntil = maxDate(reduceLegsUntil, addDays(asOf, L.checkInLookbackDays));
-        reasons.push({ key: 'pain.return', ruleId: RULE_IDS.painNoHard, text: `Retorn després de dolor: rodatges suaus de com a màxim ${P.returnTestRunMin} min, amb dolor ≤ ${P.returnMaxPainNrs}/10 i sense coixesa (${okRuns}/${P.returnPainFreeRuns} completats). Qualitat i tests en pausa.`, params: { okRuns } });
+        reasons.push({ key: 'pain.return', ruleId: RULE_IDS.painNoHard, text: `Retorn després de dolor: rodatges suaus de com a màxim ${P.returnTestRunMin} min, amb dolor ≤ ${P.returnMaxPainNrs}/10 i sense coixesa (${okRuns}/${P.returnPainFreeRuns} completats; compten les sortides registrades, en dies diferents). Qualitat i tests en pausa.`, params: { okRuns } });
       }
     }
   }
@@ -545,10 +704,11 @@ export function evaluateRecovery(
     const current = episode(site, last);
     if (resolved(site, last.date) && current.every((c) => !stops.includes(c) && c.pain?.worsening !== true)) continue;
     // The freeze ends when the user reports resolution: consecutive pain-free runs.
-    if (all.filter((c) => c.date > last.date && c.painFreeRun === true).length >= P.returnPainFreeRuns) continue;
-    // Otherwise active only while the last report is recent (absence of a report is not absence of pain,
-    // but an old report with no follow-up does not freeze the plan forever).
-    if (diffDays(asOf, last.date) > P.persistentDays) continue;
+    if (painFreeRunDays(site, addDays(last.date, 1)) >= P.returnPainFreeRuns) continue;
+    const worse = worseOpen(site);
+    // Otherwise active only while the last report is recent: an old report with no follow-up does not
+    // freeze the plan forever. A pain that got worse is the exception: it waits for an answer.
+    if (!worse && diffDays(asOf, last.date) > P.persistentDays) continue;
     let consecutive = 0;
     for (let i = all.length - 1; i >= 0; i--) {
       const c = all[i] as CheckIn;
@@ -569,17 +729,29 @@ export function evaluateRecovery(
     const flagged = list.some((c) => diffDays(asOf, c.date) <= P.persistentDays && (c.pain?.persistent === true || c.pain?.worsening === true));
     const spanDays = diffDays(last.date, episodeStart);
     const painDays = new Set(current.map((c) => c.date)).size;
-    if (flagged || rising || consecutive >= P.persistentSessions || spanDays >= P.persistentDays || painDays >= P.persistentDays) {
+    if (worse) qualityPaused = true;
+    if (worse || flagged || rising || consecutive >= P.persistentSessions || spanDays >= P.persistentDays || painDays >= P.persistentDays) {
       evaluationRecommended = true;
       freeze = true;
       noHardUntil = maxDate(noHardUntil, addDays(last.date, P.persistentDays));
       reduceLegsUntil = maxDate(reduceLegsUntil, addDays(last.date, P.persistentDays));
-      const why = rising || list.some((c) => c.pain?.worsening) ? 'empitjora' : 'persisteix';
+      const why = worse || rising || list.some((c) => c.pain?.worsening) ? 'empitjora' : 'persisteix';
       redFlags.push({ key: 'pain.persistent', ruleId: RULE_IDS.redFlagStop, text: `Dolor (${last.pain?.location ?? site}) que ${why} (últim registre: ${last.date}).`, params: { date: last.date, consecutive, spanDays } });
     }
   }
 
+  // ── SAFE-001 mild pain: no new intensity until a clean answer. Silence is not one: it neither
+  // expires nor stops the easy running.
+  const mildPainSites = openPainEpisodes(all, asOf, rules)
+    .filter((e) => !e.stop && painFreeRunDays(siteKey(e.location), addDays(e.lastDate, 1)) === 0)
+    .map((e) => e.location);
+  const intensityPaused = mildPainSites.length > 0;
+  if (intensityPaused) {
+    reasons.push({ key: 'pain.mild', ruleId: RULE_IDS.painNoHard, text: `Molèstia lleu sense resposta neta encara (${mildPainSites.join(', ')}): pots fer rodatges suaus, però cap sèrie, ritme ni test fins que ens diguis que ja no et fa mal.`, params: { sites: mildPainSites.length } });
+  }
+
   // ── subjective poor recovery (a trend signal, not a diagnosis)
+  const protectedUntil = maxDate(noHardUntil, reduceLegsUntil);
   for (const c of recent) {
     const poorFatigue = c.fatigue !== null && c.fatigue !== undefined && c.fatigue >= L.poorRecoveryFatigueMin;
     const poorLegs = c.legFatigue !== null && c.legFatigue !== undefined && c.legFatigue >= L.poorRecoveryLegFatigueMin;
@@ -629,18 +801,23 @@ export function evaluateRecovery(
   reduceLegsUntil = active(reduceLegsUntil);
   limitsUntil = active(limitsUntil);
   if (limitsUntil === null && maxRunMinutes === null) durationFactor = 1;
-  const holdActive = clearanceRequired || illnessHold;
-  const cautious =
+  const holdActive = clearanceRequired || illnessHold || heatHold;
+  raceHoldUntil = active(raceHoldUntil);
+  const softened =
     !holdActive &&
     (noExerciseUntil !== null || noHardUntil !== null || reduceLegsUntil !== null || evaluationRecommended || runningSuspended || qualityPaused || durationFactor < 1);
+  // Only tired: nothing above asked for caution, neither before this block nor in any other way.
+  const onlyTired =
+    softened && !intensityPaused && !freeze && active(protectedUntil) === null && noExerciseUntil === null && raceHoldUntil === null && limitsUntil === null && maxRunMinutes === null && !evaluationRecommended && !runningSuspended && !qualityPaused && durationFactor >= 1;
+  const cautious = softened || (!holdActive && intensityPaused);
   const days = new Set(recent.map((c) => c.date));
   return {
     asOf,
     status: holdActive ? 'stop' : cautious ? 'caution' : 'ok',
     hold: {
       active: holdActive,
-      kind: clearanceRequired ? 'red_flag' : illnessHold ? 'illness' : null,
-      ruleId: clearanceRequired ? RULE_IDS.redFlagStop : illnessHold ? RULE_IDS.illnessHold : null,
+      kind: clearanceRequired ? 'red_flag' : illnessHold ? 'illness' : heatHold ? 'heat' : null,
+      ruleId: clearanceRequired ? RULE_IDS.redFlagStop : illnessHold || heatHold ? RULE_IDS.illnessHold : null,
       suppressFluidAdvice,
     },
     redFlags,
@@ -649,6 +826,9 @@ export function evaluateRecovery(
     clearanceRequired,
     runningSuspended,
     qualityPaused,
+    intensityPaused,
+    mildPainSites,
+    raceHoldUntil,
     maxRunMinutes,
     durationFactor,
     limitsUntil,
@@ -658,9 +838,74 @@ export function evaluateRecovery(
     restUntil,
     noHardUntil,
     reduceLegsUntil,
-    volumeFactor: holdActive ? 0 : cautious ? L.cautionVolumeFactor : 1,
+    volumeFactor: holdActive ? 0 : softened ? L.cautionVolumeFactor : 1,
+    tiredUntil: onlyTired ? maxDate(noHardUntil, reduceLegsUntil) : null,
     checkInCoverage: metricCoverage(days.size, L.checkInLookbackDays, 'dies', rules),
     missingCheckInDays: L.checkInLookbackDays - days.size,
     penalizedForMissing: false,
   };
+}
+
+/** Faster running inside a run, whatever the session is called: short taper blocks, or the race-pace end of a long run. */
+export function hasFastWork(i: Pick<PlanItem, 'kind' | 'sessionType'> & Partial<Pick<PlanItem, 'run'>>): boolean {
+  return i.kind === 'run' && Boolean(i.run) && (i.run?.intensityMinutes.moderate ?? 0) + (i.run?.intensityMinutes.high ?? 0) > 0;
+}
+
+/**
+ * What a protection keeps paused, the race and locked sessions included. SAFE-001 Tier S: every
+ * run. SAFE-008 heat: the whole day. Each thing comes back on its own criteria: the hard runs and
+ * the race when the return after a severe or worsening pain is complete, the key session of a mild
+ * pain with a clean answer, the race and any locked hard session after the easy days that follow
+ * an illness or the heat. Sessions that are not locked have already been made easy and short.
+ */
+export function suspendedBySafety(
+  r: Pick<RecoveryStatus, 'runningSuspended' | 'noExerciseUntil' | 'qualityPaused' | 'intensityPaused' | 'raceHoldUntil'> & Partial<Pick<RecoveryStatus, 'maxRunMinutes' | 'durationFactor' | 'limitsUntil'>>,
+  i: Pick<PlanItem, 'kind' | 'date' | 'isHard' | 'sessionType'> & Partial<Pick<PlanItem, 'durationMin' | 'run'>>,
+  /** Usual minutes of a run, for the limits that are a share of it. */
+  usualRunMin: number | null = null,
+): boolean {
+  if (i.kind === 'rest') return false;
+  if (r.noExerciseUntil !== null && i.date <= r.noExerciseUntil) return true;
+  if (i.kind === 'strength') return false;
+  if (r.runningSuspended) return true;
+  if (i.kind === 'race') return r.qualityPaused || (r.raceHoldUntil !== null && i.date <= r.raceHoldUntil);
+  const returning = r.raceHoldUntil !== null && i.date <= r.raceHoldUntil;
+  if (i.isHard && (r.qualityPaused || returning || (r.intensityPaused && i.sessionType !== 'long'))) return true;
+  // Short blocks (taper, strides) are not a hard session, but they are faster running all the same.
+  if (hasFastWork(i) && (r.qualityPaused || returning || r.intensityPaused)) return true;
+  const minutes = i.durationMin ?? 0;
+  if (r.maxRunMinutes != null && minutes > r.maxRunMinutes) return true;
+  return returning && usualRunMin !== null && (r.durationFactor ?? 1) < 1 && minutes > Math.max(DEFAULT_RULES.training.minRunMinutes, Math.ceil(usualRunMin * (r.durationFactor as number)));
+}
+
+/**
+ * SAFE-009: is the runner ready for a max test on `date`, as known on `today`? Until the day
+ * before, only what no longer can change counts and the test is `provisional`.
+ */
+export function testReadiness(
+  load: Pick<LoadSummary, 'runDates' | 'lastAllOutDate'>,
+  checkIns: CheckIn[] | null | undefined,
+  date: LocalDate,
+  today: LocalDate,
+  rules: RulesConfig = DEFAULT_RULES,
+): TestReadiness {
+  const G = rules.training.tests.gate;
+  const missing: Reason[] = [];
+  const need = (key: string, text: string) => missing.push({ key, text, ruleId: RULE_IDS.testGate });
+  const provisional = diffDays(date, today) > 1;
+  const known = (checkIns ?? []).filter((c) => c.date <= today).sort((a, b) => a.date.localeCompare(b.date));
+  const lastPain = maxDate(...[...painView(known, rules.load.pain).bySite.values()].flat().map((c) => c.date));
+  const runs = load.runDates.filter((d) => d <= today && d < date);
+  // Already run that day: what was done is not judged again.
+  if (date <= today && load.runDates.includes(date)) return { ok: true, provisional: false, missing };
+  if (lastPain !== null && diffDays(date, lastPain) < G.painFreeDays) need('test_gate_pain', `fa menys de ${G.painFreeDays} dies de l’última molèstia`);
+  if (load.lastAllOutDate !== null && diffDays(date, load.lastAllOutDate) < G.daysBetweenAllOut) need('test_gate_all_out', `fa menys de ${G.daysBetweenAllOut} dies de l’últim esforç màxim`);
+  if (!provisional) {
+    if (lastPain !== null && diffDays(date, lastPain) <= G.askPainWithinDays && runs.filter((d) => d > lastPain).length < G.painFreeRuns) {
+      need('test_gate_clean_runs', `encara no has fet ${G.painFreeRuns} sortides després de la molèstia`);
+    }
+    if (runs.filter((d) => diffDays(date, d) <= 7).length < G.runsIn7Days) need('test_gate_few_runs', `has fet menys de ${G.runsIn7Days} sortides en 7 dies`);
+    if (openPainEpisodes(known, today, rules).some((e) => diffDays(date, e.lastDate) <= G.askPainWithinDays)) need('test_gate_unanswered', 'no ens has dit si la molèstia ha passat');
+  }
+  return { ok: missing.length === 0, provisional, missing };
 }

@@ -74,23 +74,32 @@ export {
   createPredictionSnapshot,
   backtest,
 } from './prediction';
+export { formEstimate, formTimeAt, formThresholdPace } from './estimate';
+export type { FormEstimate, FormOptions } from './estimate';
 
 // load / recovery
-export { computeLoad, evaluateRecovery, openPainEpisodes, checkSessionSpike, sessionDistanceCap, metricCoverage } from './load';
+export { computeLoad, evaluateRecovery, testReadiness, suspendedBySafety, openPainEpisodes, checkSessionSpike, sessionDistanceCap, metricCoverage } from './load';
 
 // training
 export {
   SESSION_LIBRARY,
   DEFAULT_STRENGTH_SPLIT,
+  strengthSplitFor,
   DEFAULT_AVAILABILITY,
   DEFAULT_PREFERENCES,
   buildRunSession,
 } from './library';
 export type { RunSessionTemplate, BuildRunSessionOptions } from './library';
-export { buildSeason, goalPaceDose, goalPaceRange, goalPaceSPerKm } from './season';
-export { generatePlan, planSeason, phaseForDate, taperDaysFor, availabilityFor, strengthWindows } from './training';
+export { buildSeason, goalPaceDose, goalPaceRange, goalPaceSPerKm, racePaceInfo, workingPaceRange } from './season';
+export { assessSessions, applyOutcomes } from './outcomes';
+export { painBrake, pastPains, withoutPainSetAside } from './past-pain';
+export type { PastPain } from './past-pain';
+export type { AssessInput } from './outcomes';
+export { fitRolling, loadSeries, minEasyM, rollingCapM, windowM } from './rolling';
+export { generatePlan, recentEasyPace, planSeason, easyWeekBackOver, phaseForDate, taperDaysFor, availabilityFor, strengthWindows } from './training';
 export {
   replan,
+  recountWeeks,
   diffPlans,
   createHistory,
   appendVersion,

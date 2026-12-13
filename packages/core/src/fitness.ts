@@ -22,6 +22,7 @@ import type {
 import { DEFAULT_RULES, RULE_IDS } from './rules';
 import { addDays, diffDays, isLocalDate, localDateTimeToInstant, toLocalDate, weekdayOf } from './dates';
 import { HALF_MARATHON_M, normalizeRpe, paceFrom, parseDuration, parsePace, rpeMin, toMeters } from './units';
+import { effortTimeS, formEstimate, formThresholdPace, formTimeAt, isFormEvidence, type FormOptions } from './estimate';
 
 const SPORT_MAP: Array<[RegExp, Sport]> = [
   [/trail/, 'trail_run'],
@@ -435,10 +436,14 @@ export function dedupeActivities<T extends NormalizedActivity>(activities: T[]):
   const duplicates: Array<{ keptId: string; droppedId: string }> = [];
   const close = (x: number | null, y: number | null) =>
     x !== null && y !== null && Math.abs(x - y) <= 0.02 * Math.max(x, y);
+  // Two runs of one device that start an hour apart are two runs, even when they look the same.
+  const apart = (x: T, y: T) =>
+    x.source === y.source && x.startInstant !== null && y.startInstant !== null && Math.abs(Date.parse(x.startInstant) - Date.parse(y.startInstant)) >= 60 * 60 * 1000;
   for (const a of sorted) {
     const twin = kept.find(
       (k) =>
         k.id !== a.id &&
+        !apart(k, a) &&
         k.localDate !== null &&
         k.localDate === a.localDate &&
         k.sport === a.sport &&
@@ -460,7 +465,7 @@ function scale(pace: number, f: Range): Range {
 }
 
 /**
- * Revisable pace/RPE ranges from the best recent effort. No age-based HR zones.
+ * Revisable pace/RPE ranges from the single form estimate (HEUR-002), the one the prediction uses. No age-based HR zones.
  * The highest HR seen is reported as "observed", never as the true maximum.
  * Only activities on or before `asOf` are used.
  */
@@ -468,9 +473,9 @@ export function deriveFitnessProfile(
   activities: ClassifiedActivity[],
   asOf: LocalDate,
   rules: RulesConfig = DEFAULT_RULES,
+  opts: FormOptions = {},
 ): FitnessProfile {
   const z = rules.fitness.zones;
-  const k = rules.prediction.riegelK;
   const past = activities.filter((a) => a.localDate !== null && a.localDate <= asOf);
   const notes: Reason[] = [];
 
@@ -485,47 +490,41 @@ export function deriveFitnessProfile(
     notes.push({ key: 'hrmax_observed', ruleId: RULE_IDS.paceRanges, text: 'FC màxima observada: és el valor més alt registrat, no la FC màxima real. No se’n deriven zones.' });
   }
 
-  const from = addDays(asOf, -z.bestEffortWindowDays);
+  // The goal distance first, so that paces and prediction rest on the same value; without any
+  // effort close enough to it, whatever there is still sets the paces.
+  const est = formEstimate(past, asOf, rules, opts) ?? (opts.targetDistanceM ? formEstimate(past, asOf, rules, { ...opts, targetDistanceM: null }) : null);
   const bestEfforts: BestEffort[] = [];
   for (const a of past) {
-    const ek = a.classification.effortKind;
-    const time = a.elapsedTimeS ?? a.movingTimeS;
-    if (!ek || a.sport !== 'run' || a.distanceM === null || time === null) continue;
-    if ((a.localDate as LocalDate) < from) continue;
-    if (a.distanceM < rules.prediction.minSourceDistanceM) continue;
-    if (a.flags.some((f) => f.code === 'implausible_pace')) continue;
+    if (!isFormEvidence(a, asOf, rules) || (diffDays(asOf, a.localDate as LocalDate) > rules.prediction.maxAgeDays && a.id !== est?.primaryId)) continue;
+    const time = effortTimeS(a, rules) as number;
+    const distanceM = a.distanceM as number;
     bestEfforts.push({
       activityId: a.id,
       localDate: a.localDate as LocalDate,
-      distanceM: a.distanceM,
+      distanceM,
       timeS: time,
-      paceSPerKm: time / (a.distanceM / 1000),
-      effortKind: ek,
+      paceSPerKm: time / (distanceM / 1000),
+      effortKind: a.classification.effortKind as EffortKind,
       source: a.source,
       isOfficialRace: a.isOfficialRace,
     });
   }
-  // Rank: max tests first, then controlled, then estimates; within a kind, the
-  // fastest Riegel-equivalent threshold pace.
+  // The effort behind the paces first; then by kind and equivalent pace.
   const kindRank: Record<EffortKind, number> = { max_test: 0, controlled: 1, estimate: 2 };
-  const thrPace = (e: BestEffort): number => {
-    const d = e.distanceM * Math.pow(z.thresholdEffortSeconds / e.timeS, 1 / k);
-    return z.thresholdEffortSeconds / (d / 1000);
-  };
-  bestEfforts.sort((a, b) => kindRank[a.effortKind] - kindRank[b.effortKind] || thrPace(a) - thrPace(b));
-  const basis = bestEfforts[0] ?? null;
+  bestEfforts.sort((a, b) => Number(b.activityId === est?.primaryId) - Number(a.activityId === est?.primaryId) || kindRank[a.effortKind] - kindRank[b.effortKind] || formThresholdPace(a, rules) - formThresholdPace(b, rules));
+  const basis = bestEfforts.find((e) => e.activityId === est?.primaryId) ?? null;
 
   const zones: Array<Exclude<PaceZone, 'goal'>> = ['easy', 'steady', 'threshold', 'interval', 'hm', 'test'];
   let thresholdPaceSPerKm: number | null = null;
   let paceRanges: PaceRange[];
   let confidence: ConfidenceLevel = 'low';
-  if (!basis) {
+  if (!basis || !est) {
     paceRanges = zones.map((zone) => ({ zone, paceSPerKm: null, rpe: z.rpe[zone], revisable: true as const }));
     notes.push({ key: 'no_basis', ruleId: RULE_IDS.paceRanges, text: 'Sense esforços de referència recents: es prescriu per RPE fins que hi hagi un test o sessió controlada.' });
   } else {
-    const thr = thrPace(basis);
+    const thr = formThresholdPace(est, rules);
     thresholdPaceSPerKm = thr;
-    const eq = (d: number) => (basis.timeS * Math.pow(d / basis.distanceM, k)) / (d / 1000);
+    const eq = (d: number) => formTimeAt(est, d, rules) / (d / 1000);
     const pace5k = eq(5000);
     const paceHm = eq(HALF_MARATHON_M);
     const byZone: Record<Exclude<PaceZone, 'goal'>, Range> = {
@@ -536,6 +535,14 @@ export function deriveFitnessProfile(
       hm: scale(paceHm, z.hmFactor),
       test: { min: pace5k * 0.98, max: pace5k * 1.02 },
     };
+    if (basis.effortKind !== 'max_test') {
+      // Without a mark this is the least the runner can do: easy running never becomes slower than the easy runs already done.
+      const easyRuns = past.filter((a) => (a.classification.kind === 'easy' || a.classification.kind === 'long') && a.paceSPerKm !== null && a.distanceM !== null && diffDays(asOf, a.localDate as LocalDate) < 28 && !a.flags.some((f) => f.code === 'implausible_pace'));
+      const metres = easyRuns.reduce((m, a) => m + (a.distanceM as number), 0);
+      const done = easyRuns.reduce((t, a) => t + ((a.paceSPerKm as number) * (a.distanceM as number)) / metres, 0);
+      const mid = (byZone.easy.min + byZone.easy.max) / 2;
+      if (metres > 0 && done < mid) byZone.easy = scale(byZone.easy.min, { min: done / mid, max: (done / mid) * (byZone.easy.max / byZone.easy.min) });
+    }
     paceRanges = zones.map((zone) => ({ zone, paceSPerKm: byZone[zone], rpe: z.rpe[zone], revisable: true as const }));
     const age = diffDays(asOf, basis.localDate);
     if (basis.effortKind === 'max_test') {

@@ -1,4 +1,6 @@
 import type {
+  CheckIn,
+  SessionOutcome,
   DayAvailability,
   FitnessProfile,
   LegsLoad,
@@ -19,6 +21,7 @@ import type {
   RulesConfig,
   RunSessionSpec,
   RunSessionType,
+  SeasonAnchor,
   SeasonPlan,
   SeasonWeek,
   StrengthExercise,
@@ -29,11 +32,14 @@ import type {
 import { DEFAULT_RULES, RULE_IDS } from './rules';
 import { WEEKDAYS, addDays, diffDays, maxDate, weekdayOf } from './dates';
 import { clone, hashString, stableStringify } from './hash';
-import { DEFAULT_STRENGTH_SPLIT, SESSION_LIBRARY, buildRunSession } from './library';
-import { evaluateRecovery, sessionDistanceCap } from './load';
+import { DEFAULT_STRENGTH_SPLIT, SESSION_LIBRARY, buildRunSession, strengthSplitFor } from './library';
+import { evaluateRecovery, longestStillCounting, sessionDistanceCap, suspendedBySafety, testReadiness } from './load';
 import { formatDistance, formatPace } from './units';
 import { ENGINE_VERSION } from './version';
-import { buildSeason, goalPaceRange, goalPaceSPerKm, goalRepLimit, limitThreshold, phaseForDate, startingWeeklyM } from './season';
+import { buildSeason, goalRepLimit, phaseForDate, racePaceInfo, startingWeeklyM, workingPaceRange } from './season';
+import { painBrake } from './past-pain';
+import { fitRolling, isKeyRun, loadSeries, minEasyM, rollingCapM, starterLevelM, windowM as sevenDaysM, workMinutes } from './rolling';
+import { applyOutcomes } from './outcomes';
 
 export { phaseForDate, taperDaysFor } from './season';
 
@@ -174,6 +180,39 @@ export function longDayWindowMin(input: Pick<PlanInput, 'availability' | 'prefer
   return free(input.preferences.longRunWeekday) || Math.max(...WEEKDAYS.map(free)) || null;
 }
 
+/** After a confirmed break or an unexplained gap: the plan and the outline both start lower. */
+const afterBreak = (input: PlanInput, rules: RulesConfig): boolean =>
+  input.load.unknownGap === true ||
+  (input.confirmedInactivity ?? []).some((p) => diffDays(p.to, p.from) + 1 >= rules.training.return.disruptionDays && p.to >= addDays(input.startDate, -28) && p.from < input.startDate);
+
+/**
+ * HEUR-022: volume up to which a runner back from a break gives a larger share of the week to the
+ * long run. Nobody who reported a pain or an illness around the break or since does: those
+ * returns keep their own, slower, path (SAFE-001, SAFE-008).
+ */
+export function regainToM(input: Pick<PlanInput, 'load' | 'checkIns' | 'startDate'>, rules: RulesConfig): number | null {
+  const R = rules.training.return;
+  const c = input.load.comeback;
+  if (!c || (c.firstAfter !== null && diffDays(input.startDate, c.firstAfter) > R.regainDays)) return null;
+  const from = addDays(c.lastBefore, -R.disruptionDays);
+  const setback = (input.checkIns ?? []).some((x) => x.date >= from && x.date <= input.startDate && ((x.pain && (x.pain.severity ?? 1) > 0) || (x.illnessSymptoms ?? []).length > 0 || (x.symptoms ?? []).length > 0 || x.heatSymptoms === true));
+  return setback ? null : c.beforeWeeklyM * R.regainShare;
+}
+
+/**
+ * HEUR-022: a break of less than `fullShareDays` costs one easy week, not the weeks after it too.
+ * True once, when that week is over between `from` (the day of the plan in force) and the start:
+ * what was laid out before knowing that the runner was back is laid out again. The seven-day cap
+ * and the single-run limit decide how far it goes. Never with a pain or an illness around the break.
+ */
+export function easyWeekBackOver(input: Pick<PlanInput, 'load' | 'checkIns' | 'startDate'>, from: LocalDate, rules: RulesConfig = DEFAULT_RULES): boolean {
+  const c = input.load.comeback;
+  if (!c || c.firstAfter === null || regainToM(input, rules) === null) return false;
+  if (diffDays(c.firstAfter, c.lastBefore) - 1 >= rules.training.return.fullShareDays) return false;
+  const over = addDays(c.firstAfter, 7);
+  return from < over && over <= input.startDate;
+}
+
 /** Season outline (HEUR-016) for the same input the generator uses. `null` without a race ahead. */
 export function planSeason(
   input: PlanInput,
@@ -181,19 +220,49 @@ export function planSeason(
   opts: { underWay?: boolean; currentWeekM?: number | null; conservative?: boolean; frozen?: boolean } = {},
 ): SeasonPlan | null {
   const goal = input.goal ?? null;
+  const conservative = opts.conservative ?? afterBreak(input, rules);
+  const days = Math.max(1, Math.round(input.preferences.runDaysPerWeek.max));
+  const windows = WEEKDAYS.map((w) => Math.min(rules.training.maxLongRunMinutes, maxFreeMinutes(cleanWindows(input.availability[w].windows), []))).sort((a, b) => b - a);
   return buildSeason(
     {
       startDate: input.startDate,
       goal,
       load: input.load,
       easyPaceSPerKm: paceContext(input.fitness, input.load, rules, goal).easyPaceSPerKm,
-      thresholdPaceSPerKm: limitThreshold(input.fitness, rules),
+      thresholdPaceSPerKm: input.fitness?.thresholdPaceSPerKm ?? null,
+      anchorWeeklyM: anchorFor(input, conservative, opts.underWay === true)?.weeklyM ?? null,
+      weeklyWindowMin: windows.slice(0, days).reduce((a, m) => a + m, 0),
+      anchor: anchorFor(input),
+      regainToM: regainToM(input, rules),
+      slowUntil: painBrake(input.checkIns, input.load, input.startDate, input.preferences.runDaysPerWeek.min, rules)?.until ?? null,
+      allowTests: input.preferences.allowTests !== false,
       runDaysPerWeek: input.preferences.runDaysPerWeek.min,
       maxRunMinutes: longDayWindowMin(input),
       ...opts,
+      conservative,
     },
     rules,
   );
+}
+
+/** Start of the season: the one given while it is for the same race, otherwise the current volume. */
+export function anchorFor(input: Pick<PlanInput, 'anchor' | 'goal' | 'load' | 'startDate'>, conservative = false, underWay = false): SeasonAnchor | null {
+  const goal = input.goal ?? null;
+  if (!goal) return null;
+  const a = input.anchor;
+  if (a && a.raceDate === goal.raceDate && a.distanceM === goal.distanceM) return a;
+  return { weeklyM: startingWeeklyM(input.load, conservative, underWay), setOn: input.startDate, raceDate: goal.raceDate, distanceM: goal.distanceM };
+}
+
+/**
+ * Easy pace from recent running, when there is no mark to work it out from. Runs known to be easy
+ * count as they are: slowing them again would make the plan slower every week just for following it.
+ * An average that may include hard running is slowed 5 %, never past the pace of an unknown runner.
+ */
+export function recentEasyPace(load: Pick<LoadSummary, 'avgRunPaceSPerKm28' | 'easyRunPaceSPerKm28'>, rules: RulesConfig = DEFAULT_RULES): number | null {
+  if (load.easyRunPaceSPerKm28) return load.easyRunPaceSPerKm28;
+  const avg = load.avgRunPaceSPerKm28;
+  return avg ? Math.max(avg, Math.min(avg * 1.05, rules.training.fallbackEasyPaceSPerKm)) : null;
 }
 
 /** Pace context shared by the generator and the replanner. */
@@ -205,17 +274,15 @@ export interface PaceContext {
 
 export function paceContext(fitness: FitnessProfile | null | undefined, load: LoadSummary, rules: RulesConfig, goal: RaceGoal | null = null): PaceContext {
   const paces: Partial<Record<PaceZone, Range | null>> = {};
-  // Goal pace comes from the goal itself; every other zone from current form.
-  const goalRange = goalPaceRange(goal, rules);
+  // Race-pace work: the goal while form is close to it, current form otherwise (HEUR-017).
+  const goalRange = goal ? workingPaceRange(racePaceInfo(goal, fitness?.thresholdPaceSPerKm, goal.raceDate, rules), rules) : null;
   const goalOnly: Partial<Record<PaceZone, Range | null>> = goalRange ? { goal: goalRange } : {};
   if (goalRange) paces.goal = goalRange;
   for (const pr of fitness?.paceRanges ?? []) paces[pr.zone] = pr.paceSPerKm;
   const easy = paces.easy;
   if (easy) return { easyPaceSPerKm: (easy.min + easy.max) / 2, paces, source: 'fitness' };
-  if (load.avgRunPaceSPerKm28 !== null && load.avgRunPaceSPerKm28 > 0) {
-    // Recent average pace mixes easy and hard running: slow it slightly to estimate easy pace.
-    return { easyPaceSPerKm: load.avgRunPaceSPerKm28 * 1.05, paces: goalOnly, source: 'load' };
-  }
+  const recent = recentEasyPace(load, rules);
+  if (recent !== null) return { easyPaceSPerKm: recent, paces: goalOnly, source: 'load' };
   return { easyPaceSPerKm: rules.training.fallbackEasyPaceSPerKm, paces: goalOnly, source: 'fallback' };
 }
 
@@ -335,35 +402,62 @@ export function generatePlan(input: PlanInput, rules: RulesConfig = DEFAULT_RULE
   // cannot hold every run, it is laid out again with one run less, so that rest, gym and easy
   // runs are placed for the runs it really has.
   const fewer = new Map<number, number>();
+  // A week whose key session has to be shorter than the season asks is laid out for that dose.
+  const dose: DoseByWeek = new Map();
+  const metres = (p: PlanVersion) => p.items.reduce((a, i) => a + (i.kind === 'run' ? (i.distanceM ?? 0) : 0), 0);
+  /** Plan before a week was laid out again because the seven-day cap took a run away. */
+  let trimmed: PlanVersion | null = null;
   for (;;) {
     const short = new Set<number>();
-    const plan = layOutPlan(input, rules, fewer, short);
-    if (short.size === 0) return plan;
-    for (const b of short) fewer.set(b, (fewer.get(b) ?? 0) + 1);
+    const capped = new Set<number>();
+    const redo: DoseByWeek = new Map();
+    const plan = layOutPlan(input, rules, fewer, short, capped, dose, redo);
+    // One run less is only worth it when the week holds more that way.
+    if (trimmed && metres(plan) <= metres(trimmed)) return trimmed;
+    trimmed = null;
+    if (redo.size > 0) {
+      for (const [b, d] of redo) dose.set(b, d);
+      fewer.clear();
+      continue;
+    }
+    if (short.size === 0) {
+      if (capped.size === 0) return plan;
+      trimmed = plan;
+    }
+    for (const b of short.size > 0 ? short : capped) fewer.set(b, (fewer.get(b) ?? 0) + 1);
   }
 }
 
-function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<number, number>, short: Set<number>): PlanVersion {
+/** Minutes of work the key session of each week may have, and why. */
+type DoseByWeek = Map<number, { workMin: number; why: Reason }>;
+
+function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<number, number>, short: Set<number>, capped: Set<number>, dose: DoseByWeek, redo: DoseByWeek): PlanVersion {
   const T = rules.training;
   const horizon = Math.max(1, Math.round(input.horizonDays ?? T.horizonDays));
   const goal = input.goal ?? null;
   const prefs = input.preferences;
   const load = input.load;
   const start = input.startDate;
-  const recovery: RecoveryStatus = evaluateRecovery(input.checkIns, start, rules);
+  const recovery: RecoveryStatus = evaluateRecovery(input.checkIns, start, rules, { runDates: load.runDates, runStarts: load.runStarts });
   const pc = paceContext(input.fitness, load, rules, goal);
   // After a break or an unexplained gap the starting load counts the empty weeks too.
-  const conservative =
-    load.unknownGap === true ||
-    (input.confirmedInactivity ?? []).some((p) => diffDays(p.to, p.from) + 1 >= T.return.disruptionDays && p.to >= addDays(start, -28) && p.from < start);
-  const baseWeekly = startingWeeklyM(load, conservative, Boolean(input.keepUntil));
+  const conservative = afterBreak(input, rules);
+  // A rebuild in the middle of a season starts from where the season is, not from its usual week.
+  const resumed = !input.keepUntil && Boolean(input.anchor && goal && input.anchor.raceDate === goal.raceDate && input.anchor.distanceM === goal.distanceM && input.anchor.setOn < start);
+  const underWay = Boolean(input.keepUntil) || resumed;
   const keptWeekM = input.keepUntil ? (input.lockedItems ?? []).filter((i) => i.kind === 'run' && i.date <= addDays(start, 6)).reduce((a, i) => a + (i.distanceM ?? 0), 0) : null;
-  const season = planSeason(input, rules, { underWay: Boolean(input.keepUntil), currentWeekM: keptWeekM, conservative, frozen: recovery.freezeProgression });
+  const baseWeekly = startingWeeklyM(load, conservative, underWay, anchorFor(input), start, keptWeekM);
+  const season = planSeason(input, rules, { underWay, currentWeekM: keptWeekM, conservative, frozen: recovery.freezeProgression });
   /** Volume that decides the taper length: the one the plan reaches, not today's. */
   const phaseWeekly = season?.peakWeeklyM ?? baseWeekly;
   const notes: Reason[] = [];
   const advisories: Reason[] = [];
   const prior = input.priorItems ?? [];
+  const racePace = racePaceInfo(goal, input.fitness?.thresholdPaceSPerKm, start, rules);
+  const workingPace = racePace.workingPaceSPerKm;
+  /** Long races: capacity, test, race-specific work and taper. */
+  const inBlocks = goal !== null && goal.distanceM >= T.season.blocksFromM;
+  const testGapDays = inBlocks ? T.season.test.minGapDays : T.tests.intervalDays;
 
   if (pc.source !== 'fitness') {
     notes.push(
@@ -436,6 +530,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
         reasons: [reason('race_day', 'Dia de cursa: té prioritat sobre qualsevol altra sessió.', RULE_IDS.raceWeekPriority)],
         locked: true,
         optional: false,
+        ...(suspendedBySafety(recovery, { kind: 'race', date: rd.date, isHard: true, sessionType: 'race' }) ? { blockedBySafety: true } : {}),
       });
     }
   }
@@ -461,6 +556,8 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
               'stop_safety_hold',
               recovery.hold.kind === 'illness'
                 ? 'Tot l’exercici suspès per malaltia fins que confirmis prou hores sense símptomes.'
+                : recovery.hold.kind === 'heat'
+                  ? 'Tot l’exercici en pausa per símptomes de calor fins que confirmis que ja no en tens i que les condicions permeten córrer.'
                 : 'Tot l’exercici suspès per un símptoma d’alerta fins que confirmis l’alta d’un professional sanitari.',
               holdRule,
             ),
@@ -488,7 +585,8 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
       d.items.push({ ...clone(li), blockedBySafety: true });
       continue;
     }
-    d.items.push(clone(li));
+    const { blockedBySafety: _, ...kept } = clone(li);
+    d.items.push(suspendedBySafety(recovery, li) ? { ...kept, blockedBySafety: true } : kept);
     d.lockedDay = true;
   }
 
@@ -561,7 +659,10 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     .sort((a, b) => a.to.localeCompare(b.to));
   const lastBreak = breaks.length > 0 ? (breaks[breaks.length - 1] as (typeof breaks)[number]) : null;
   const disrupted = lastBreak !== null && diffDays(start, lastBreak.to) <= 7;
-  const returnPct = T.return.returnWeekPct / 100;
+  /** The longer the break, the smaller the week back. */
+  const daysOff = lastBreak !== null ? diffDays(lastBreak.to, lastBreak.from) + 1 : 0;
+  const returnPct = (T.return.returnWeekPct / 100) * Math.min(1, T.return.fullShareDays / Math.max(1, daysOff));
+  const before = lastBreak !== null && load.comeback && load.comeback.lastBefore <= lastBreak.to ? load.comeback.beforeWeeklyM : null;
   // Stale protection: a longest run from before the break is not a valid ceiling reference.
   const staleRef = lastBreak !== null && (load.longestRun30d === null || load.longestRun30d.localDate <= lastBreak.to) && diffDays(start, lastBreak.to) <= rules.load.sessionSpike.windowDays;
   const preBreakLongest = lastBreak ? (lastBreak.preBreakLongestM ?? load.longestRun30d?.distanceM ?? null) : null;
@@ -629,6 +730,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
   let prevRestWeekday: Weekday | null = null;
   let maxPlannedM = 0;
   for (const p of prior) if ((p.kind === 'run' || p.kind === 'race') && p.distanceM) maxPlannedM = Math.max(maxPlannedM, p.distanceM);
+  const starterM = starterLevelM(load, baseWeekly, start, rules);
   const blockCount = Math.ceil(horizon / 7);
   const legsWeekdays = new Set((prefs.strengthSplit ?? DEFAULT_STRENGTH_SPLIT).filter((t) => t.legsLoad !== 'none' || t.muscleGroups.includes('legs')).map((t) => t.preferredWeekday).filter(Boolean));
   const strengthPreferred = new Set((prefs.strengthSplit ?? DEFAULT_STRENGTH_SPLIT).map((s) => s.preferredWeekday).filter(Boolean));
@@ -640,20 +742,15 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     const week = season?.weeks[b] ?? null;
     const lastIdx = (block[L - 1] as Day).idx;
 
-    // The first days of a new week may fall in a calendar week already planned: that calendar
-    // week also grows one step at most over the best known one, and a lighter one stays lighter.
-    const mondayOf = (x: LocalDate) => addDays(x, -WEEKDAYS.indexOf(weekdayOf(x)));
     const runItems = [...prior, ...days.slice(0, b * 7).flatMap((d) => d.items)].filter((i) => i.kind === 'run' && i.blockedBySafety !== true);
-    const weekTotal = (monday: LocalDate) => runItems.filter((i) => mondayOf(i.date) === monday).reduce((a, i) => a + (i.distanceM ?? 0), 0);
-    const planned = weekTotal(mondayOf(first.date));
-    const before = [1, 2, 3, 4].map((k) => weekTotal(addDays(mondayOf(first.date), -7 * k)));
-    const bestWeek = Math.min(Math.max(baseWeekly, ...before), baseWeekly * (1 + T.weeklyGrowthTargetPct));
-    const runsInWeek = runItems.filter((i) => mondayOf(i.date) === mondayOf(first.date)).length;
-    const afterLighter = season?.weeks[b - 1]?.recoveryWeek === true;
-    const calendarCap = (d: Day) => (b > 0 && planned > 0 && mondayOf(d.date) === mondayOf(first.date) && d.date !== mondayOf(d.date) ? afterLighter || runsInWeek >= runDays ? 0 : Math.max(0, Math.max(bestWeek, T.starterWeeklyM) * (1 + T.weeklyGrowthTargetPct) - planned) : Infinity);
 
-    /** Shortest easy run worth a day of its own. */
-    const usefulM = runDays > 3 ? T.usefulEasyM : T.minRunM;
+    /** Shortest easy run worth a day of its own (HEUR-019). Race week and returns have their own. */
+    const raceWeek = block.some((d) => d.daysToRace !== null && d.daysToRace >= 0 && d.daysToRace <= 7);
+    const returning = disrupted || unknownGap || recovery.maxRunMinutes !== null || recovery.durationFactor < 1 || block.every((d) => d.phase === 'post_race');
+    /** Shortest run that can be built at all: the distance and the minutes both count. */
+    const shortestM = minEasyM(0, pc.easyPaceSPerKm, rules);
+    const easyFloorM = raceWeek || returning ? shortestM : minEasyM(week?.targetWeeklyM ?? baseWeekly, pc.easyPaceSPerKm, rules);
+    const usefulM = raceWeek || returning ? (runDays > 3 ? T.usefulEasyM : shortestM) : Math.max(runDays > 3 ? T.usefulEasyM : T.minRunM, easyFloorM);
 
     // 1. real rest day
     const isNaturalRest = (d: Day) => d.blocked !== null && d.blocked !== 'race' && !d.lockedDay;
@@ -669,7 +766,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
         const gymFits = (rest: Day) => {
           const left = block.filter((d) => d !== rest && d.blocked === null);
           const gymDays = left.filter((d) => d.gymWins.length > 0);
-          const other = left.filter((d) => d.gymWins.length === 0 && calendarCap(d) >= usefulM && d.weekday !== prefs.longRunWeekday);
+          const other = left.filter((d) => d.gymWins.length === 0 && d.weekday !== prefs.longRunWeekday);
           const longOnGym = gymDays.some((d) => d.weekday === prefs.longRunWeekday) ? 1 : 0;
           const keyOffGym = other.some((d) => weekdayGap(d.weekday, prefs.longRunWeekday) >= 3) ? 1 : 0;
           const easyOnGym = Math.max(0, weekRuns - 2 - (other.length - keyOffGym));
@@ -708,13 +805,13 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     // 2. runs
     const lockedRuns = block.flatMap((d) => d.items.filter((i) => i.kind === 'run'));
     const lockedRunM = lockedRuns.reduce((a, r) => a + (r.distanceM ?? 0), 0);
-    const reference = Math.max(baseWeekly, T.starterWeeklyM);
+    const reference = Math.max(baseWeekly, starterM);
     let progressed = recovery.freezeProgression
       ? reference
       : week && week.buildWeeksLeft !== null
         ? (week.targetWeeklyM * 7) / (diffDays(week.endDate, week.startDate) + 1)
-        : Math.max(baseWeekly * Math.pow(1 + T.weeklyGrowthTargetPct, b + 1), T.starterWeeklyM);
-    if (disrupted && b === 0) progressed = Math.max((lastBreak?.preBreakWeeklyM ?? baseWeekly) * returnPct, Math.min(T.starterWeeklyM, reference));
+        : Math.max(baseWeekly * Math.pow(1 + T.weeklyGrowthTargetPct, b + 1), starterM);
+    if (disrupted && b === 0) progressed = Math.max((lastBreak?.preBreakWeeklyM ?? before ?? baseWeekly) * returnPct, Math.min(T.starterWeeklyM, reference));
     let budget = 0;
     for (const d of block) {
       let weekly = progressed;
@@ -737,9 +834,20 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
       const windowM = (from: number, to: number) => runItems.filter((i) => diffDays(goal.raceDate, i.date) <= from && diffDays(goal.raceDate, i.date) >= to).reduce((a, i) => a + (i.distanceM ?? 0), 0);
       const inWindow = block.filter((d) => d.daysToRace !== null && d.daysToRace <= 14 && d.daysToRace >= 8).length;
       const known = runItems.some((i) => diffDays(goal.raceDate, i.date) > 21);
-      if (inWindow >= 4 && known) budget = Math.min(budget, Math.max(0, windowM(21, 15) - windowM(14, 8)));
+      if (inWindow >= 4 && known) {
+        const perDay = (reference * T.taper.finalWeekFactor) / 7;
+        const last = block.filter((d) => d.daysToRace !== null && d.daysToRace > 0 && d.daysToRace < 8).length;
+        const window = Math.max(0, windowM(21, 15) * T.taper.firstWeekMaxShare - windowM(14, 8));
+        // Days of the last week inside this block keep their own volume, as long as the two weeks
+        // of the taper, with the days still to plan, stay well under the two before.
+        const room = windowM(28, 15) * T.taper.lastTwoWeeksMaxShare - windowM(14, 8) - window - (7 - last) * perDay;
+        budget = Math.min(budget, window + Math.min(last * perDay, Math.max(0, room)));
+      }
     }
-    const weekBudget = budget * recovery.volumeFactor;
+    /** Being tired today says nothing about a week that starts once that has passed. */
+    const pastTired = Boolean(recovery.tiredUntil) && first.date > (recovery.tiredUntil as LocalDate);
+    const cautious = recovery.status === 'caution' && !pastTired;
+    const weekBudget = budget * (pastTired ? 1 : recovery.volumeFactor);
     budget = weekBudget - lockedRunM;
 
     const capable = () => block.filter((d) => runCapable(d) && !d.items.some((i) => i.kind === 'run'));
@@ -753,15 +861,29 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     const refLongest = load.longestRun30d?.distanceM ?? null;
     const cap = staleRef
       ? preBreakLongest !== null
-        ? Math.max(preBreakLongest * returnPct, T.minRunM)
+        ? Math.max((preBreakLongest * T.return.returnWeekPct) / 100, T.minRunM)
         : sessionDistanceCap(null, rules)
       : (recovery.freezeProgression || unknownGap) && refLongest
         ? refLongest
         : sessionDistanceCap(refLongest, rules);
+    // The long run of a later week counts on the one before it. It is provisional: when that one
+    // is cut or missed, `replan` brings this one back to the step over what was really run.
+    const plannedLong = Math.max(0, ...days.slice(0, b * 7).flatMap((d) => d.items).filter((i) => i.kind === 'run' && i.sessionType === 'long' && i.blockedBySafety !== true).map((i) => i.distanceM ?? 0));
+    const steady = !staleRef && !recovery.freezeProgression && !unknownGap;
+    const lastDate = (block[L - 1] as Day).date;
+    const stillCounts = longestStillCounting(load, lastDate, rules);
+    /** The longest run known today leaves the window before this week: runs planned until then take its place. */
+    const expired = !staleRef && refLongest !== null && (stillCounts ?? 0) < refLongest;
+    const plannedRun = expired ? Math.max(0, ...runItems.filter((i) => i.date >= start).map((i) => i.distanceM ?? 0)) : 0;
+    const ahead = Math.max(plannedLong, plannedRun, expired ? (stillCounts ?? 0) : 0);
+    const longCap = expired ? (ahead > 0 ? sessionDistanceCap(ahead, rules) : Math.min(cap, sessionDistanceCap(null, rules))) : steady && plannedLong > (refLongest ?? 0) ? sessionDistanceCap(plannedLong, rules) : cap;
     const winCap = (d: Day) => ((Math.floor(maxRunMin(d)) * 60) / pc.easyPaceSPerKm) * 1000;
     const hasRace = block.some((d) => d.blocked === 'race');
     const allPost = block.every((d) => d.phase === 'post_race');
     const placedRuns: Array<{ day: Day; role: 'long' | 'quality' | 'easy' }> = [];
+    // HEUR-018: what still fits in the seven days ending on a date, with the weeks already laid out.
+    const laidOut = loadSeries(load, [...prior, ...days.flatMap((d) => d.items)], start);
+    const windowRoomM = (d: Day) => rollingCapM(laidOut, d.date, rules) - sevenDaysM(laidOut, d.date);
 
     // 2a. long run
     let longDay: Day | null = null;
@@ -794,8 +916,9 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     let qualityType: RunSessionType | null = null;
     const qualityAllowed =
       T.quality.perWeek >= 1 &&
+      !recovery.intensityPaused &&
       slots > 0 &&
-      totalRuns >= 3 &&
+      (totalRuns >= 3 || (raceInBlock && totalRuns >= 2)) &&
       !lockedQuality &&
       !allPost &&
       budget > 0 &&
@@ -835,19 +958,28 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
         }
         return g;
       };
+      /** Every run fixed before or after, the locked ones of later weeks included. */
+      const around = [...runItems, ...days.slice(b * 7).flatMap((d) => d.items.filter((i) => i.kind === 'run'))];
       const cands = capable().filter((d) => {
         if (placedRuns.some((p) => p.day === d)) return false;
         const type = pickType(d);
         if (type === null) return false;
-        if (type === 'taper') return (d.daysToRace === null || d.daysToRace >= 3) && (noHardUntil === null || d.date > noHardUntil);
+        // One in the seven days before the race is enough, also when the plan week starts in the middle of them.
+        if (d.daysToRace !== null && d.daysToRace <= 7 && around.some((i) => isKeyRun(i) && goal !== null && diffDays(goal.raceDate, i.date) <= 7 && diffDays(goal.raceDate, i.date) > 0)) return false;
+        // In the last weeks two key sessions are three days apart, whichever of them was there first.
+        if (around.some((i) => isKeyRun(i) && (d.phase === 'taper' || i.phase === 'taper') && Math.abs(diffDays(i.date, d.date)) < 3)) return false;
+        if (type === 'taper') return !around.some((i) => isKeyRun(i) && Math.abs(diffDays(i.date, d.date)) < 3) && (d.daysToRace === null || d.daysToRace >= 3) && (noHardUntil === null || d.date > noHardUntil);
         return canBeHard(d, true);
       });
       // Warm-up, cool-down and recoveries around the minutes at goal pace.
       const needMin = week?.focus === 'goal_pace' ? (week.goalPaceMin ?? 0) + 32 : 0;
+      const keyRoomM = ((Math.max(needMin, 45) * 60) / pc.easyPaceSPerKm) * 1000;
       if (cands.length > 0) {
         qualityDay = cands.slice().sort(
           (x, y) =>
             Number(gap(y) >= 3) - Number(gap(x) >= 3) ||
+            // A key session right after a full week would have to be cut: wait for a day with room.
+            Math.round(Math.min(windowRoomM(y), keyRoomM) / 2000) - Math.round(Math.min(windowRoomM(x), keyRoomM) / 2000) ||
             Number(maxRunMin(y) >= needMin) - Number(maxRunMin(x) >= needMin) ||
             gap(y) - gap(x) ||
             Number(y.weekday === prefs.qualityWeekday) - Number(x.weekday === prefs.qualityWeekday) ||
@@ -857,16 +989,18 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
         // Max test instead of the quality session when one is due (never added on top).
         const testDue =
           prefs.allowTests !== false &&
-          b >= 1 &&
-          recovery.status === 'ok' &&
-          (qualityDay.phase === 'base' || qualityDay.phase === 'aerobic_development') &&
+          (b >= 1 || inBlocks) &&
+          (recovery.status === 'ok' || pastTired) &&
+          (inBlocks || qualityDay.phase === 'base' || qualityDay.phase === 'aerobic_development') &&
           // With a race ahead the test goes in a lighter week: run rested, and no key session is displaced.
           (week === null || week.focus === 'test') &&
-          !prior.some((p) => p.sessionType === 'test' && diffDays((qualityDay as Day).date, p.date) < T.tests.intervalDays) &&
-          (load.lastMaxTestDate === null || diffDays(qualityDay.date, load.lastMaxTestDate) >= T.tests.intervalDays) &&
+          !prior.some((p) => p.sessionType === 'test' && diffDays((qualityDay as Day).date, p.date) < testGapDays) &&
+          (load.lastMaxTestDate === null || diffDays(qualityDay.date, load.lastMaxTestDate) >= testGapDays) &&
           load.lastHeavyLegsDate !== qualityDay.date &&
           load.lastHeavyLegsDate !== addDays(qualityDay.date, -1);
-        if (testDue) qualityType = 'test';
+        const gate = testDue ? testReadiness(load, input.checkIns, qualityDay.date, start, rules) : null;
+        if (gate?.ok) qualityType = 'test';
+        else if (gate) notes.push(reason('test_not_ready', `Test ajornat: ${gate.missing.map((m) => m.text).join('; ')}.`, RULE_IDS.testGate));
         if (qualityType && SESSION_LIBRARY[qualityType].isHard) {
           pendingHigh.add(qualityDay.date); // conservative until the final type is known
           refreshHard();
@@ -882,10 +1016,14 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     while (slots > 0) {
       const open = capable().filter((d) => !placedRuns.some((p) => p.day === d));
       if (open.length === 0) break;
-      // Days whose calendar week is already full are the last choice.
-      const roomy = open.filter((d) => calendarCap(d) >= usefulM);
-      const cands = roomy.length > 0 ? roomy : open;
-      const runDates = [...placedRuns.map((p) => p.day.idx), ...block.filter((d) => d.items.some((i) => i.kind === 'run')).map((d) => d.idx)];
+      // Days whose seven-day window is already full are the last choice.
+      const fitting = open.filter((d) => windowRoomM(d) >= usefulM);
+      const cands = fitting.length > 0 ? fitting : open;
+      // Built again in the middle of a season: the next run counts from the last one really run, and
+      // the first good day wins. Otherwise each new plan would put today's run off once more.
+      const again = resumed && b === 0;
+      const ranIdx = again ? [1, 2].filter((k) => (load.runByDate[addDays(start, -k)] ?? 0) > 0).map((k) => -k) : [];
+      const runDates = [...ranIdx, ...placedRuns.map((p) => p.day.idx), ...block.filter((d) => d.items.some((i) => i.kind === 'run')).map((d) => d.idx)];
       const spread = (d: Day) => (runDates.length ? Math.min(...runDates.map((i) => Math.abs(i - d.idx))) : 7);
       // Leave the gym days free while the gym still needs them; then spread the runs, avoid the
       // day after the long run and the usual leg-strength day (PREF-001: legs give way first).
@@ -893,7 +1031,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
       const gymFree = cands.filter((d) => d.gymWins.length > 0).length;
       const costsGym = (d: Day) => Number(d.gymWins.length > 0 && gymFree <= gymNeeded);
       const afterLong = (d: Day) => Number(longDay !== null && d.date === addDays(longDay.date, 1));
-      const pick = cands.slice().sort((x, y) => costsGym(x) - costsGym(y) || Math.min(2, spread(y)) - Math.min(2, spread(x)) || afterLong(x) - afterLong(y) || spread(y) - spread(x) || Number(legsWeekdays.has(x.weekday)) - Number(legsWeekdays.has(y.weekday)) || x.idx - y.idx)[0] as Day;
+      const pick = cands.slice().sort((x, y) => costsGym(x) - costsGym(y) || Math.min(2, spread(y)) - Math.min(2, spread(x)) || afterLong(x) - afterLong(y) || (again ? x.idx - y.idx : 0) || spread(y) - spread(x) || Number(legsWeekdays.has(x.weekday)) - Number(legsWeekdays.has(y.weekday)) || x.idx - y.idx)[0] as Day;
       placedRuns.push({ day: pick, role: 'easy' });
       slots--;
     }
@@ -910,54 +1048,100 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
         ? [reason('session_cap', `Distància limitada per no superar en més d’un ${rules.load.sessionSpike.thresholdPct} % la sessió més llarga recent (${formatDistance(cap)}). És un avís configurable, no un llindar universal.`, RULE_IDS.sessionSpike)]
         : [];
     const cautionReason: Reason[] =
-      recovery.status === 'caution' ? [reason('recovery_caution', 'Volum reduït per recuperació pobra o dolor moderat.', RULE_IDS.painNoHard)] : [];
+      cautious ? [reason('recovery_caution', 'Volum reduït per recuperació pobra o dolor moderat.', RULE_IDS.painNoHard)] : [];
     let remaining = budget;
     let longM = 0;
     let longNonLow = 0;
     let blockMax = 0;
 
-    const goalPace = goalPaceSPerKm(goal);
+    const goalPace = workingPace;
     /** Goal-pace sessions follow the week's dose; the taper keeps short blocks at goal pace. */
+    /** Race-pace work of the last two weeks: it goes by the day of the session, not by the week it was planned in (HEUR-017). */
+    const taperDoseMin = (toRace: number | null): number => (inBlocks && toRace !== null && toRace > 0 && toRace < T.phases.taperMaxDays ? T.goalPace.taperMin.early : Infinity);
+    /** Minutes of work the last sessions allow, when the season asks for more. */
+    const allowed = dose.get(b)?.workMin ?? Infinity;
     const doseOf = (type: RunSessionType): { maxRepMin?: number; maxWorkMin?: number; raceZone?: 'goal' } => {
+      if (type === 'tempo' && inBlocks && week && week.buildWeeksLeft !== null) return { maxWorkMin: Math.min(allowed, week.thresholdMin ?? T.season.threshold.startMin) };
       if (goalPace === null) return {};
-      const limit = goalRepLimit(goalPace, limitThreshold(input.fitness, rules), rules);
+      const limit = goalRepLimit(goalPace, input.fitness?.thresholdPaceSPerKm, rules);
       if (type === 'taper') return { raceZone: 'goal', maxRepMin: Math.max(2, limit.maxRepMin) };
-      if (type === 'goal_pace') return { maxRepMin: limit.maxRepMin, maxWorkMin: Math.min(limit.maxTotalMin, Math.max(week?.goalPaceMin ?? 0, 6)) };
+      if (type === 'goal_pace') return { maxRepMin: limit.maxRepMin, maxWorkMin: Math.min(allowed, taperDoseMin(qualityDay?.daysToRace ?? null), limit.maxTotalMin, Math.max(week?.goalPaceMin ?? 0, 6)) };
       return {};
     };
-    /** Rough distance of the key session of a later week. */
-    const keyDistanceM = (w: SeasonWeek): number => {
-      const type: RunSessionType = w.focus === 'goal_pace' ? 'goal_pace' : w.focus === 'faster' ? 'intervals' : w.focus === 'test' ? 'test' : 'tempo';
-      const work = type === 'goal_pace' && goalPace !== null ? { maxWorkMin: w.goalPaceMin ?? 0, maxRepMin: goalRepLimit(goalPace, limitThreshold(input.fitness, rules), rules).maxRepMin } : { maxNonLowMinutes: 12 };
-      return buildRunSession(type, { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, maxMinutes: 120, ...(type === 'test' ? {} : { ...T.shortWarmup, ...work }), rules })?.estDistanceM ?? 0;
+    /** Distance of the shortest key session worth doing that week: what the long run has to leave free. */
+    const keyFloorM = (w: SeasonWeek, phase: PlanPhase): number => {
+      const share = T.season.keyFloorShare[phase === 'specific' ? 'specific' : 'build'];
+      // Work near threshold goes on growing: never under the last session, and up from the shortest one.
+      const last = lastKeyWorkMin();
+      const keep = w.thresholdMin && last !== null ? (last <= T.outcomes.minKeyMin ? 1 : Math.min(1, last / w.thresholdMin)) : 0;
+      return keyRoomNeededM(w, Math.max(share, keep));
+    };
+    /** Work of the last session near threshold before this week, planned or done. */
+    const lastKeyWorkMin = (): number | null => {
+      const near = (d: LocalDate) => d < first.date && diffDays(first.date, d) <= 14;
+      const planned = [...prior, ...days.flatMap((d) => d.items)].filter((i) => i.kind === 'run' && i.run?.type === 'tempo' && near(i.date) && i.blockedBySafety !== true).map((i) => ({ date: i.date, work: workMinutes(i) }));
+      // What was done counts over what was planned; a session that did not happen counts for nothing.
+      const done = (input.outcomes ?? []).filter((o) => o.isKey && near(o.date) && o.workMin > 0);
+      const ok = (o: SessionOutcome) => o.status === 'done' || o.status === 'borderline' || o.status === 'unknown';
+      const known = planned.filter((p) => !done.some((o) => o.date === p.date && !ok(o))).sort((a, b) => a.date.localeCompare(b.date));
+      return known.length > 0 ? (known[known.length - 1] as { work: number }).work : null;
+    };
+    /** Distance of the key session of a week with a share of its dose. */
+    const keyRoomNeededM = (w: SeasonWeek, share: number): number => {
+      // The test of the outline may have been turned down (SAFE-009): then the week has a shorter session.
+      const type: RunSessionType = w === week && w.focus === 'test' && qualityType !== null && qualityType !== 'test' ? 'tempo' : w.focus === 'goal_pace' || (w.focus === 'taper' && goalPace !== null) ? 'goal_pace' : w.focus === 'faster' ? 'intervals' : w.focus === 'test' ? 'test' : 'tempo';
+      const least = (dose: number) => Math.min(dose, Math.max(T.outcomes.minKeyMin, dose * share));
+      const work = type === 'goal_pace' && goalPace !== null ? { maxWorkMin: least(Math.min(allowed, taperDoseMin(qualityDay?.daysToRace ?? null), w.goalPaceMin ?? 0)), maxRepMin: goalRepLimit(goalPace, input.fitness?.thresholdPaceSPerKm, rules).maxRepMin } : w.thresholdMin ? { maxWorkMin: least(Math.min(allowed, w.thresholdMin)) } : { maxNonLowMinutes: T.outcomes.minKeyMin };
+      return buildRunSession(type, { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, maxMinutes: 120, ...(type === 'test' ? { testDistanceM: w.testDistanceM ?? T.tests.distanceM } : { ...T.shortWarmup, ...work }), rules })?.estDistanceM ?? 0;
+    };
+    /** The test of the week: the longest distance that fits, with a shorter warm-up if needed. */
+    const buildTest = (maxDistanceM: number): RunSessionSpec | null => {
+      const wanted = week?.testDistanceM ?? T.tests.distanceM;
+      for (const testDistanceM of wanted > T.tests.distanceM ? [wanted, T.tests.distanceM] : [wanted]) {
+        for (const around of testDistanceM > T.tests.distanceM ? [{}, T.shortWarmup] : [{}]) {
+          const spec = buildRunSession('test', { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, maxMinutes: maxRunMin(qualityDay as Day), maxDistanceM, testDistanceM, ...around, rules });
+          if (spec) return spec;
+        }
+      }
+      return null;
     };
     const estWeekMin = ((Math.max(weekBudget, 0) / 1000) * pc.easyPaceSPerKm) / 60;
 
     if (longDay) {
-      const share = runDays >= 4 ? T.longRunShare.fourRuns : T.longRunShare.threeRuns;
+      // Back from a break, while there is no key session yet: the long run takes the share that lets it grow again.
+      const share = weekBudget < Math.min(regainToM(input, rules) ?? 0, T.quality.minWeeklyM) ? T.longRunMaxShare : runDays >= 4 ? T.longRunShare.fourRuns : T.longRunShare.threeRuns;
       // The long run follows the season outline (or the usual long run when there is no race)
       // instead of only a share of the week. Limits: half of the week, the step over the
       // longest completed run, time, and the day's window.
-      const wantedLong = conservative || disrupted ? 0 : (week?.longRunM ?? load.usualLongRunM ?? 0);
+      // Second week back after a gap: the long run starts again from a share of the longest one.
+      const back = conservative && !disrupted && keptWeekM !== null && refLongest !== null ? (refLongest * T.return.returnWeekPct) / 100 : 0;
+      const wantedLong = conservative || disrupted ? back : (week?.longRunM ?? load.usualLongRunM ?? 0);
       const byShare = weekBudget * share * (week?.recoveryWeek ? T.season.recoveryLongFactor : 1);
-      let target = Math.min(Math.max(byShare, Math.min(wantedLong, weekBudget * (longDay.phase === 'specific' ? T.longRunMaxShareSpecific : T.longRunMaxShare))), Math.max(budget, 0), cap, (T.maxLongRunMinutes * 60 * 1000) / pc.easyPaceSPerKm, winCap(longDay));
+      let target = Math.min(Math.max(byShare, Math.min(wantedLong, weekBudget * (longDay.phase === 'specific' ? T.longRunMaxShareSpecific : T.longRunMaxShare))), Math.max(budget, 0), longCap, (T.maxLongRunMinutes * 60 * 1000) / pc.easyPaceSPerKm, winCap(longDay));
       if (longDay.phase === 'taper' && refLongest) target = Math.min(target, refLongest * T.taper.longRunShareOfLongest);
       if (longDay.phase === 'taper' && qualityDay && qualityType) {
         // In the taper the number of runs is kept (HEUR-020): the long run leaves room for an easy run.
         const key = buildRunSession(qualityType, { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, maxMinutes: maxRunMin(qualityDay), maxDistanceM: cap, ...doseOf(qualityType), rules });
-        const room = budget - (key?.estDistanceM ?? 0) - usefulM;
+        const least = week ? Math.min(key?.estDistanceM ?? 0, keyFloorM(week, 'specific')) : (key?.estDistanceM ?? 0);
+        const room = budget - least - usefulM;
         if (room >= usefulM) target = Math.min(target, room);
       }
       if (qualityType === 'test' && qualityDay) {
         // The long run gives way to the test only. It is shaved a little when that leaves one
         // useful easy run; otherwise the week has one easy run less.
-        const test = buildRunSession('test', { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, maxMinutes: maxRunMin(qualityDay), maxDistanceM: cap, rules });
+        const test = buildTest(cap);
         const room = test ? budget - test.estDistanceM : 0;
         const shaved = Math.max(target * T.testWeekLongKeep, Math.min(target, room - usefulM));
         if (room >= T.minRunM) target = room - shaved >= usefulM * 0.85 ? shaved : Math.min(target, room);
       }
+      if (qualityType !== 'test' && week) {
+        // The long run goes first: it only leaves room for a useful easy run and the shortest key session worth doing.
+        const others = placedRuns.filter((p) => p.role === 'easy').length > 0 ? usefulM : 0;
+        const room = budget - others - (qualityDay ? keyFloorM(week, longDay.phase) : 0);
+        target = Math.min(target, Math.max(room, target * T.rolling.longKeepShare));
+      }
       target = floor100(target);
-      const goalFinishMin = longDay.phase === 'specific' && recovery.status === 'ok' ? (week?.longRunGoalPaceMin ?? 0) : 0;
+      const goalFinishMin = longDay.phase === 'specific' && (recovery.status === 'ok' || pastTired) ? (week?.longRunGoalPaceMin ?? 0) : 0;
       const spec = target >= T.minRunM ? buildRunSession('long', { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, targetDistanceM: target, maxMinutes: maxRunMin(longDay), goalFinishMin, rules }) : null;
       const rs: Reason[] = [
         longDay.weekday === prefs.longRunWeekday
@@ -967,7 +1151,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
           ? reason('long_goal_finish', `Tirada llarga suau amb uns ${goalFinishMin} min a ritme objectiu cap al final, per practicar-lo amb les cames cansades.`, RULE_IDS.longRunEasy)
           : reason('long_easy', 'Tirada llarga a ritme suau: creix a poc a poc des del que has fet fins ara.', RULE_IDS.longRunEasy),
         ...(week?.recoveryWeek ? [reason('recovery_week', 'Setmana més lleugera abans de tornar a augmentar.', RULE_IDS.season)] : []),
-        ...capReason(target),
+        ...(target > cap + 50 ? [reason('long_provisional', 'És provisional: compta que facis la tirada llarga d’abans. Si queda més curta, aquesta també.', RULE_IDS.longRunCeiling)] : capReason(target)),
         ...cautionReason,
       ];
       if (spec && addRun(longDay, spec, rs)) {
@@ -992,7 +1176,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
       const reserveAll = easyEntries().length * usefulM;
       const reserveOne = Math.min(1, easyEntries().length) * usefulM;
       const tryBuild = (type: RunSessionType, nonLowCap: number, easyReserveM: number, short = false) =>
-        buildRunSession(type, {
+        type === 'test' ? buildTest(Math.min(cap, remaining - easyReserveM)) : buildRunSession(type, {
           paces: pc.paces,
           easyPaceSPerKm: pc.easyPaceSPerKm,
           maxMinutes: maxRunMin(qualityDay as Day),
@@ -1014,10 +1198,21 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
           return brief && work(brief) > work(full) ? brief : full;
         };
         // First with every easy run; if the key session falls short, with a single one.
-        const want = Math.min(nonLow, doseOf(type).maxWorkMin ?? 0) * 0.8;
+        // A dose that was already lowered to what the runner has handled is not lowered again.
+        const want = Math.min(nonLow, doseOf(type).maxWorkMin ?? 0) * (allowed < Infinity ? 1 : 0.8);
         const first = best(reserveAll);
-        const second = first && work(first) >= want ? null : best(type === 'test' ? 0 : reserveOne);
+        // The distance of the test is what the season counts on: an easy run gives way before it does.
+        const wholeTest = type !== 'test' || Math.max(0, ...(first?.blocks ?? []).map((x) => x.workDistanceM ?? 0)) >= (week?.testDistanceM ?? T.tests.distanceM);
+        const second = first && wholeTest && work(first) >= want ? null : best(reserveOne);
         qualitySpec = second && work(second) > work(first) ? second : first;
+        if (type === 'test' && !wholeTest) {
+          const whole = (s: RunSessionSpec | null) => Math.max(0, ...(s?.blocks ?? []).map((x) => x.workDistanceM ?? 0)) >= (week?.testDistanceM ?? T.tests.distanceM);
+          for (const keep of [reserveOne * 0.85, 0]) {
+            if (whole(qualitySpec)) break;
+            const longer = best(keep);
+            if (longer && (!qualitySpec || whole(longer))) qualitySpec = longer;
+          }
+        }
         if (qualitySpec) break;
       }
       pendingHigh.delete(qualityDay.date);
@@ -1044,19 +1239,16 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
       const per = remaining / easies.length;
       // Fewer, useful easy runs rather than several tiny ones, as long as three runs remain.
       const runsNow = easies.length + lockedRuns.length + (longDay ? 1 : 0) + (qualitySpec ? 1 : 0);
-      let ok = per >= (runsNow > 3 ? T.usefulEasyM : T.minRunM);
+      const need = runsNow > 3 ? usefulM : Math.min(usefulM, easyFloorM);
+      // A little over the week's volume rather than a run too short to be worth it, as long as the week grows no more than usual.
+      const lift = Math.max(0, baseWeekly * Math.pow(1 + T.weeklyGrowthTargetPct, b + 1) - weekBudget) / easies.length;
+      let ok = per >= need || (runsNow <= 3 && per >= need * 0.75 && need > T.minRunM);
       if (ok) {
         for (const e of easies) {
           const longRef = longM || Math.max(0, ...lockedRuns.filter((r) => r.sessionType === 'long').map((r) => r.distanceM ?? 0)) || (longDay === null && totalRuns > 1 ? (week?.longRunM ?? 0) : 0);
-          const lastDays = e.day.phase === 'taper' && e.day.daysToRace !== null && e.day.daysToRace <= 7 ? Math.max(T.minRunM, (reference * T.taper.finalWeekFactor) / runDays) : Infinity;
-          const room = calendarCap(e.day);
-          if (room < usefulM && runsNow > 3) {
-            short.add(b);
-            easies = easies.filter((x) => x !== e);
-            ok = false;
-            break;
-          }
-          const limit = Math.min(per, Math.max(room, T.minRunM), lastDays, cap, longRef > 0 ? Math.max(T.minRunM, longRef * T.easyVsLongMaxShare) : Infinity, winCap(e.day));
+          const lastDays = e.day.phase === 'taper' && e.day.daysToRace !== null && e.day.daysToRace <= 7 ? Math.max(shortestM, (reference * T.taper.finalWeekFactor) / runDays) : Infinity;
+          // An easy run stays clearly shorter than what counts as a long run: it must not cost the next day its session.
+          const limit = Math.min(Math.max(per, Math.min(need, per + lift)), lastDays, cap, (rules.fitness.classification.longRunMinMin * 0.9 * 60 * 1000) / pc.easyPaceSPerKm, longRef > 0 ? Math.max(shortestM, longRef * (runsNow === 2 ? 1 : T.easyVsLongMaxShare)) : Infinity, winCap(e.day));
           const target = floor100(limit);
           const type: RunSessionType = e.day.phase === 'post_race' ? 'recovery' : 'easy';
           const spec = target >= T.minRunM ? buildRunSession(type, { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, targetDistanceM: target, maxMinutes: maxRunMin(e.day), rules }) : null;
@@ -1129,13 +1321,17 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
           ? reason('test_due', 'Test per recalibrar ritmes i predicció: substitueix la sessió de qualitat, no s’hi afegeix ni desplaça cap descans.', RULE_IDS.realRestDay)
           : reason('one_quality', 'Una sessió principal de qualitat per setmana; la resta és suau.', RULE_IDS.oneQualityPerWeek),
         ...(qualitySpec.type === 'goal_pace' && goalPace !== null
-          ? [reason('goal_pace', `Blocs al ritme del teu objectiu (${formatPace(goalPace)}). El temps a aquest ritme creix fins abans de l’afinament.`, RULE_IDS.goalPace)]
+          ? [racePace.basis === 'form'
+            ? reason('form_pace', `Blocs al ritme de cursa que pots fer ara (${formatPace(goalPace)}). L’objectiu no canvia: el ritme s’hi acosta a mesura que millores.`, RULE_IDS.goalPace)
+            : reason('goal_pace', `Blocs al ritme del teu objectiu (${formatPace(goalPace)}). El temps a aquest ritme creix fins abans de l’afinament.`, RULE_IDS.goalPace)]
           : []),
         ...(qualitySpec.type === 'intervals' && week?.focus === 'faster'
           ? [reason('faster_work', 'Repeticions curtes més ràpides que el ritme de cursa, perquè el ritme objectiu costi menys.', RULE_IDS.intensityDistribution)]
           : []),
         ...(week?.recoveryWeek && !isTest ? [reason('recovery_week', 'Setmana més lleugera abans de tornar a augmentar.', RULE_IDS.season)] : []),
+        ...(isTest ? [reason('test_provisional', 'És provisional: es confirma el dia abans, si no tens cap molèstia i has pogut córrer amb normalitat.', RULE_IDS.testGate)] : []),
         reason('hard_spacing', 'Separada d’altres sessions exigents.', RULE_IDS.noConsecutiveHard),
+        ...(dose.has(b) && !isTest ? [(dose.get(b) as { why: Reason }).why] : []),
       ];
       if (addRun(qualityDay, qualitySpec, rs)) blockMax = Math.max(blockMax, qualitySpec.estDistanceM);
       pendingHard.delete(qualityDay.date);
@@ -1162,7 +1358,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
       const restNeeded = block.some((d) => d.restReserved);
       /** First later week of the outline whose volume holds every run. */
       const fullFrom = (from: number): string => {
-        const w = season?.weeks.slice(from + 1).find((x) => x.buildWeeksLeft !== null && x.targetWeeklyM - (x.longRunM ?? 0) - keyDistanceM(x) >= (runDays - 2) * T.usefulEasyM * 0.9);
+        const w = season?.weeks.slice(from + 1).find((x) => x.buildWeeksLeft !== null && x.targetWeeklyM - (x.longRunM ?? 0) - keyRoomNeededM(x, 1) >= (runDays - 2) * T.usefulEasyM * 0.9);
         return w ? `. S’hi afegirà quan el volum ho permeti, cap a la setmana del ${day(w.startDate)}` : '';
       };
       const [why, rule] =
@@ -1184,8 +1380,56 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     maxPlannedM = Math.max(maxPlannedM, blockMax);
   }
 
+  // ── the whole plan against what has really been run and how it went
+  {
+    const ctx = { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, rules };
+    const before = days.flatMap((d) => d.items);
+    // Days already planned are context: `replan` looks after them.
+    const held = before.map((i) => (input.keepUntil && i.date <= input.keepUntil && !i.locked ? { ...i, locked: true } : i));
+    const answered = recovery.hold.active ? held : applyOutcomes(held, { outcomes: input.outcomes ?? null, painOn: painBrake(input.checkIns, load, start, runDays, rules)?.lastPain ?? null, today: start, weeklyM: baseWeekly, ctx, ...(inBlocks ? { firstWorkMin: T.season.threshold.startMin } : {}) });
+    // The week was split for the whole dose of the season. When the runner is not there yet, it is
+    // laid out again for the dose that really fits, so that the rest of its volume is not lost.
+    if (recovery.status === 'ok') {
+      for (const i of answered) {
+        const b = Math.floor(diffDays(i.date, start) / 7);
+        const why = i.reasons.find((r) => r.key === 'dose_step' || r.key === 'after_pain_dose' || r.key === 'after_outcome');
+        if (why && !dose.has(b) && before.find((x) => x.id === i.id)?.reasons.every((r) => r.key !== why.key)) redo.set(b, { workMin: workMinutes(i), why });
+      }
+    }
+    // Rebuilt in the middle of a season: what is already run this week counts towards its volume.
+    // In a week that goes down (taper, lighter week) the days just run hold more than the week asks
+    // for: a window that includes them may hold as much as the last seven days did.
+    const doneM = sevenDaysM(loadSeries(load, prior, start), addDays(start, -1));
+    const targetM = resumed && season ? (x: LocalDate) => Math.max(...season.weeks.filter((w) => w.endDate >= addDays(x, -6) && w.startDate <= x).map((w) => (w.targetWeeklyM * 7) / (diffDays(w.endDate, w.startDate) + 1)), x < addDays(start, 6) ? doneM : 0, T.minRunM) : undefined;
+    const kept = (i: PlanItem) => Boolean(input.keepUntil) && i.date <= (input.keepUntil as LocalDate);
+    // Easy running of the days already planned gives way before the key session of the new week
+    // does (HEUR-018): `replan` shortens the real ones by the same rule.
+    const open = answered.map((i) => (kept(i) && i.kind === 'run' && i.sessionType === 'easy' && i.locked && input.lockedItems?.find((x) => x.id === i.id)?.locked !== true ? { ...i, locked: false } : i));
+    const fitted = fitRolling(open, { load, past: prior, today: start, end, weeklyM: baseWeekly, ctx, ...(targetM ? { targetM } : {}) });
+    // The cap left a small week without one of its easy runs: the week is laid out again with one
+    // run less, so that the others carry its volume. Otherwise the same run falls out every week.
+    if (recovery.status === 'ok') {
+      for (let b = 0; b < blockCount; b++) {
+        const block = days.slice(b * 7, b * 7 + 7);
+        const open7 = before.filter((i) => i.kind === 'run' && i.date >= (block[0] as Day).date && i.date <= (block[block.length - 1] as Day).date && !kept(i));
+        const lost = open7.filter((i) => i.sessionType === 'easy' && !i.locked && !fitted.some((f) => f.id === i.id));
+        if (block.length === 7 && (fewer.get(b) ?? 0) < runDays - 2 && lost.length === 1 && open7.length === 3 && !open7.some(isKeyRun) && !block.some((d) => d.daysToRace !== null && d.daysToRace <= 7)) capped.add(b);
+      }
+    }
+    const original = new Map(before.map((i) => [i.id, i]));
+    const was = new Map(held.map((i) => [i.id, i]));
+    for (const d of days) if (!(input.keepUntil && d.date <= input.keepUntil)) d.items = fitted.filter((i) => i.date === d.date).map((i) => (was.get(i.id) === i ? (original.get(i.id) as PlanItem) : i));
+    refreshHard();
+  }
+
   // ── strength, after all runs are known
-  const split = prefs.strengthSplit ?? DEFAULT_STRENGTH_SPLIT;
+  /** Sessions the week can hold: the built-in split depends on it; a split of the runner's own does not. */
+  const gymRoom = (block: Day[]) => {
+    const free = block.filter((d) => !d.blocked && !d.restReserved && !d.lockedDay && d.gymWins.length > 0 && !d.items.some((i) => i.kind === 'strength'));
+    const alone = free.filter((d) => !d.items.some((i) => i.kind === 'run')).length;
+    const shared = prefs.allowDoubles ? Math.min(T.strength.maxDoublesPerWeek, free.length - alone) : 0;
+    return Math.min(alone + shared, Math.round((Math.max(0, prefs.gymSessionsPerWeek.max) * block.length) / 7));
+  };
   const S = T.strength;
   const runOf = (d: Day | undefined) => d?.items.find((i) => i.kind === 'run' || i.kind === 'race');
   const isHardRunDate = (date: LocalDate) => {
@@ -1205,6 +1449,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     let doubles = block.filter((d) => d.items.some((i) => i.kind === 'strength') && d.items.some((i) => i.kind === 'run')).length;
     if (input.keepUntil && (block[L - 1] as Day).date <= input.keepUntil) continue;
     const usedKeys = new Set(block.flatMap((d) => d.items.map((i) => i.strength?.templateKey)));
+    const split = prefs.strengthSplit && stableStringify(prefs.strengthSplit) !== stableStringify(DEFAULT_STRENGTH_SPLIT) ? prefs.strengthSplit : strengthSplitFor(placed + gymRoom(block));
     const templates = split.slice(0, Math.max(0, Math.round(prefs.gymSessionsPerWeek.max))).filter((t) => !usedKeys.has(t.key));
     const ordered = [...templates.filter((t) => t.preferredWeekday), ...templates.filter((t) => !t.preferredWeekday)];
     for (const tpl of ordered) {
@@ -1355,7 +1600,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     }
     sortItems(items);
     if (season) notes.push(...season.notes);
-    const summary = summarize(items, start, horizon, goal, baseWeekly, runDays, notes, rules, phaseWeekly);
+    const summary = { ...summarize(items, start, horizon, goal, baseWeekly, runDays, notes, rules, phaseWeekly), anchor: anchorFor(input, conservative, underWay) };
     return {
       id: planId(1, items, input.createdAt),
       version: 1,

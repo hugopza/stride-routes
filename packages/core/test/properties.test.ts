@@ -9,7 +9,10 @@ import { stableStringify } from '../src/hash';
 import type { CheckIn, DayAvailability, PlanEvent, PlanInput, TimeWindow, TrainingPreferences, WeeklyAvailability, Weekday } from '../src/types';
 import { CREATED_AT, classify, syntheticHistory } from './fixtures';
 
-const RUNS = Number(process.env.FC_RUNS ?? 300);
+const env = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
+/** Fixed seed: the same cases on every run. A failure prints its own seed and path; replay it with FC_SEED. */
+const SEED = Number(env.FC_SEED ?? 20310301);
+const RUNS = Number(env.FC_RUNS ?? 300);
 
 // ── arbitraries: synthetic profiles only
 const windowArb: fc.Arbitrary<TimeWindow> = fc
@@ -82,6 +85,7 @@ const checkInArb = (start: string): fc.Arbitrary<CheckIn> =>
     // rules v0.2.0: illness, heat, clearance and return-path attestations
     illnessSymptoms: fc.option(fc.constantFrom(['fever' as const], ['head_cold' as const], ['chills' as const, 'body_aches' as const]), { nil: undefined, freq: 8 }),
     heatSymptoms: fc.option(fc.boolean(), { nil: undefined, freq: 8 }),
+    heatReturn: fc.option(fc.record({ symptomFree: fc.option(fc.boolean()), conditionsOk: fc.option(fc.boolean()) }), { nil: undefined, freq: 3 }),
     symptomFree: fc.option(fc.boolean(), { nil: undefined, freq: 4 }),
     walkingPainFree: fc.option(fc.boolean(), { nil: undefined, freq: 3 }),
     painFreeRun: fc.option(fc.boolean(), { nil: undefined, freq: 3 }),
@@ -138,7 +142,7 @@ describe('property: generator output always passes the validator safety rules', 
         expect(new Set(plan.items.map((i) => i.id)).size).toBe(plan.items.length);
         for (const i of plan.items) expect(i.reasons.length).toBeGreaterThan(0);
       }),
-      { numRuns: RUNS },
+      { numRuns: RUNS, seed: SEED },
     );
   });
 
@@ -148,7 +152,7 @@ describe('property: generator output always passes the validator safety rules', 
         const input = toInput(sc);
         expect(stableStringify(generatePlan(input))).toBe(stableStringify(generatePlan(input)));
       }),
-      { numRuns: 50 },
+      { numRuns: 50, seed: SEED },
     );
   });
 
@@ -167,7 +171,7 @@ describe('property: generator output always passes the validator safety rules', 
           expect(plan.items.some((i) => i.kind === 'run' && i.isHard && i.sessionType !== 'long')).toBe(false);
         }
       }),
-      { numRuns: RUNS },
+      { numRuns: RUNS, seed: SEED },
     );
   });
 });
@@ -230,7 +234,45 @@ describe('property: replanned versions stay safe and never rewrite the past', ()
           expect(version.parentId).toBe(previous.id);
         },
       ),
-      { numRuns: RUNS },
+      { numRuns: RUNS, seed: SEED },
     );
+  });
+});
+
+/**
+ * Cases that once failed, kept apart from the random ones so that they always run.
+ * Race on the day of heat symptoms: generator seeds 3 and 6 with 1,500 cases (before 0.4.0).
+ */
+describe('regression: a stop and a race never disagree', () => {
+  const stops: Record<string, (date: string) => CheckIn> = {
+    heat: (date) => ({ date, heatSymptoms: true }),
+    'pain 4/10': (date) => ({ date, pain: { location: 'genoll', severity: 4 } }),
+    'pain without a level': (date) => ({ date, pain: { location: 'genoll' } }),
+    'altered gait': (date) => ({ date, pain: { location: 'genoll', severity: 1, altersGait: true } }),
+    'chest pain': (date) => ({ date, symptoms: ['chest_pain'] }),
+  };
+  const cases = Object.keys(stops).flatMap((stop) => [0, 1, 3].flatMap((raceIn) => [2, 5].map((weeks) => ({ stop, raceIn, weeks }))));
+
+  it.each(cases)('$stop, race in $raceIn days, $weeks weeks of history', ({ stop, raceIn, weeks }) => {
+    const start = '2031-11-29';
+    const history = syntheticHistory(addDays(start, -1), { weeks, weeklyKm: weeks === 2 ? 4 : 18, runsPerWeek: weeks === 2 ? 2 : 3, easyPace: '6:15' });
+    const input: PlanInput = {
+      startDate: start,
+      createdAt: CREATED_AT,
+      goal: { raceDate: addDays(start, raceIn), distanceM: 21097.5, targetTimeS: 6000 },
+      availability: Object.fromEntries(WEEKDAYS.map((w) => [w, { windows: [{ startMin: 420, endMin: 600 }], gymOpen: true }])) as WeeklyAvailability,
+      preferences: { longRunWeekday: 'sat', qualityWeekday: 'tue', runDaysPerWeek: { min: 3, max: 4 }, gymSessionsPerWeek: { min: 1, max: 2 }, allowDoubles: false },
+      load: computeLoad(classify(history, addDays(start, -1)), addDays(start, -1)),
+      checkIns: [],
+    };
+    const checkIns = [stops[stop]!(start)];
+    const fresh = generatePlan({ ...input, checkIns });
+    expect(describeViolations(validatePlan(fresh, { ...input, checkIns }).errors)).toEqual([]);
+    const r = replan({ previous: generatePlan(input), events: [], today: start, createdAt: CREATED_AT, input: { ...input, checkIns } });
+    expect(describeViolations(validatePlan(r.version, r.validationContext).errors)).toEqual([]);
+    const race = (p: typeof fresh) => p.items.find((i) => i.kind === 'race');
+    expect(race(fresh)).toBeDefined();
+    expect(race(r.version)?.blockedBySafety).toBe(race(fresh)?.blockedBySafety);
+    expect(race(fresh)?.blockedBySafety === true).toBe(true); // the heat waits for the runner's answers too
   });
 });

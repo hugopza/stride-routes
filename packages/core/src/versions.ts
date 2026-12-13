@@ -21,8 +21,9 @@ import { DEFAULT_RULES, RULE_IDS } from './rules';
 import { addDays, diffDays, maxDate } from './dates';
 import { clone, stableStringify } from './hash';
 import { SESSION_LIBRARY, buildRunSession } from './library';
-import { evaluateRecovery, sessionDistanceCap } from './load';
+import { evaluateRecovery, sessionDistanceCap, hasFastWork, suspendedBySafety, testReadiness } from './load';
 import {
+  anchorFor,
   availabilityFor,
   busyOf,
   cleanWindows,
@@ -43,6 +44,8 @@ import {
   summarize,
 } from './training';
 import { startingWeeklyM } from './season';
+import { fitRolling, withPaces, minEasyM } from './rolling';
+import { applyOutcomes } from './outcomes';
 import { ENGINE_VERSION } from './version';
 
 /** Notes about one planned week (with its dates in `params`). */
@@ -92,9 +95,15 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
         externalHard.set(ev.date, { high: high || (externalHard.get(ev.date)?.high ?? false) });
         load.lastHardDate = maxDate(load.lastHardDate, ev.date);
       }
-      if (a.effortKind === 'max_test') load.lastMaxTestDate = maxDate(load.lastMaxTestDate, ev.date);
+      if (a.effortKind === 'max_test') {
+        load.lastMaxTestDate = maxDate(load.lastMaxTestDate, ev.date);
+        load.lastAllOutDate = maxDate(load.lastAllOutDate, ev.date);
+      }
       if (a.legsLoad === 'heavy') load.lastHeavyLegsDate = maxDate(load.lastHeavyLegsDate, ev.date);
-      const isRun = a.kind !== 'bike' && a.kind !== 'walk' && a.kind !== 'strength';
+      // Only what is known to be a run: a bike ride or an unknown sport never sets the longest run.
+      const isRun = a.kind === 'easy' || a.kind === 'long' || a.kind === 'quality' || a.kind === 'test' || a.kind === 'trail';
+      if (isRun && !load.runDates.includes(ev.date)) load.runDates = [...load.runDates, ev.date].sort();
+      if (isRun && a.distanceM && !load.runByDate[ev.date]) load.runByDate = { ...load.runByDate, [ev.date]: a.distanceM };
       if (isRun && a.distanceM && (load.longestRun30d === null || a.distanceM > load.longestRun30d.distanceM)) {
         load.longestRun30d = { distanceM: a.distanceM, activityId: `extra:${ev.date}`, localDate: ev.date };
       }
@@ -112,13 +121,16 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
     load,
     lockedItems: [],
     priorItems: [],
+    anchor: args.input.anchor ?? previous.summary.anchor ?? null,
   };
   const goal = effectiveInput.goal ?? null;
-  const baseWeekly = startingWeeklyM(load, load.unknownGap === true, true);
-  const recovery = evaluateRecovery(checkIns, today, rules);
+  const baseWeekly = startingWeeklyM(load, load.unknownGap === true, true, anchorFor(effectiveInput), today);
+  const recovery = evaluateRecovery(checkIns, today, rules, { runDates: load.runDates, runStarts: load.runStarts });
   const pc = paceContext(effectiveInput.fitness, load, rules, goal);
   const season = planSeason(effectiveInput, rules, { underWay: true, conservative: load.unknownGap === true, frozen: recovery.freezeProgression });
   const phaseWeekly = season?.peakWeeklyM ?? baseWeekly;
+  const ctx = { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, rules };
+  const usualRunMin = load.last28.runCount > 0 && load.last28.runMinutes > 0 ? load.last28.runMinutes / load.last28.runCount : T.return.sparseStartRunMin;
   const why = new Map<string, Reason[]>();
   const addWhy = (id: string, r: Reason) => why.set(id, [...(why.get(id) ?? []), r]);
   const advisories: Reason[] = [];
@@ -209,6 +221,17 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
       replace(item, { ...item, legsLoad: 'light', strength: { ...item.strength, legsLoad: 'light', exercises } }, r);
     };
 
+    /** The first of these test distances that fits where `item` is. */
+    const testThatFits = (distances: number[], item: PlanItem) => {
+      for (const testDistanceM of distances) {
+        for (const around of [{}, T.shortWarmup]) {
+          const spec = buildRunSession('test', { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, maxMinutes: item.durationMin, maxDistanceM: item.distanceM ?? 0, testDistanceM, ...around, rules });
+          if (spec) return spec;
+        }
+      }
+      return null;
+    };
+
     // ── events: missed sessions are simply not compensated
     for (const ev of events) {
       if (ev.type === 'missed') {
@@ -278,7 +301,8 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
       }
     }
     if (recovery.runningSuspended) {
-      for (const i of unlockedRuns()) remove(i, reason('pain_stop', 'Sessió retirada: córrer queda suspès fins a la revisió del dolor.', RULE_IDS.painNoHard));
+      // Paused, not deleted: the same sessions come back if the return does not need others.
+      for (const i of unlockedRuns()) addWhy(i.id, reason('pain_stop', 'Sessió en pausa: córrer queda suspès fins a la revisió del dolor.', RULE_IDS.painNoHard));
     }
     const noHardUntil = maxDate(recovery.qualityPaused ? end : null, recovery.noHardUntil, load.lastMaxTestDate ? addDays(load.lastMaxTestDate, T.tests.recoveryDays) : null);
     if (noHardUntil !== null) {
@@ -295,8 +319,33 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
         }
       }
     }
+    // SAFE-001 mild pain: the key session waits for a clean answer; the long run is easy running.
+    if (recovery.intensityPaused) {
+      for (const i of unlockedRuns()) {
+        if (i.sessionType === 'test') toEasy(i, reason('test_not_ready', 'Rodatge suau en lloc del test: no ens has dit si la molèstia ha passat.', RULE_IDS.testGate), 0.8);
+        else if (i.sessionType === 'long' && hasFastWork(i)) {
+          // The long run stays, without its race-pace finish.
+          const spec = buildRunSession('long', { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, targetDistanceM: floor100(i.distanceM ?? 0), maxMinutes: i.window ? Math.max(i.durationMin, i.window.endMin - i.window.startMin) : i.durationMin, rules });
+          const r = reason('mild_pain_easy', 'Tirada llarga tota suau: tens una molèstia lleu.', RULE_IDS.painNoHard);
+          if (spec) replace(i, { ...i, run: spec, distanceM: spec.estDistanceM, durationMin: spec.estDurationMin, window: i.window ? { startMin: i.window.startMin, endMin: i.window.startMin + spec.estDurationMin } : null }, r);
+          else toEasy(i, r);
+        } else if ((i.isHard || hasFastWork(i)) && i.sessionType !== 'long') toEasy(i, reason('mild_pain_easy', 'Convertida en rodatge suau: tens una molèstia lleu. Quan ens diguis que ja no et fa mal, tornen les sessions de ritme.', RULE_IDS.painNoHard));
+      }
+    }
+    // HEUR-022: a week or more without a run. What is already planned is only ever cut, never made longer.
+    if (load.unknownGap || (load.daysSinceLastRun ?? 0) >= rules.load.data.gapDays) {
+      const soon = unlockedRuns().filter((i) => diffDays(i.date, today) < 7);
+      // Never below a run worth doing: otherwise someone coming back would be left without any.
+      // Seven days can hold a run more than a week of this plan: that one does not make the others shorter.
+      const n = Math.max(1, Math.min(soon.length, previous.summary.runDaysPerWeek));
+      const maxM = Math.max(minEasyM(0, pc.easyPaceSPerKm, rules), load.weeklyAvgRunDistanceM / n, T.starterWeeklyM / Math.max(3, n));
+      for (const i of soon) {
+        if (i.reasons.some((r) => r.key === 'gap_easy')) continue; // already answered: it does not shrink again every day
+        if (i.isHard || i.intensity !== 'easy' || (i.distanceM ?? 0) > maxM) toEasy(i, reason('gap_easy', 'Suau i més curta: fa dies que no hi ha cap sortida registrada.', RULE_IDS.rebaseline), 1, maxM);
+      }
+    }
     if (recovery.maxRunMinutes !== null || recovery.durationFactor < 1) {
-      const usual = load.last28.runCount > 0 && load.last28.runMinutes > 0 ? load.last28.runMinutes / load.last28.runCount : T.return.sparseStartRunMin;
+      const usual = usualRunMin;
       for (const i of unlockedRuns()) {
         let m = recovery.maxRunMinutes ?? Infinity;
         if (recovery.durationFactor < 1 && recovery.limitsUntil !== null && i.date <= recovery.limitsUntil) m = Math.min(m, Math.max(T.minRunMinutes, Math.floor(usual * recovery.durationFactor)));
@@ -308,6 +357,18 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
         if (i.date <= recovery.reduceLegsUntil) lighten(i, reason('legs_light_recovery', 'Cames en versió lleugera: cames carregades o dolor.', RULE_IDS.painNoHard));
       }
     }
+
+    // New paces (a test, a better session) reach what is already planned: same work and distance.
+    // Paces only follow the fitness profile, so a day that just goes by changes nothing.
+    for (const i of unlockedRuns()) {
+      if (!i.run || i.date < today || pc.source !== 'fitness') continue;
+      const next = withPaces(i.run, pc.paces);
+      if (next) replace(i, { ...i, run: next, durationMin: i.durationMin, reasons: i.reasons.filter((r) => r.key !== 'paces_updated') }, reason('paces_updated', 'Ritmes actualitzats amb la teva forma d’ara; la feina i la distància no canvien.', RULE_IDS.paceRanges));
+    }
+
+    // HEUR-021: the next key session answers to how the last one went, the same day it is known.
+    const touched = (before: PlanItem, _after: PlanItem | null, r: Reason) => addWhy(before.id, r);
+    work = applyOutcomes(work, { outcomes: args.input.outcomes ?? null, today, weeklyM: baseWeekly, ctx, onChange: touched });
 
     // SAFE-004: spacing between hard sessions (including logged extras)
     const startMin = (i: PlanItem) => i.window?.startMin ?? 12 * 60;
@@ -347,6 +408,30 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
       if (!fixed) break;
     }
 
+    // The test before the race-specific weeks was not done: one more chance, in place of the next
+    // key session and never longer than it.
+    if (goal && goal.distanceM >= T.season.blocksFromM && effectiveInput.preferences.allowTests !== false && recovery.status === 'ok') {
+      const St = T.season.test;
+      const opens = addDays(goal.raceDate, -(St.weekStartsDaysBefore + 6));
+      const closes = addDays(goal.raceDate, -(St.retryDays - 6));
+      const missed = previous.items.some((i) => i.date >= opens && i.date < today && i.kind === 'run' && (i.sessionType === 'test' || i.reasons.some((r) => r.ruleId === RULE_IDS.testGate)));
+      const measured = load.lastMaxTestDate !== null && load.lastMaxTestDate >= addDays(opens, -7);
+      // Offered twice and left twice: the weeks that remain are for race-pace work.
+      const left = previous.items.filter((i) => i.date >= opens && i.date < today && i.kind === 'run' && i.sessionType === 'test').length;
+      const next = unlockedRuns().find((i) => i.isHard && i.sessionType !== 'long' && i.date > today);
+      if (missed && left < 2 && !measured && next && next.sessionType !== 'test' && next.date <= closes && !unlockedRuns().some((i) => i.sessionType === 'test') && testReadiness(load, checkIns, next.date, today, rules).ok) {
+        const spec = testThatFits([St.distanceM, T.tests.distanceM], next);
+        if (spec) replace(next, runItem(next.date, next.phase, spec, next.window ? { startMin: next.window.startMin, endMin: next.window.startMin + spec.estDurationMin } : null, next.reasons.filter((r) => r.ruleId === RULE_IDS.phases)), reason('test_retry', 'Test en lloc de la sessió de ritme: el que tocava no es va fer i ajuda a ajustar els ritmes de les últimes setmanes.', RULE_IDS.testGate));
+      }
+    }
+
+    // SAFE-009: a max test only for a runner who is ready; the alternative is an easy run.
+    for (const i of unlockedRuns()) {
+      if (i.sessionType !== 'test') continue;
+      const gate = testReadiness(load, checkIns, i.date, today, rules);
+      if (!gate.ok) toEasy(i, reason('test_not_ready', `Rodatge suau en lloc del test: ${gate.missing.map((m) => m.text).join('; ')}.`, RULE_IDS.testGate), 0.8);
+    }
+
     // SAFE-005: no test within 48 h after heavy legs; no moderate legs right before a hard run
     const heavyDates = new Set<LocalDate>();
     if (load.lastHeavyLegsDate) heavyDates.add(load.lastHeavyLegsDate);
@@ -367,10 +452,13 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
     }
 
     // SAFE-002: no planned spike vs the projected longest run
-    // HEUR-015: ceiling from completed runs only; planned runs never raise the reference.
-    const ref = load.longestRun30d?.distanceM ?? 0;
+    // HEUR-015: one step over the longest COMPLETED run. Only a long run may also count on an
+    // earlier long run still ahead; the day that one is cut or missed, this one comes back down.
+    const longest = load.longestRun30d?.distanceM ?? 0;
+    let aheadM = 0;
     for (const i of work.filter((x) => x.kind === 'run' || x.kind === 'race').sort((a, b) => a.date.localeCompare(b.date))) {
-      const cap = sessionDistanceCap(ref || null, rules);
+      const cap = sessionDistanceCap((i.sessionType === 'long' ? Math.max(longest, aheadM) : longest) || null, rules);
+      if (i.sessionType === 'long' && i.kind === 'run' && i.distanceM !== null) aheadM = Math.max(aheadM, Math.min(i.distanceM, i.locked ? i.distanceM : cap));
       if (i.kind === 'run' && !i.locked && i.distanceM !== null && i.distanceM > cap + rules.validator.distanceToleranceM) {
         const r = reason('spike_cap', 'Distància reduïda: superava en més d’un 10 % la sessió més llarga realment feta en 30 dies. No es compensa el volum perdut.', RULE_IDS.sessionSpike);
         const tpl = i.run ? SESSION_LIBRARY[i.run.type] : null;
@@ -392,6 +480,22 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
         continue;
       }
     }
+
+    // SAFE-001 / SAFE-008: the race and locked sessions are kept, suspended while the stop lasts.
+    const withSafety = (i: PlanItem): PlanItem => {
+      const held = suspendedBySafety(recovery, i, usualRunMin);
+      if (held === (i.blockedBySafety === true)) return i;
+      const { blockedBySafety: _, ...free } = i;
+      return held ? { ...i, blockedBySafety: true } : free;
+    };
+    // Before the cap: what comes back from a pause counts again.
+    work = work.map(withSafety);
+
+    // HEUR-018: no seven days in a row above the cap, with what has really been run.
+    const underCap = () => {
+      if (!recovery.runningSuspended) work = fitRolling(work, { load, past, today, end, weeklyM: baseWeekly, ctx, onChange: touched });
+    };
+    underCap();
 
     // HEUR-013: a real rest day in every rolling 7 days
     for (let guard = 0; guard < 14; guard++) {
@@ -422,7 +526,11 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
         break;
       }
       for (const i of itemsOn(best)) remove(i, reason('rest_restored', 'Sessió retirada per garantir un dia de descans real cada 7 dies.', RULE_IDS.realRestDay));
+      // The days taken out were part of what the next weeks are compared with.
+      underCap();
     }
+
+    work = work.map(withSafety);
 
     // ── fill rest days
     future = [...work];
@@ -440,7 +548,7 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
   sortItems(future);
   const items = [...past, ...future];
   const runDays = previous.summary.runDaysPerWeek;
-  const summary = summarize(future, today, span, goal, baseWeekly, runDays, notes, rules, phaseWeekly);
+  const summary = { ...summarize(future, today, span, goal, baseWeekly, runDays, notes, rules, phaseWeekly), anchor: anchorFor(effectiveInput, load.unknownGap === true, true) };
   const version: PlanVersion = {
     id: planId(previous.version + 1, items, createdAt),
     version: previous.version + 1,
@@ -476,7 +584,18 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
   };
 }
 
-const DIFF_FIELDS: Array<keyof PlanItem> = ['sessionType', 'title', 'durationMin', 'distanceM', 'intensity', 'isHard', 'legsLoad', 'window', 'locked', 'optional', 'run', 'strength'];
+/** Weekly totals added up again after sessions were edited by hand. Phases and notes stay. */
+export function recountWeeks(plan: PlanVersion, rules: RulesConfig = DEFAULT_RULES): PlanVersion {
+  const { weeks } = plan.summary;
+  const first = weeks[0];
+  const last = weeks[weeks.length - 1];
+  if (!first || !last) return plan;
+  const span = diffDays(last.endDate, first.startDate) + 1;
+  const again = summarize(plan.items, first.startDate, span, null, plan.summary.baseWeeklyDistanceM, plan.summary.runDaysPerWeek, [], rules).weeks;
+  return { ...plan, summary: { ...plan.summary, weeks: weeks.map((w, i) => ({ ...w, ...again[i], phase: w.phase })) } };
+}
+
+const DIFF_FIELDS: Array<keyof PlanItem> = ['sessionType', 'title', 'durationMin', 'distanceM', 'intensity', 'isHard', 'legsLoad', 'window', 'locked', 'optional', 'run', 'strength', 'blockedBySafety'];
 
 /**
  * What changed between two versions, and why. Rest days are not listed (a removed

@@ -32,8 +32,8 @@ describe('HEUR-001 Riegel', () => {
     // and the inverse: that 10K maps back to exactly 1:30:00
     expect(riegel(t, 10000, HALF_MARATHON_M, 1.06)).toBeCloseTo(5400, 6);
   });
-  it('default exponent is 1.06; same distance is the identity', () => {
-    expect(riegel(1200, 5000, 10000)).toBeCloseTo(2501.9178, 3);
+  it('default exponent is 1.07; same distance is the identity', () => {
+    expect(riegel(1200, 5000, 10000)).toBeCloseTo(2519.32, 2);
     expect(riegel(1234, 5000, 5000)).toBe(1234);
   });
   it('sensitivity: k = 1.07 and k = 1.08', () => {
@@ -62,16 +62,16 @@ describe('prediction: sources, scenarios, confidence', () => {
     const p = predict({ efforts: fiveK, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF, goalTimeS: 5400 });
     expect(p.status).toBe('ok');
     expect(p.kind).toBe('current_form_estimate');
-    expect(p.exponent).toBe(1.06);
-    expect(p.expectedTimeS).toBeCloseTo(5520.2392, 3);
+    expect(p.exponent).toBe(1.07);
+    expect(p.expectedTimeS).toBeCloseTo(5600.2899, 3);
     const s = Object.fromEntries(p.scenarios.map((x) => [x.name, x]));
-    expect(s.expected!.timeS).toBeCloseTo(5520.2392, 3);
-    expect(s.conservative!.exponent).toBe(1.08);
-    expect(s.conservative!.timeS).toBeCloseTo(5681.5014, 3);
+    expect(s.expected!.timeS).toBeCloseTo(5600.2899, 3);
+    expect(s.conservative!.exponent).toBe(1.1);
+    expect(s.conservative!.timeS).toBeCloseTo(5600.2899 * 1.05, 3); // the fixed margin is wider than the exponent
     expect(s.optimistic!.exponent).toBe(1.05);
-    expect(s.optimistic!.timeS).toBeCloseTo(5441.3328, 3);
+    expect(s.optimistic!.timeS).toBeCloseTo(5441.3328, 3); // the exponent is wider than the margin
     expect(p.range).toEqual({ fastS: s.optimistic!.timeS, slowS: s.conservative!.timeS });
-    expect(p.goalGapS).toBeCloseTo(120.2392, 3);
+    expect(p.goalGapS).toBeCloseTo(200.2899, 3);
     expect(p.measured).toBeNull();
     expect(p.contributions[0]).toMatchObject({ activityId: 't5', kind: 'theoretical_equivalent', primary: true, extrapolationExceeded: false });
   });
@@ -97,9 +97,9 @@ describe('prediction: sources, scenarios, confidence', () => {
     const p = predict({ efforts: fiveK, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF, goalTimeS: 5400 });
     const t10 = p.intermediateTargets.find((t) => t.distanceM === 10000)!;
     const t5 = p.intermediateTargets.find((t) => t.distanceM === 5000)!;
-    expect(t10.timeS).toBeCloseTo(2447.4223, 3);
-    expect(t5.timeS).toBeCloseTo(1173.8622, 3);
-    expect(t10.text).toContain('40:47');
+    expect(t10.timeS).toBeCloseTo(2429.2186, 3);
+    expect(t5.timeS).toBeCloseTo(1157.0826, 3);
+    expect(t10.text).toContain('40:29');
   });
   it('distinguishes a measured mark from a theoretical equivalent', () => {
     const efforts = classify([effort('hm', '2031-02-10', 21.0975, '1:35:00', { isOfficialRace: true }), effort('t5', '2031-02-25', 5, '20:00')], AS_OF);
@@ -108,22 +108,22 @@ describe('prediction: sources, scenarios, confidence', () => {
     expect(p.measured).toEqual({ activityId: 'hm', timeS: 5700, localDate: '2031-02-10' });
     expect(p.expectedTimeS).toBe(5700);
     expect(p.contributions.find((c) => c.activityId === 't5')!.kind).toBe('theoretical_equivalent');
-    expect(p.contributions.find((c) => c.activityId === 't5')!.equivalentTimeS).toBeCloseTo(5520.2392, 3);
+    expect(p.contributions.find((c) => c.activityId === 't5')!.equivalentTimeS).toBeCloseTo(5600.2899, 3);
   });
   it('a future race date makes the scenarios conditional projections (no assumed improvement)', () => {
     const p = predict({ efforts: fiveK, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF, raceDate: '2031-05-18' });
     expect(p.kind).toBe('conditional_projection');
     expect(p.scenarios.every((s) => s.kind === 'conditional_projection')).toBe(true);
-    expect(p.expectedTimeS).toBeCloseTo(5520.2392, 3);
+    expect(p.expectedTimeS).toBeCloseTo(5600.2899, 3);
   });
   it('HEUR-002 prefers closest distance (catalog worked example)', () => {
     const efforts = classify([effort('r5', '2030-12-31', 5, '20:00', { isOfficialRace: true }), effort('r10', '2031-02-09', 10, '41:00', { isOfficialRace: true })], AS_OF);
     const p = predict({ efforts, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF });
     expect(p.contributions[0]!.activityId).toBe('r10');
-    expect(p.expectedTimeS).toBeCloseTo(5427.7516, 3);
-    expect(formatDuration(p.expectedTimeS)).toBe('1:30:28');
+    expect(p.expectedTimeS).toBeCloseTo(5468.4252, 3);
+    expect(formatDuration(p.expectedTimeS)).toBe('1:31:08');
     expect(p.contributions).toHaveLength(2);
-    expect(p.contributions[1]!.equivalentTimeS).toBeCloseTo(5520.2392, 3);
+    expect(p.contributions[1]!.equivalentTimeS).toBeCloseTo(5600.2899, 3);
   });
   it('HEUR-002 race beats GPS best effort; quality beats recency', () => {
     const efforts = classify(
@@ -159,21 +159,24 @@ describe('prediction: sources, scenarios, confidence', () => {
     const old = classify([effort('old', '2030-10-01', 5, '20:00')], AS_OF);
     expect(predict({ efforts: old, targetDistanceM: 5000, asOf: AS_OF }).status).toBe('insufficient');
   });
-  it('HEUR-002 uses slower when disagreement > 3%', () => {
-    // The 10K is the selected source (closest distance); the 5K converts to a clearly slower 10K.
+  it('HEUR-002 a mark at the distance rules; a worse one at another distance counts in part until confirmed', () => {
     const efforts = classify([effort('fast', '2031-02-01', 10, '40:00'), effort('slow', '2031-02-22', 5, '20:30')], AS_OF);
     const p = predict({ efforts, targetDistanceM: 10000, asOf: AS_OF });
     expect(p.contributions.find((c) => c.primary)!.activityId).toBe('fast');
-    expect(p.expectedTimeS).toBeCloseTo(riegel(1230, 5000, 10000), 6);
-    expect(p.assumptions.some((a) => a.key === 'conservative_source')).toBe(true);
+    expect(p.expectedTimeS).toBe(2400);
     expect(p.contributions.map((c) => c.activityId).sort()).toEqual(['fast', 'slow']);
-    expect(p.measured!.activityId).toBe('fast'); // the measured mark is still reported
-    // catalog example: 5K 20:00 + 10K 41:00 → HM; 1.7 % apart, within 3 %: the selected 10K is used
+    expect(p.measured!.activityId).toBe('fast');
+    // For a half neither is at the distance: the 5K is 7.6 % worse, so 2 % and half of the rest.
+    const half = predict({ efforts, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF });
+    const from10 = riegel(2400, 10000, HALF_MARATHON_M);
+    const from5 = riegel(1230, 5000, HALF_MARATHON_M);
+    expect(half.expectedTimeS).toBeCloseTo((from10 * 1.02 + from5) / 2, 6);
+    expect(half.assumptions.some((a) => a.key === 'worse_mark_part')).toBe(true);
+    // 2.4 % better is simply a better mark
     const close = classify([effort('five', '2031-01-01', 5, '20:00'), effort('ten', '2031-02-10', 10, '41:00')], AS_OF);
     const c = predict({ efforts: close, targetDistanceM: HALF_MARATHON_M, asOf: AS_OF });
-    expect(c.expectedTimeS).toBeCloseTo(2460 * Math.pow(2.10975, 1.06), 6);
-    expect(Math.round(c.expectedTimeS! * 10) / 10).toBe(5427.8);
-    expect(c.assumptions.some((a) => a.key === 'conservative_source')).toBe(false);
+    expect(c.expectedTimeS).toBeCloseTo(2460 * Math.pow(2.10975, 1.07), 6);
+    expect(c.assumptions.some((a) => a.key === 'worse_mark_part')).toBe(false);
   });
   it('never uses efforts dated after asOf', () => {
     const efforts = classify([effort('past', '2031-02-01', 5, '21:00'), effort('future', '2031-03-05', 5, '19:00')], '2031-03-10');
@@ -189,7 +192,7 @@ describe('prediction: sources, scenarios, confidence', () => {
     expect(p.scenarios).toEqual([]);
     expect(p.insufficiency[0]!.key).toBe('no_qualifying_effort');
     expect(p.intermediateTargets[0]!.key).toBe('do_reference_effort');
-    expect(p.intermediateTargets.find((t) => t.distanceM === 10000)!.timeS).toBeCloseTo(2447.4223, 3);
+    expect(p.intermediateTargets.find((t) => t.distanceM === 10000)!.timeS).toBeCloseTo(2429.2186, 3);
   });
   it('HEUR-003 high requires all criteria; reasons are returned', () => {
     const history = [...syntheticHistory(AS_OF, { weeks: 8, weeklyKm: 42, runsPerWeek: 4 }), effort('r10', '2031-02-01', 10, '41:00', { isOfficialRace: true })];
@@ -250,12 +253,12 @@ describe('prediction: immutable snapshots', () => {
       effortCount: 1,
       effortIds: ['t5'],
       primaryEffortId: 't5',
-      exponent: 1.06,
+      exponent: 1.07,
     });
     expect(snap.engineVersion).toBe(ENGINE_VERSION);
-    expect(snap.rulesVersion).toBe('0.3.3');
+    expect(snap.rulesVersion).toBe('0.5.0');
     expect(snap.reason).toBe('new_max_test');
-    expect(snap.prediction.expectedTimeS).toBeCloseTo(5520.2392, 3);
+    expect(snap.prediction.expectedTimeS).toBeCloseTo(5600.2899, 3);
   });
   it('is deeply frozen and detached from the live prediction', () => {
     const prediction = predict(input);

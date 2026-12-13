@@ -25,9 +25,15 @@ describe('versions: replanning never rewrites the past', () => {
     const past = v1.items.filter((i) => i.date < day(3));
     for (const p of past) expect(r.version.items.find((i) => i.id === p.id)).toBe(p); // same object: untouched
     // the still-planned future is not reshuffled either
-    for (const p of v1.items.filter((i) => i.date >= day(3) && i.kind !== 'rest')) expect(r.version.items.find((i) => i.id === p.id)).toEqual(p);
+    // (except a long run that counted on one that the data does not show: HEUR-015)
+    const provisional = (i?: PlanItem | null) => i?.reasons.some((x) => x.key === 'long_provisional') === true;
+    for (const p of v1.items.filter((i) => i.date >= day(3) && i.kind !== 'rest')) {
+      const now = r.version.items.find((i) => i.id === p.id)!;
+      if (provisional(p)) expect(now.distanceM!).toBeLessThanOrEqual(p.distanceM!);
+      else expect(now).toEqual(p);
+    }
     expect(r.version.items.some((i) => i.date > v1.endDate)).toBe(true);
-    expect(r.diff.changes.every((c) => c.date > v1.endDate || c.before?.kind === 'rest' || c.after?.kind === 'rest')).toBe(true);
+    expect(r.diff.changes.every((c) => c.date > v1.endDate || c.before?.kind === 'rest' || c.after?.kind === 'rest' || provisional(c.before))).toBe(true);
     safe(r);
   });
   it('v1 itself is never mutated', () => {

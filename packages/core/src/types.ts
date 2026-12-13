@@ -321,6 +321,8 @@ export interface PredictionInput {
   safetyHoldActive?: boolean;
   /** Confirmed break ≥ disruptionDays since the selected source: confidence drops one level. */
   confirmedInactivity?: InactivityPeriod[];
+  /** Days with illness, heat or marked fatigue: easy runs on them say nothing about form. */
+  excludeDates?: LocalDate[];
 }
 
 export interface Prediction {
@@ -443,6 +445,8 @@ export interface PainEpisode {
   stop: boolean;
   /** Tier S only because no level was given: closing it needs no return path (from `reviewFrom`). */
   unknownLevel: boolean;
+  /** Reported as worse and not said to be gone since: the pause of hard sessions does not expire. */
+  worsening: boolean;
   /** First day on which a re-check counts; null when `stop` is false. */
   reviewFrom: LocalDate | null;
   /** The runner already said it is gone, but the re-check is still missing. */
@@ -451,6 +455,8 @@ export interface PainEpisode {
 
 export interface CheckIn {
   date: LocalDate;
+  /** Instant it was recorded. Orders a red-flag symptom and a medical clearance; unknown order keeps the hold. */
+  at?: IsoInstant | null;
   sleepHours?: number | null;
   /** 1 (fresh) – 5 (exhausted) */
   fatigue?: number | null;
@@ -466,12 +472,21 @@ export interface CheckIn {
   illnessSymptoms?: IllnessSymptom[];
   /** SAFE-008 Branch H: heat-exhaustion symptoms during exercise that day. */
   heatSymptoms?: boolean;
+  /**
+   * SAFE-008 Branch H, the two answers that end the pause: no symptoms left, and conditions (heat,
+   * humidity, shade, hour) that allow running THAT day. Missing = not answered; null = the runner does not know, and it replaces an earlier yes.
+   */
+  heatReturn?: { symptomFree?: boolean | null; conditionsOk?: boolean | null } | null;
   /** User attests being free of systemic illness symptoms (without fever-reducing medication). */
   symptomFree?: boolean;
   /** SAFE-001 Tier S re-check: walking and daily activity are pain-free, no limp. */
   walkingPainFree?: boolean;
   /** The runner says the pain at these sites is gone (PainReport.location). */
   painResolved?: string[];
+  /** The runner sets a past discomfort aside for the plan, or (`ignored: false`) counts it again. See `withoutPainSetAside`. */
+  painSetAside?: { location: string; ignored: boolean };
+  /** Only in the copy the plan is made from: that day had a discomfort the runner has set aside. */
+  hadPainSetAside?: boolean;
   /** A run completed that day at pain ≤ returnMaxPainNrs with no gait change. */
   painFreeRun?: boolean;
   notes?: string | null;
@@ -529,6 +544,16 @@ export interface LoadAlert {
   params?: Record<string, string | number | null>;
 }
 
+export interface Comeback {
+  /** Last run before the break, and first one after it (`null` while nothing has been run yet). */
+  lastBefore: LocalDate;
+  firstAfter: LocalDate | null;
+  /** Usual week before the break. */
+  beforeWeeklyM: number;
+  /** Best week since the return, one step over the mean of the two best at most. */
+  sinceWeeklyM: number;
+}
+
 export interface LoadSummary {
   asOf: LocalDate;
   last7: WindowLoad;
@@ -554,6 +579,18 @@ export interface LoadSummary {
   /** Number of the last 8 weeks (7-day buckets ending at `asOf`) with at least one run. */
   weeksWithRuns8: number;
   lastRunDate: LocalDate | null;
+  /** Days with a recorded run, oldest first (dates only). */
+  runDates: LocalDate[];
+  /** Start of the runs of each day, for the days on which every hour is known. */
+  runStarts?: Record<LocalDate, IsoInstant[]>;
+  /** Highest recent week, for a season already running: a missed week or two does not pull it down. */
+  bestWeeklyRunDistanceM: number;
+  /** Running again after a break of a week or more (HEUR-022): what was done before and since. */
+  comeback?: Comeback | null;
+  /** Metres run on each day with a believable record. */
+  runByDate: Record<LocalDate, number>;
+  /** Last all-out run: max test or race, a hard run that was stopped, or one rated at the top of the scale. */
+  lastAllOutDate: LocalDate | null;
   sessionRpe: SessionRpeLoad;
   hardDays7: number;
   hardDays28: number;
@@ -566,7 +603,7 @@ export interface LoadSummary {
   restDays7: number;
   /** Days in the last 7 with no activity and no confirmation (`noData`). */
   noDataDays7: number;
-  /** True when there are ≥ gapDays of no data up to `asOf` without confirmation: ask the user. */
+  /** True when there are ≥ gapDays without data, or without a run, up to `asOf` and nobody confirmed it: ask the user. */
   unknownGap: boolean;
   /** Days since the last recorded run (null when none). */
   daysSinceLastRun: number | null;
@@ -579,9 +616,20 @@ export interface LoadSummary {
   lastHeavyLegsDate: LocalDate | null;
   /** Average moving pace of runs in the last 28 days (s/km), if computable. */
   avgRunPaceSPerKm28: number | null;
+  /** Same, counting only runs known to be easy. Missing in copies saved before 0.5.0. */
+  easyRunPaceSPerKm28?: number | null;
   dataNotes: Reason[];
   alerts: LoadAlert[];
   rulesVersion: string;
+}
+
+/** SAFE-009 */
+export interface TestReadiness {
+  ok: boolean;
+  /** More than a day ahead: it is confirmed the day before. */
+  provisional: boolean;
+  /** What is missing, in plain words. */
+  missing: Reason[];
 }
 
 export type RecoveryState = 'ok' | 'caution' | 'stop';
@@ -607,6 +655,15 @@ export interface RecoveryStatus {
   limitsUntil: LocalDate | null;
   /** Quality sessions and tests paused until the return path is completed. */
   qualityPaused: boolean;
+  /**
+   * SAFE-001 mild pain (below the stop level) with no clean answer yet: no interval, threshold or
+   * race-pace session and no test. Easy running, the long run included, goes on.
+   */
+  intensityPaused: boolean;
+  /** Sites of that mild pain, as reported. */
+  mildPainSites: string[];
+  /** The race is not recommended on or before this date (easy days after an illness or the heat). */
+  raceHoldUntil: LocalDate | null;
   /** SAFE-008 Branch H: no exercise at all through this date (no same-day return). */
   noExerciseUntil: LocalDate | null;
   /** Check-in coverage in the lookback window (SAFE-007). */
@@ -623,6 +680,11 @@ export interface RecoveryStatus {
   reduceLegsUntil: LocalDate | null;
   /** Multiplier ≤ 1 applied to planned running volume. */
   volumeFactor: number;
+  /**
+   * Last day reached by a caution that comes only from feeling tired, with no pain, illness or heat
+   * behind it. Weeks that start later are planned as usual. `null` in any other case.
+   */
+  tiredUntil?: LocalDate | null;
   /** Days in the lookback without a check-in. Informative only. */
   missingCheckInDays: number;
   /** Always false: missing check-ins never penalize. */
@@ -792,6 +854,10 @@ export interface PlanInput {
   checkIns?: CheckIn[];
   /** Locked items inside the horizon; preserved verbatim. */
   lockedItems?: PlanItem[];
+  /** How the hard sessions went, from `assessSessions`. */
+  outcomes?: SessionOutcome[];
+  /** Start of this season, from `PlanSummary.anchor`: keeps the aim still while the volume grows. */
+  anchor?: SeasonAnchor | null;
   /**
    * Days up to this date are already planned: they are passed in `lockedItems` as context
    * and nothing is added to them. Used to extend a rolling plan one day at a time.
@@ -799,6 +865,46 @@ export interface PlanInput {
   keepUntil?: LocalDate | null;
   /** Items planned immediately before `startDate` (context for spacing and rest). */
   priorItems?: PlanItem[];
+}
+
+/** Volume at the start of a season for one race. */
+export interface SeasonAnchor {
+  weeklyM: number;
+  setOn: LocalDate;
+  raceDate: LocalDate;
+  distanceM: number;
+}
+
+/**
+ * - `done`: completed as planned with a normal effort; `borderline`: completed at the limit.
+ * - `failed`: the work was too hard or the blocks did not come out; `cut_short`: stopped before the end.
+ * - `paused_for_pain`: pain that day. `not_recorded`: the day passed without a run.
+ * - `unknown`: there is a run, but nothing says how it went. It is neither a success nor a failure.
+ */
+export type SessionStatus = 'done' | 'borderline' | 'failed' | 'cut_short' | 'paused_for_pain' | 'not_recorded' | 'unknown';
+
+export interface SessionOutcome {
+  itemId: string;
+  date: LocalDate;
+  sessionType: SessionType;
+  isKey: boolean;
+  status: SessionStatus;
+  /** Minutes above easy that were planned. */
+  workMin: number;
+  activityId: string | null;
+}
+
+/** Pace of the race-pace sessions. The goal is never changed by it. */
+export interface RacePaceInfo {
+  goalPaceSPerKm: number | null;
+  /** Pace that current form supports at the race distance. */
+  formPaceSPerKm: number | null;
+  workingPaceSPerKm: number | null;
+  basis: 'goal' | 'form' | 'none';
+  /** Time at the working pace (s). */
+  workingTimeS: number | null;
+  /** Last weeks: race pace proposed for the runner to decide. `null` before that or without evidence. */
+  proposal: { paceSPerKm: number; timeS: number } | null;
 }
 
 export type SeasonFocus = 'goal_pace' | 'faster' | 'tempo' | 'test' | 'taper' | 'race';
@@ -818,6 +924,10 @@ export interface SeasonWeek {
   longRunM: number | null;
   /** Minutes at goal pace in the main session; `null` without a goal time. */
   goalPaceMin: number | null;
+  /** Minutes near threshold in the main session of a capacity week. */
+  thresholdMin: number | null;
+  /** Distance of the test of this week (m). */
+  testDistanceM: number | null;
   /** Minutes at goal pace inside the long run. */
   longRunGoalPaceMin: number;
   focus: SeasonFocus | null;
@@ -833,6 +943,7 @@ export interface SeasonPlan {
   weeks: SeasonWeek[];
   taperDays: number;
   goalPaceSPerKm: number | null;
+  racePace: RacePaceInfo;
   /** Volume and long run the plan aims at, and what safe progression reaches. */
   aimWeeklyM: number;
   aimLongRunM: number;
@@ -866,6 +977,7 @@ export interface PlanSummary {
   /** Assimilated weekly volume the plan was built from (m). */
   baseWeeklyDistanceM: number;
   notes: Reason[];
+  anchor?: SeasonAnchor | null;
 }
 
 export type PlanEvent =
@@ -1042,7 +1154,6 @@ export interface RulesConfig {
       confirmBelowConfidence: number;
     };
     zones: {
-      bestEffortWindowDays: number;
       /** Threshold pace ≈ pace of the Riegel-equivalent effort of this duration. */
       thresholdEffortSeconds: number;
       /** Multipliers on threshold pace (s/km). */
@@ -1064,33 +1175,36 @@ export interface RulesConfig {
     /** Allowed range for any Riegel exponent. */
     kRange: Range;
     maxAgeDays: number;
+    /** A mark older than `maxAgeDays` still counts this long for someone who keeps running. */
+    keepDays: number;
+    /** Days without a run after which the runner no longer keeps running. */
+    keepWhileRunningDays: number;
     recencyHalfLifeDays: number;
     minSourceDistanceM: number;
     /** Extrapolation limit (ratio between target and source distance). */
     maxDistanceRatio: number;
-    /**
-     * How undeclared training runs count (HEUR-002 proposal, off by default).
-     * `selected`: rules v0.2 behaviour. `floor`: a run that was never declared a race or
-     * test only shows what the runner can do at least, so it never slows the estimate.
-     */
-    trainingEvidence: 'selected' | 'floor';
-    /** Only with `trainingEvidence: 'floor'`. */
-    floor: {
-      maxDistanceRatio: number;
-      /** Training equivalents within this % of the fastest one are used. */
-      clusterPct: number;
-      /** Range widening when there is a single training effort, or beyond `maxDistanceRatio`. */
-      weakSpreadPct: number;
-      /** Stops up to this % of the total time are ignored in training runs. */
-      shortStopPct: number;
-    };
+    /** With nothing recorded for this long, what came before no longer describes the runner. */
+    restartGapDays: number;
+    /** A real mark at the target distance rules alone for this many days. */
+    measuredDays: number;
+    /** A new mark up to `fullDropPct` worse counts in full; beyond it, `firstShare` until confirmed. */
+    mark: { fullDropPct: number; firstShare: number };
+    /** Undeclared hard runs: they show what the runner can do at least. */
+    training: { clusterPct: number; windowDays: number; floorK: number; shortStopPct: number };
+    /** Confirmed days without running beyond `freeDays`. */
+    break: { freeDays: number; pctPerDay: number; maxPct: number };
+    /** Comparable easy runs that cost more heartbeats per kilometre. */
+    comparable: { runs: number; windowDays: number; minSpanDays: number; baselineDays: number; slowerPct: number;
+      /** Share of the usual heart rate a run must reach to be comparable. */
+      sameHrShare: number; maxPct: number; minMinutes: number; maxGainMPerKm: number };
+    /** Old evidence widens the slow end of the range; it never moves the value. */
+    stale: { freeDays: number; pctPer14Days: number; maxPct: number };
+    range: { fastPct: number; slowPct: number; measuredPct: number };
     qualityWeights: Record<EffortKind, number>;
     /** Stated day-to-day variability applied to scenario bounds (assumption, not probability). */
     dayToDayVariationPct: number;
     /** |ln(D2/D1)| tolerance to call a mark "measured" at the target distance. */
     measuredDistanceTolerancePct: number;
-    /** HEUR-002: a secondary equivalent slower by more than this % → the slower one is shown. */
-    disagreementPct: number;
     confidence: {
       highMaxAgeDays: number;
       highMaxRatio: number;
@@ -1138,8 +1252,31 @@ export interface RulesConfig {
     extendBelowDays: number;
     /** HEUR-014 soft weekly growth target (not a cap). */
     weeklyGrowthTargetPct: number;
+    /** HEUR-014: one weekly step is never longer than this. */
+    maxWeeklyStepM: number;
+    /** Starting volume: at most this times the mean of the known weeks. */
+    startMeanFactor: number;
+    /** HEUR-018: any seven days, done plus planned, against the four windows before. */
+    rolling: { maxPct: number; minStepM: number; compareWindows: number; longKeepShare: number; keyKeepShare: number };
+    /** HEUR-019: shortest easy run worth a day, once the week has this volume. */
+    easy: { minMinutes: number; minMinutesFromWeeklyM: number };
+    /** HEUR-021: what follows a key session that did not go well. */
+    outcomes: {
+      lookbackDays: number;
+      cutShortShare: number;
+      borderlineRpe: number; /** Up to here a planned hard session feels like a jog. */ easyRpe: number;
+      failedRpe: number;
+      reduceFactor: number;
+      /** Least work of a key session; a reduction never goes below it: there it is an easy run or the same again. */
+      minKeyMin: number;
+      maxStepMin: number;
+      maxStepPct: number;
+      easeDays: number;
+      easeVolumeFactor: number;
+      easeKeyFactor: number;
+    };
     /** HEUR-022 (percent) */
-    return: { disruptionDays: number; returnWeekPct: number; noQualityDays: number; minKnownWeeks: number; sparseStartRunsPerWeek: number; sparseStartRunMin: number };
+    return: { disruptionDays: number; /** Days off up to which `returnWeekPct` applies in full; after longer breaks it shrinks in proportion. */ fullShareDays: number; /** HEUR-022: the long run takes `longRunMaxShare` of the week while under `regainShare` of the week before the break, for `regainDays` at most. */ regainShare: number; regainDays: number; /** Days to look back for a break. */ lookbackDays: number; returnWeekPct: number; noQualityDays: number; minKnownWeeks: number; sparseStartRunsPerWeek: number; sparseStartRunMin: number };
     /** SAFE-004 (end → start hours) */
     spacing: { minHoursBetweenHard: number; minHoursAfterHighIntensity: number };
     /** HEUR-015 planning ceiling from completed runs (percent). */
@@ -1161,9 +1298,26 @@ export interface RulesConfig {
     /** HEUR-016: outline backwards from race day. */
     season: {
       /** Volume and long run to aim at, by race distance (first row whose `upToM` covers it). */
-      aims: Array<{ upToM: number; weeklyM: number; longRunM: number }>;
+      /** Useful running minutes a week; the long run is a share of the race time, within limits. */
+      aims: Array<{ upToM: number; weeklyMin: number }>;
+      /** With more volume than the useful one, the aim is this times the starting volume. */
+      overAnchorFactor: number;
+      /** Share of the run-day windows the aim may fill. */
+      windowShare: number;
+      longRun: { raceTimeFactor: number; minMin: number; maxMin: number; maxDistanceShare: number };
+      /** From this distance on: capacity, test, race-specific work and taper (strategy D). */
+      blocksFromM: number;
+      test: { weekStartsDaysBefore: number; retryDays: number; distanceM: number; maxMinutes: number; minGapDays: number };
+      /** Minutes near threshold: share of the weekly running time, within limits. */
+      threshold: { shareOfWeek: number; startMin: number; maxMin: number };
+      /** Part of its dose the key session keeps when the long run needs the room (HEUR-016). */
+      keyFloorShare: { build: number; specific: number };
+      /** Pain in this many days halves the volume steps and makes the first key session a short one (see `painBrake`). */
+      afterPainDays: number;
+      /** Pain at the same site this many days before makes it a recurring one. */
+      painRecurrenceDays: number;
       /** Every this many build weeks, counted back from the taper, one is lighter. */
-      recoveryEvery: number;
+      recoveryEvery: number; /** Share of the starter week from which it counts as done. */ starterReachedShare: number;
       recoveryVolumeFactor: number;
       recoveryLongFactor: number;
       minBuildWeeksForRecovery: number;
@@ -1177,14 +1331,18 @@ export interface RulesConfig {
       peakMaxMin: number;
       /** The dose grows over this many build weeks before the taper. */
       rampWeeks: number;
+      /** A goal up to this much faster than current form is trained as it is; beyond it, current form sets the pace. */
+      reachablePct: number;
+      /** The race pace is proposed this many days before the race. */
+      proposalDays: number;
       recoveryFactor: number;
       paceTolerancePct: number;
-      /** Longest repetition allowed while goal pace is faster than current threshold pace by this ratio. */
-      repLimits: Array<{ minRatioToThreshold: number; maxRepMin: number; maxTotalMin: number }>;
+      /** Longest repetition and total by race pace ÷ threshold pace; straight lines between points. */
+      repLimits: Array<{ ratio: number; maxRepMin: number; maxTotalMin: number }>;
+      /** Ratio assumed while the threshold is not known. */
+      unknownRatio: number;
       /** Minutes at goal pace in the first taper week and in race week. */
       taperMin: { early: number; final: number };
-      /** How much better than shown the runner may be when the threshold comes from training, not a test. */
-      trainingEvidenceMarginPct: number;
       /** HEUR-012: share of the long run at goal pace in the last build weeks. */
       longRunShare: number;
     };
@@ -1198,6 +1356,8 @@ export interface RulesConfig {
       longTaperWeeklyM: number;
       midTaperWeeklyM: number;
       earlyFactor: number;
+      /** Days 14 to 8 before the race hold at most this share of the seven before them. */
+      firstWeekMaxShare: number; /** Most the last two weeks together may hold, against the two before them. */ lastTwoWeeksMaxShare: number;
       finalWeekFactor: number;
       longRunShareOfLongest: number;
     };
@@ -1211,7 +1371,13 @@ export interface RulesConfig {
     };
     /** Target share by time, a configurable hypothesis, not an exact quota. */
     intensityTarget: { low: number; moderate: number; high: number };
-    tests: { intervalDays: number; distanceM: number; recoveryDays: number };
+    tests: {
+      intervalDays: number;
+      distanceM: number;
+      recoveryDays: number;
+      /** SAFE-009: everything a max test needs. */
+      gate: { painFreeDays: number; painFreeRuns: number; runsIn7Days: number; daysBetweenAllOut: number; allOutRpeMin: number; askPainWithinDays: number };
+    };
     runDays: { toleranceRunsIn28dPerDay: number };
     strength: {
       defaultMinutes: number;
