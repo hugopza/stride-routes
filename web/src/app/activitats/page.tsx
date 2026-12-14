@@ -330,8 +330,8 @@ export default function ActivitiesPage() {
       </PageTitle>
       <WithData>{(data) => (
         <div className="space-y-4">
-          <ActivityList data={data} />
           <PainHistory />
+          <ActivityList data={data} />
         </div>
       )}</WithData>
       <BottomSheet open={open} onOpenChange={setOpen}>

@@ -1020,6 +1020,8 @@ export interface PlanVersion {
   /** Events that produced this version from its parent. */
   events: PlanEvent[];
   reason: string;
+  /** Written by the app: the pains its sessions were planned with, by date (1 mild, 2 stronger or unknown). */
+  painBasis?: Record<LocalDate, 1 | 2>;
 }
 
 export interface PlanChange {

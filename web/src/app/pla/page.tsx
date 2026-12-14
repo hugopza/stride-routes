@@ -21,7 +21,8 @@ import {
 } from "@/components/stride/session";
 import { SessionHero } from "@/components/stride/session-hero";
 import { BottomSheet, SheetTitle } from "@/components/stride/bottom-sheet";
-import { AdaptationPreviewSheet, ChangeList, WD_SHORT, usePlanActions } from "@/components/stride/plan-actions";
+import { PlanUpdatedNotice } from "@/components/stride/plan-updated-notice";
+import { AdaptationPreviewSheet, WD_SHORT, usePlanActions } from "@/components/stride/plan-actions";
 import type { StrideData } from "@/components/stride/stride-provider";
 import { rebuildPlan } from "@/lib/engine";
 import { tagsFor } from "@/lib/safety-consent";
@@ -426,13 +427,7 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
             {t.safety.raceSuspended}
           </p>
         )}
-        {data.autoChange && (
-          <div className="space-y-2 rounded-2xl border border-border bg-card p-3.5" data-testid="auto-change">
-            <p className="font-semibold">{t.plan.autoChangeTitle}</p>
-            <p className="text-sm text-muted-foreground">{data.autoChange.reason}</p>
-            <ChangeList changes={data.autoChange.diff.changes.slice(0, 6)} />
-          </div>
-        )}
+        <PlanUpdatedNotice key={data.decisionScope} data={data} />
       </div>
 
       <div className="mb-4 flex flex-wrap items-center gap-2 text-sm">
