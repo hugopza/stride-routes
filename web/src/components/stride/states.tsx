@@ -58,7 +58,7 @@ export function WithData({ children }: { children: (data: NonNullable<ReturnType
         </EmptyState>
       );
     }
-    return <ErrorState message={error} onRetry={() => void reload()} />;
+    return <ErrorState message={error === "session-unavailable" ? t.auth.unavailable : error} onRetry={() => void reload()} />;
   }
   return <>{children(data)}</>;
 }

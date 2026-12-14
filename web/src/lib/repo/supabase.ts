@@ -1,3 +1,6 @@
+import { isAuthRetryableFetchError } from "@supabase/supabase-js";
+import { SessionUnavailableError } from "../supabase/session-error";
+import { storedUserId } from "../supabase/session-cookies";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { AddActivityResult, MergeResult, NewCheckIn, StrideRepository } from "./types";
 import { mergeBundle } from "./merge-bundle";
@@ -133,6 +136,7 @@ function toPrediction(r: Row): PredictionSnapshot {
 
 /** Plan versions whose sessions are read together: about 45 sessions each at most. */
 const VERSIONS_PER_READ = 20;
+const SESSION_WAIT_MS = 4000;
 /** The most rows one answer holds. */
 const ROWS_PER_READ = 1000;
 
@@ -144,10 +148,21 @@ const ROWS_PER_READ = 1000;
 export class SupabaseRepository implements StrideRepository {
   readonly mode = "supabase" as const;
 
-  /** Session established locally (no network). Used only to scope caches. */
+  /**
+   * The signed-in account. An expired session is renewed first; when that cannot be done now, the
+   * session is still there and this throws `SessionUnavailableError`. null = really signed out.
+   */
   async currentUserId(): Promise<string | null> {
-    const { data } = await this.sb.auth.getSession();
-    return data.session?.user.id ?? null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // auth-js insists for up to 30 seconds: the runner sees the saved plan meanwhile.
+    const late = new Promise<null>((r) => (timer = setTimeout(() => r(null), SESSION_WAIT_MS)));
+    const id = await Promise.race([this.sb.auth.getSession().then(({ data }) => data.session?.user.id ?? null), late]);
+    clearTimeout(timer);
+    if (id) return id;
+    // A refused session has been deleted by now; one that is still stored only waits.
+    const stored = await storedUserId(this.sb);
+    if (stored) throw new SessionUnavailableError(stored);
+    return null;
   }
 
   constructor(
@@ -157,6 +172,7 @@ export class SupabaseRepository implements StrideRepository {
 
   private async uid(): Promise<string> {
     const { data, error } = await this.sb.auth.getUser();
+    if (error && (isAuthRetryableFetchError(error) || error.status === 429)) throw new SessionUnavailableError(await storedUserId(this.sb));
     if (error || !data.user) throw new Error("not-authenticated");
     return data.user.id;
   }

@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createServerClient } from "@supabase/ssr";
+import { patientFetch, renewedCookies } from "./session-cookies";
 import { supabaseAnonKey, supabaseUrl } from "../config";
 
 export const NO_STORE = "private, no-store, no-cache, must-revalidate";
@@ -23,9 +24,12 @@ export function writeSessionCookies(res: NextResponse, toSet: CookieToSet[], hea
 export function createSessionClient(request: NextRequest, initial: () => NextResponse) {
   const holder = { response: initial() };
   const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
+    global: { fetch: patientFetch() },
     cookies: {
       getAll: () => request.cookies.getAll(),
-      setAll: (toSet, headers) => {
+      setAll: (all, headers) => {
+        const toSet = renewedCookies(all);
+        if (toSet.length === 0) return;
         toSet.forEach(({ name, value }) => request.cookies.set(name, value));
         holder.response = writeSessionCookies(initial(), toSet, headers ?? {});
       },

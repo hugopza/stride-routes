@@ -130,7 +130,7 @@ export class AccountFavourites implements FavouriteStore {
 
   async save(route: GeneratedRoute, name: string) {
     const { data } = await this.sb.auth.getUser();
-    if (!data.user) throw new Error("not-authenticated");
+    if (!data.user) throw new Error("favourites-unavailable");
     const row = toRow(route, name, new Date().toISOString());
     const { error } = await this.sb.from("kept_routes").upsert({ ...row, user_id: data.user.id }, { onConflict: "user_id,route_key" });
     if (error && isMissingTable(error)) return this.device.save(route, name);

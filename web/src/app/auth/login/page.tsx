@@ -49,8 +49,7 @@ export default function LoginPage() {
 
   const sb = getBrowserSupabase();
 
-  async function magic(e: React.FormEvent) {
-    e.preventDefault();
+  async function magic() {
     if (!sb) return;
     setBusy(true);
     const { error } = await sb.auth.signInWithOtp({
@@ -90,32 +89,37 @@ export default function LoginPage() {
         <CardContent className="space-y-4">
           {callbackError && <p role="alert" className="text-sm text-destructive">{t.auth.callbackError}</p>}
           {pending && <p role="status" className="rounded-lg bg-accent p-3 text-sm text-accent-foreground">{t.auth.confirmPending}</p>}
-          <form onSubmit={magic} className="space-y-3">
+          <form
+            className="space-y-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void withPassword("in");
+            }}
+          >
             <div className="space-y-1.5">
               <Label htmlFor="email">{t.auth.email}</Label>
-              <Input id="email" type="email" autoComplete="email" required className="h-11" value={email} onChange={(e) => setEmail(e.target.value)} />
+              <Input id="email" name="email" type="email" autoComplete="username" required className="h-11" value={email} onChange={(e) => setEmail(e.target.value)} />
             </div>
-            <Button type="submit" size="lg" className="h-12 w-full" disabled={busy || !email}>
-              {t.auth.magicLink}
+            <div className="space-y-1.5">
+              <Label htmlFor="password">{t.auth.password}</Label>
+              <Input id="password" name="password" type="password" autoComplete="current-password" required minLength={8} className="h-11" value={password} onChange={(e) => setPassword(e.target.value)} />
+            </div>
+            <Button type="submit" size="lg" className="h-12 w-full" disabled={busy || !email || password.length < 8}>
+              {t.auth.signIn}
             </Button>
-            {sent && <p role="status" className="text-sm text-muted-foreground">{t.auth.magicSent}</p>}
+            <Button type="button" size="lg" variant="outline" className="h-12 w-full" disabled={busy || !email || password.length < 8} onClick={() => void withPassword("up")}>
+              {t.auth.signUp}
+            </Button>
           </form>
           <div className="flex items-center gap-3 text-xs text-muted-foreground">
             <Separator className="flex-1" /> {t.auth.or} <Separator className="flex-1" />
           </div>
-          <div className="space-y-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="password">{t.auth.password}</Label>
-              <Input id="password" type="password" autoComplete="current-password" minLength={8} className="h-11" value={password} onChange={(e) => setPassword(e.target.value)} />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <Button size="lg" className="h-12" disabled={busy || !email || password.length < 8} onClick={() => void withPassword("in")}>
-                {t.auth.signIn}
-              </Button>
-              <Button size="lg" variant="outline" className="h-12" disabled={busy || !email || password.length < 8} onClick={() => void withPassword("up")}>
-                {t.auth.signUp}
-              </Button>
-            </div>
+          <div className="space-y-2">
+            <Button type="button" variant="outline" size="lg" className="h-11 w-full" disabled={busy || !email} onClick={() => void magic()}>
+              {t.auth.magicLink}
+            </Button>
+            <p className="text-xs text-muted-foreground">{t.auth.magicNote}</p>
+            {sent && <p role="status" className="text-sm text-muted-foreground">{t.auth.magicSent}</p>}
           </div>
         </CardContent>
       </Card>

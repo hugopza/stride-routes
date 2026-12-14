@@ -856,7 +856,8 @@ export const ca = {
     magicSent: "T'hem enviat un enllaç. Revisa el correu.",
     signIn: "Entrar",
     signUp: "Crear compte",
-    or: "o amb contrasenya",
+    or: "o sense contrasenya",
+    magicNote: "L'enllaç es pot obrir al Safari i no a l'app instal·lada. Per entrar a l'app, fes servir la contrasenya.",
     demoMode: "Supabase no està configurat: l'app funciona en mode demo sense compte.",
     goDemo: "Continuar en mode demo",
     error: "No s'ha pogut iniciar sessió.",
@@ -864,6 +865,7 @@ export const ca = {
     logoutError: "No s'ha pogut confirmar el tancament de sessió amb el servidor. La sessió local i la memòria cau s'han esborrat.",
     confirmPending: "Compte creat. Revisa el correu per confirmar-lo abans d'entrar.",
     callbackError: "L'enllaç no és vàlid o ha caducat. Torna-ho a provar.",
+    unavailable: "Ara no hi ha connexió amb el servidor. La teva sessió continua oberta: ho tornarem a provar sols.",
   },
 } as const;
 
