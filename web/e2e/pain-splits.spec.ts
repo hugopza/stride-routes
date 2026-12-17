@@ -76,6 +76,7 @@ test("a past discomfort: its level first, then out of the plan, and back again",
   await expect(box).toContainText("el pla no la té en compte");
   await page.reload();
   await expect(box).toContainText("el pla no la té en compte");
+  await box.getByRole("button", { name: /Molèsties/ }).click();
   await box.getByRole("button", { name: "Torna-la a tenir en compte" }).click();
   await expect(box.getByRole("button", { name: "No la tinguis en compte per al pla" })).toBeVisible();
 });

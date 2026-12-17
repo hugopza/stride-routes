@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { ChevronDown } from "lucide-react";
 import { toast } from "sonner";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -10,10 +11,14 @@ import { hasStopFlag, painGone, painQuestions, painRecords, painSkipped, painWor
 import { browserStore } from "@/lib/repo/storage";
 import { formatShortDate } from "@/lib/time";
 import type { PainDetails } from "@/lib/types";
+import { DEFAULT_RULES } from "@stride/core";
 import { rebuildPlan } from "@/lib/engine";
+import { CORRECTED_PAIN } from "@/lib/plan-pain";
 import { splitByConsent } from "@/lib/safety-consent";
 import { engineFor, useStride, type StrideData } from "./stride-provider";
 
+/** From this level on, a pain is protected. */
+const ACUTE_PAIN = DEFAULT_RULES.load.pain.acutePainNrs;
 const MORE_FLAGS = ["cannotBearWeight", "swelling", "numbness", "worsening"] as const;
 
 /** 0–10 with words for the ranges. */
@@ -221,7 +226,7 @@ function Question({ q, data, onSkip }: { q: PainQuestion; data: StrideData; onSk
           <PainLevel value={null} disabled={busy} onChange={(n) => void run(async () => {
             await complete(n);
             if (step === "gone-level") await repo.addCheckin(painGone(today, q.note));
-          }, t.app.saved)} />
+          }, n === 0 ? t.pain.zero : t.app.saved)} />
           <Button type="button" variant="outline" size="lg" className="h-12 w-full" disabled={busy} onClick={() => (step === "gone-level" ? void gone(false, t.pain.waitUnknown) : setStep("ask"))}>
             {step === "gone-level" ? t.pain.dontKnow : t.app.back}
           </Button>
@@ -276,17 +281,20 @@ export function PainHistory() {
   const { data, repo, reload } = useStride();
   const [asking, setAsking] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [opened, setOpened] = useState(false);
   if (!data) return null;
   const records = painRecords(data.checkins, data.today);
   if (records.length === 0) return null;
   const T = t.pain.history;
+  const pending = records.some((r) => r.state === "level" || r.state === "can");
 
-  async function save(fn: () => Promise<unknown>, message: string) {
+  async function save(fn: () => Promise<unknown>, message: string, duration?: number) {
     setBusy(true);
+    setOpened(true); // what comes of the answer stays in sight
     try {
       await fn();
       await reload();
-      toast.success(message);
+      toast.success(message, { duration });
     } catch {
       toast.error(t.checkin.saveError);
     } finally {
@@ -301,6 +309,31 @@ export function PainHistory() {
       await repo.savePlanVersion(rebuildPlan(state, data.plan, data.history, new Date().toISOString(), aside ? T.reasonAside : T.reasonBack).next);
     }, aside ? T.asideSaved : T.backSaved);
 
+  /** The level that was missing. The plan counted it as strong: made again now if it was not. */
+  function giveLevel(r: PainRecord, severity: number) {
+    const ids = new Set(r.withoutLevel.map((c) => c.id));
+    const withLevel = data!.checkins.map((c) => (ids.has(c.id) ? { ...c, painDetails: { ...(c.painDetails ?? {}), severity } } : c));
+    const now = painRecords(withLevel, data!.today).find((x) => x.location === r.location)?.state;
+    return save(async () => {
+      for (const c of withLevel) if (ids.has(c.id)) await repo.updateCheckin(c.id, { painDetails: c.painDetails });
+      if (!data?.plan || severity >= ACUTE_PAIN) return;
+      const state = engineFor({ ...data, checkins: splitByConsent(withLevel, data.decisions).planCheckins });
+      // A pause that ends with the answer brings the sessions back by itself (`refreshPlan`).
+      if (state.safetyKey === data.plan.safetyKey) await repo.savePlanVersion(rebuildPlan(state, data.plan, data.history, new Date().toISOString(), CORRECTED_PAIN).next);
+    }, T.levelSaved[!now ? "none" : now === "can" ? "mild" : "kept"], 8000);
+  }
+
+  if (!pending && !opened) {
+    return (
+      <section aria-label={T.title} className="surface rounded-2xl" data-testid="pain-history">
+        <button type="button" aria-expanded={false} onClick={() => setOpened(true)} className="flex min-h-11 w-full items-center gap-2 px-3.5 text-left text-sm">
+          <span className="shrink-0 font-semibold">{T.title}</span>
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">{records.map((r) => `${r.note ?? T.unspecified}: ${T.state[r.state]}`).join(" · ")}</span>
+          <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        </button>
+      </section>
+    );
+  }
   return (
     <section aria-label={T.title} className="surface space-y-3 rounded-2xl p-3.5" data-testid="pain-history">
       <div>
@@ -319,9 +352,7 @@ export function PainHistory() {
             {r.state === "level" && (asking === r.location ? (
               <>
                 <p className="text-sm">{t.pain.whatLevel}</p>
-                <PainLevel value={null} disabled={busy} onChange={(severity) => void save(async () => {
-                  for (const c of r.withoutLevel) await repo.updateCheckin(c.id, { painDetails: { ...(c.painDetails ?? {}), severity } });
-                }, t.app.saved)} />
+                <PainLevel value={null} disabled={busy} onChange={(severity) => void giveLevel(r, severity)} />
               </>
             ) : (
               <Button type="button" variant="outline" size="lg" className="h-12 w-full" onClick={() => setAsking(r.location)}>{T.giveLevel}</Button>

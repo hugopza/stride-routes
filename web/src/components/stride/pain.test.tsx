@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Toaster } from "sonner";
 import { StrideProvider, useStride } from "./stride-provider";
 import { PainFollowUpCard, PainHistory } from "./pain";
 import { ProtectionNotice, SafetyProposalCard } from "./safety-banner";
@@ -201,10 +202,16 @@ describe("pain in the effort sheet", () => {
 
 describe("a past discomfort left out of the plan", () => {
   const over = (daysAgo: number, painNote = "genoll", more: Partial<CheckIn> = {}): CheckIn => report(daysAgo, { gone: true, followUp: true }, painNote, { id: `g${daysAgo}`, kind: "pre", pain: false, ...more });
+  /** A season still being built, where a past pain holds the distances back. */
+  const runner = (checkins: CheckIn[]) => {
+    const db = seedDemo(TODAY);
+    return JSON.stringify({ ...db, checkins, race: { ...db.race, startLocal: `${addDays(TODAY, 150)}T09:00` }, planVersions: [] });
+  };
   async function history(checkins: CheckIn[]) {
-    localStorage.setItem(DEMO_KEY, JSON.stringify({ ...seedDemo(TODAY), checkins }));
+    localStorage.setItem(DEMO_KEY, runner(checkins));
     const user = userEvent.setup();
-    render(<StrideProvider><PainHistory /><ProtectionNotice /><Plan /></StrideProvider>);
+    render(<StrideProvider><PainHistory /><ProtectionNotice /><Plan /><Toaster /></StrideProvider>);
+    await waitFor(() => expect(stored().planVersions.length).toBeGreaterThan(0));
     return { user, box: within(await screen.findByTestId("pain-history")) };
   }
   const aside = /No la tinguis en compte/;
@@ -226,6 +233,91 @@ describe("a past discomfort left out of the plan", () => {
     await box.findByText(/el pla no la té en compte/);
     expect(planned()).toEqual(without);
   });
+  const versions = () => stored().planVersions;
+  /** The sessions ahead and the outline up to the race. */
+  const distances = () => {
+    const core = versions().at(-1)!.core!;
+    return JSON.parse(JSON.stringify([core.items.filter((i) => i.date > TODAY).map((i) => [i.date, i.title, i.distanceM, i.run ?? null]), core.summary]));
+  };
+  /** The same runner, who never reported anything. */
+  async function unhurt() {
+    localStorage.setItem(DEMO_KEY, runner([]));
+    const v = render(<StrideProvider><Plan /></StrideProvider>);
+    await waitFor(() => expect(screen.getByTestId("runs")).not.toBeEmptyDOMElement());
+    const d = distances();
+    v.unmount();
+    return d;
+  }
+
+  it("a missing level that was 0: the plan is made again at once, and it says why", async () => {
+    const free = await unhurt();
+    const { user, box } = await history([report(4, null, "genoll"), over(2)]);
+    expect(distances()).not.toEqual(free);
+    const before = versions().length;
+    await user.click(box.getByRole("button", { name: /quin nivell tenia/ }));
+    await user.click(box.getByRole("button", { name: "Dolor 0" }));
+    await waitFor(() => expect(screen.queryByTestId("pain-history")).toBeNull());
+    expect((await screen.findAllByText(t.pain.history.levelSaved.none)).length).toBeGreaterThan(0);
+    expect(distances()).toEqual(free);
+    expect(versions()).toHaveLength(before + 1);
+  });
+
+  it("1 to 3: setting it aside is offered next", async () => {
+    const { user, box } = await history([report(4, null, "genoll"), over(2)]);
+    await user.click(box.getByRole("button", { name: /quin nivell tenia/ }));
+    await user.click(box.getByRole("button", { name: "Dolor 2" }));
+    expect((await screen.findAllByText(t.pain.history.levelSaved.mild)).length).toBeGreaterThan(0);
+    expect(box.getByRole("button", { name: aside })).toBeInTheDocument();
+  });
+
+  it("4 or more is protected at once and cannot be set aside", async () => {
+    const { user, box } = await history([report(4, null, "genoll"), over(2)]);
+    expect(screen.queryByTestId("protection-notice")).toBeNull();
+    await user.click(box.getByRole("button", { name: /quin nivell tenia/ }));
+    await user.click(box.getByRole("button", { name: "Dolor 6" }));
+    await screen.findByTestId("protection-notice");
+    expect((await screen.findAllByText(t.pain.history.levelSaved.kept)).length).toBeGreaterThan(0);
+    expect(versions().at(-1)!.safetyKey).not.toBe("ok");
+    expect(screen.getByTestId("protection-notice")).toBeInTheDocument();
+    expect(box.queryByRole("button", { name: aside })).toBeNull();
+  });
+
+  it("a plan left braked by a level given before corrects itself once, and stays undone if undone", async () => {
+    const free = await unhurt();
+    const { box } = await history([report(4, null, "genoll"), over(2)]);
+    expect(box).toBeTruthy();
+    cleanup();
+    // As the app left it: the level is 0 and the plan does not know.
+    const db = stored();
+    db.checkins[0].painDetails = { severity: 0 };
+    for (const v of db.planVersions) delete (v.core as { painBasis?: unknown }).painBasis;
+    localStorage.setItem(DEMO_KEY, JSON.stringify(db));
+    const open = async () => {
+      const v = render(<StrideProvider><Plan /></StrideProvider>);
+      await waitFor(() => expect(screen.getByTestId("runs")).not.toBeEmptyDOMElement());
+      v.unmount();
+    };
+    const n = db.planVersions.length;
+    await open();
+    expect(distances()).toEqual(free);
+    expect(versions()).toHaveLength(n + 1);
+    await open();
+    await open();
+    expect(versions()).toHaveLength(n + 1);
+    await new DemoRepository(browserStore()).undoPlanVersion(TODAY);
+    const undone = versions().length;
+    await open();
+    expect(versions()).toHaveLength(undone);
+  });
+
+  it("a plan made without any pain is never made again for it", async () => {
+    await unhurt();
+    const n = versions().length;
+    render(<StrideProvider><Plan /></StrideProvider>);
+    await waitFor(() => expect(screen.getByTestId("runs")).not.toBeEmptyDOMElement());
+    expect(versions()).toHaveLength(n);
+  });
+
   it.each([
     ["open", [report(4, { severity: 2 }, "genoll")]],
     ["strong", [report(9, { severity: 6 }, "genoll"), over(5, "genoll", { walkingPainFree: true })]],

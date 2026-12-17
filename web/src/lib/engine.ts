@@ -15,6 +15,7 @@
  *   future after a safety restriction is lifted (see integration notes: core
  *   `replan` keeps the all-rest days of a hold).
  */
+import { CORRECTED_PAIN, carriedBasis, painBasis, planNeedsCorrection } from "./plan-pain";
 import {
   DEFAULT_RULES,
   RULE_IDS,
@@ -367,7 +368,7 @@ export interface PlanUpdate {
 /** Initial plan from current inputs. */
 export function createInitialPlan(state: EngineState, createdAt: string, why = "Pla inicial"): PlanUpdate {
   const input = buildPlanInput(state, { createdAt });
-  const core = generatePlan(input);
+  const core: CorePlanVersion = { ...generatePlan(input), painBasis: painBasis(state.checkIns, state.today) };
   return {
     next: { core, items: toWebItems(core.items), reason: why, source: "auto", safetyKey: state.safetyKey },
     diff: null,
@@ -469,6 +470,12 @@ export function refreshPlan(state: EngineState, active: PlanVersion | null, hist
   if (prev.engineVersion !== CORE_ENGINE_VERSION && !SAME_PLAN_VERSIONS.includes(prev.engineVersion) && !history.some((v) => v.core?.engineVersion === CORE_ENGINE_VERSION)) {
     return rebuildPlan(state, active, history, createdAt, "Pla refet amb les regles noves", events);
   }
+  const pains = painBasis(state.checkIns, today);
+  // With a pause beginning or ending, the steps below come first; this one waits for the next load.
+  if (!safetyChanged && planNeedsCorrection(active, history, state.inputs.checkins, pains, today)) {
+    const fixed = rebuildPlan(state, active, history, createdAt, CORRECTED_PAIN, events);
+    return { ...fixed, next: { ...fixed.next, source: "auto" } };
+  }
   // SAFE-009: a planned test is not left standing until tomorrow once the runner is not ready for it.
   const testOff = prev.items.some(
     (i) => i.sessionType === "test" && i.date >= today && !i.locked && !i.blockedBySafety && !testReadiness(state.load, state.checkIns, i.date, today).ok,
@@ -520,6 +527,8 @@ export function refreshPlan(state: EngineState, active: PlanVersion | null, hist
       if (diffPlans(prev, core, { fromDate: today }).changes.length === 0) return null;
     }
   }
+  const basis = lifted && !before ? pains : carriedBasis((before ?? prev).painBasis, pains);
+  if (basis) core = { ...core, painBasis: basis };
   const items = toWebItems(core.items, active.items);
   const missedIds = new Set(events.flatMap((e) => (e.type === "missed" ? [e.itemId] : [])));
   for (const i of items) if (missedIds.has(i.id)) i.status = "missed";
@@ -550,7 +559,7 @@ export function rebuildPlan(state: EngineState, active: PlanVersion | null, hist
   const gen = generatePlan({ ...input, priorItems: prev.items.filter((i) => i.date < startDate && i.date >= addDays(startDate, -7)) });
   // What was marked as done today stays, even when a pause or the new plan would leave the day empty.
   const future = startDate > today || kept.length === 0 ? gen.items : [...kept, ...gen.items.filter((i) => i.date > today || (i.kind !== "rest" && !kept.some((k) => k.kind === i.kind)))];
-  const core = childVersion(prev, { ...gen, startDate: today }, [...prev.items.filter((i) => i.date < startDate), ...future], events, why, createdAt);
+  const core = childVersion(prev, { ...gen, startDate: today, painBasis: painBasis(state.checkIns, today) }, [...prev.items.filter((i) => i.date < startDate), ...future], events, why, createdAt);
   const items = toWebItems(core.items, active.items);
   const missed = new Set(events.flatMap((e) => (e.type === "missed" ? [e.itemId] : [])));
   for (const i of items) if (missed.has(i.id)) i.status = "missed";

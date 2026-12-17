@@ -67,7 +67,7 @@ export function AppHeader() {
           </span>}
         </div>
       </div>
-      {!online && (
+      {(!online || data?.fromCache) && (
         <div role="status" className="flex items-center justify-center gap-2 bg-amber-100 px-4 py-1.5 text-sm font-medium text-amber-950 dark:bg-amber-950 dark:text-amber-100">
           <CloudOff className="size-4" aria-hidden />
           {t.offline.banner}

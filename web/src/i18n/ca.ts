@@ -263,6 +263,7 @@ export const ca = {
     warningsTitle: "A tenir en compte:",
     noChanges: "Aquest canvi no modifica cap sessió.",
     autoChangeTitle: "El pla s'ha actualitzat",
+    autoChangeClose: "Tancar l'avís del pla actualitzat",
     changeLabels: { added: "Afegida", removed: "Retirada", modified: "Modificada" },
     blocked: "Suspesa per seguretat",
     softenUnavailable: "Aquesta sessió no es pot fer més suau.",
@@ -326,6 +327,7 @@ export const ca = {
     wait: "Me n'alegro! Han de passar 48 hores abans de tornar a córrer: t'ho tornarem a preguntar.",
     waitUnknown: "Me n'alegro! Com que no en sabem el nivell, esperem 48 hores i t'ho tornem a preguntar.",
     comeback: "Me n'alegro! Tornem amb rodatges curts i suaus.",
+    zero: "Anotat. Un 0 no compta com a molèstia.",
     history: {
       title: "Molèsties",
       help: "Si una ja ha passat del tot i va ser lleu, pots dir que el pla no la tingui en compte. L'anotació es queda, i si torna, comptarà.",
@@ -340,6 +342,11 @@ export const ca = {
       aside: "No la tinguis en compte per al pla",
       back: "Torna-la a tenir en compte",
       giveLevel: "Digues quin nivell tenia",
+      levelSaved: {
+        none: "Anotat. Un 0 no compta com a molèstia: el pla ja no la té en compte.",
+        mild: "Anotat com a lleu. Si vols, ara pots dir que el pla no la tingui en compte.",
+        kept: "Anotat. El pla la té en compte, per prudència.",
+      },
       asideSaved: "Fet. El pla ja no la té en compte.",
       backSaved: "Fet. El pla la torna a tenir en compte.",
       reasonAside: "Pla refet sense tenir en compte una molèstia passada",
@@ -1027,10 +1034,12 @@ export const ca = {
       callback: "L'enllaç no és vàlid o ha caducat. Demana'n un de nou.",
       other: "Alguna cosa ha fallat. Torna-ho a provar.",
     },
+    magicNote: "L'enllaç es pot obrir al Safari i no a l'app instal·lada. Per entrar a l'app, fes servir la contrasenya.",
     demoMode: "Supabase no està configurat: l'app funciona en mode demo sense compte.",
     goDemo: "Continuar en mode demo",
     loggedOut: "Sessió tancada i memòria cau privada esborrada.",
     logoutError: "No s'ha pogut confirmar el tancament de sessió amb el servidor. La sessió local i la memòria cau s'han esborrat.",
+    unavailable: "Ara no hi ha connexió amb el servidor. La teva sessió continua oberta: ho tornarem a provar sols.",
   },
 } as const;
 

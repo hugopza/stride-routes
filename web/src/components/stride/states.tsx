@@ -55,7 +55,7 @@ export function WithData({ children }: { children: (data: NonNullable<ReturnType
       // Signed out: the entry itself, so that signing in lands on the page that was asked for.
       return <AuthScreen onSignedIn={reload} />;
     }
-    return <ErrorState message={error} onRetry={() => void reload()} />;
+    return <ErrorState message={error === "session-unavailable" ? t.auth.unavailable : error} onRetry={() => void reload()} />;
   }
   return <>{children(data)}</>;
 }

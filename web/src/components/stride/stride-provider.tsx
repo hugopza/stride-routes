@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { getRepository, type StrideRepository } from "@/lib/repo";
 import { browserStore } from "@/lib/repo/storage";
 import { getBrowserSupabase } from "@/lib/supabase/client";
+import { SessionUnavailableError } from "@/lib/supabase/session-error";
 import { claimCache, isConnectivityError, isOnline, purgeCache, readCached, writeCached } from "@/lib/offline-cache";
 import type {
   Activity,
@@ -267,6 +268,9 @@ export async function load(repo: StrideRepository, scope: string, { historyStale
   };
 }
 
+/** While a load has failed, how often it is tried again with the app open. */
+const RETRY_MS = 15_000;
+
 interface LoadQueue {
   gen: number;
   running: Promise<void>;
@@ -287,6 +291,10 @@ export function StrideProvider({ children, repository, activitySync }: { childre
   const generation = useRef(0);
   const queue = useRef<LoadQueue | null>(null);
   const reloadRef = useRef<() => Promise<void>>(async () => {});
+  /** The last load failed for want of a connection: nothing shown is up to date. */
+  const [waiting, setWaiting] = useState(false);
+  /** Account whose data is on screen. */
+  const shownFor = useRef<string | null>(null);
 
   const loadNow = useCallback(async () => {
     const gen = generation.current;
@@ -324,6 +332,7 @@ export function StrideProvider({ children, repository, activitySync }: { childre
           }
           if (gen !== generation.current) return;
           setData(preview);
+          shownFor.current = userId;
           setStatus("ready");
           setError(null);
           if (await source.run()) {
@@ -337,19 +346,31 @@ export function StrideProvider({ children, repository, activitySync }: { childre
       const d = await load(repo, scope, options);
       if (gen !== generation.current) return; // session changed meanwhile
       setData(d);
+      shownFor.current = userId;
       setStatus("ready");
       setError(null);
+      setWaiting(false);
       if (repo.mode === "supabase" && userId) writeCached(store, "snapshot", userId, JSON.stringify(withoutSynced(d)));
     } catch (e) {
       if (gen !== generation.current) return;
       // Offline fallback: only on connectivity failure, only this user's own cache.
-      if (repo.mode === "supabase" && userId && isConnectivityError(e, isOnline())) {
+      const unavailable = e instanceof SessionUnavailableError;
+      if (unavailable) userId = e.userId;
+      const waits = repo.mode === "supabase" && (unavailable || (userId != null && isConnectivityError(e, isOnline())));
+      setWaiting(waits);
+      if (waits && userId) {
+        // What this account already has on screen is newer than its copy.
+        if (shownFor.current === userId) {
+          setStatus("ready");
+          return;
+        }
         const raw = readCached(store, "snapshot", userId);
         if (raw) {
           try {
             const cached = JSON.parse(raw) as StrideData;
             setData({ ...protectedCopy(cached, currentDate(cached.profile?.timezone)), fromCache: true });
             setStatus("ready");
+            setError(null);
             return;
           } catch {
             /* corrupted cache: fall through */
@@ -357,6 +378,7 @@ export function StrideProvider({ children, repository, activitySync }: { childre
         }
       }
       setData(null);
+      shownFor.current = null;
       setError(e instanceof Error ? e.message : String(e));
       setStatus("error");
     }
@@ -392,6 +414,8 @@ export function StrideProvider({ children, repository, activitySync }: { childre
   const resetSession = useCallback(() => {
     generation.current++;
     queue.current = null;
+    shownFor.current = null;
+    setWaiting(false);
     setData(null);
     setError(null);
     setStatus("loading");
@@ -410,6 +434,8 @@ export function StrideProvider({ children, repository, activitySync }: { childre
     let lastUser: string | null | undefined;
     const { data: sub } = sb.auth.onAuthStateChange((event, session) => {
       const uid = session?.user.id ?? null;
+      // Without a session but not signed out: it could not be renewed yet (`loadNow` decides).
+      if (!uid && event !== "SIGNED_OUT") return;
       if (event === "SIGNED_OUT" || (lastUser !== undefined && uid !== lastUser)) {
         resetSession();
         purgeCache(browserStore());
@@ -419,11 +445,30 @@ export function StrideProvider({ children, repository, activitySync }: { childre
           setStatus("error");
           setError("not-authenticated");
         }
+      } else if (lastUser === undefined && uid !== shownFor.current) {
+        // First session seen, with nothing of this account on screen but perhaps its copy.
+        void reload();
       }
       lastUser = uid;
     });
     return () => sub.subscription.unsubscribe();
   }, [repo, reload, resetSession]);
+
+  // Nothing is lost by a missing connection: try again when it, or the app, is back.
+  useEffect(() => {
+    if (!waiting) return;
+    const retry = () => {
+      if (document.visibilityState === "visible") void reload();
+    };
+    const id = setInterval(retry, RETRY_MS);
+    window.addEventListener("online", retry);
+    document.addEventListener("visibilitychange", retry);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener("online", retry);
+      document.removeEventListener("visibilitychange", retry);
+    };
+  }, [waiting, reload]);
 
   // "Today" follows the clock (profile timezone): midnight rollover and app resume.
   const lastToday = useRef<ISODate | null>(null);

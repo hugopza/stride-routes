@@ -30,6 +30,7 @@ export function PasswordField({ id, label, value, onChange, isNew }: { id: strin
       <div className="relative">
         <Input
           id={id}
+          name={id}
           type={shown ? "text" : "password"}
           autoComplete={isNew ? "new-password" : "current-password"}
           autoCapitalize="none"
@@ -150,7 +151,7 @@ export function AuthScreen({ onSignedIn, linkFailed = false }: { onSignedIn: () 
         <Problem kind={problem} />
         <div className="space-y-1.5">
           <Label htmlFor="email">{t.auth.email}</Label>
-          <Input id="email" type="email" inputMode="email" autoComplete="email" autoCapitalize="none" required className="h-12 rounded-xl" value={email} onChange={(e) => setEmail(e.target.value)} />
+          <Input id="email" name="email" type="email" inputMode="email" autoComplete="username" autoCapitalize="none" required className="h-12 rounded-xl" value={email} onChange={(e) => setEmail(e.target.value)} />
         </div>
         {mode !== "forgot" && <PasswordField key={mode} id="password" label={t.auth.password} value={password} onChange={setPassword} isNew={mode === "up"} />}
         <Button type="submit" size="lg" className="h-12 w-full text-base" disabled={busy}>
@@ -165,6 +166,7 @@ export function AuthScreen({ onSignedIn, linkFailed = false }: { onSignedIn: () 
           <button type="button" className={linkCls} disabled={busy} onClick={() => (/^\S+@\S+\.\S+$/.test(email.trim()) ? void run("link") : setProblem("email"))}>
             {t.auth.magicLink}
           </button>
+          <p className="text-xs text-muted-foreground">{t.auth.magicNote}</p>
         </div>
       ) : (
         <button type="button" className={`mt-4 ${linkCls}`} onClick={() => go("in")}>{t.auth.backToSignIn}</button>
