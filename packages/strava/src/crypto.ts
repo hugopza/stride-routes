@@ -10,6 +10,8 @@ const KEY_ID = /^[A-Za-z0-9_-]{1,32}$/;
 export interface TokenCipherConfig {
   activeKeyId: string;
   keys: Readonly<Record<string, Uint8Array>>;
+  /** Service the secret belongs to: bound to the ciphertext, so one service's secret never opens as another's. */
+  provider?: string;
 }
 
 export type TokenKind = "access" | "refresh";
@@ -28,12 +30,12 @@ function decodeBase64Url(value: string | undefined, byteLength?: number): Buffer
   return bytes;
 }
 
-function associatedData(userId: string, keyId: string, kind: TokenKind): Buffer {
+function associatedData(userId: string, keyId: string, provider: string, kind: TokenKind): Buffer {
   if (kind !== "access" && kind !== "refresh") throw new StravaError("invalid_input");
-  return Buffer.from(JSON.stringify([userId, keyId, "strava", kind]), "utf8");
+  return Buffer.from(JSON.stringify([userId, keyId, provider, kind]), "utf8");
 }
 
-export function createTokenCipher({ activeKeyId, keys }: TokenCipherConfig): TokenCipher {
+export function createTokenCipher({ activeKeyId, keys, provider = "strava" }: TokenCipherConfig): TokenCipher {
   const keyring = new Map<string, Buffer>();
   for (const [id, key] of Object.entries(keys)) {
     if (!KEY_ID.test(id) || !(key instanceof Uint8Array) || key.byteLength !== KEY_BYTES) {
@@ -49,7 +51,7 @@ export function createTokenCipher({ activeKeyId, keys }: TokenCipherConfig): Tok
       if (!nonEmptyString(token) || !nonEmptyString(userId)) throw new StravaError("invalid_input");
       const nonce = randomBytes(NONCE_BYTES);
       const cipher = createCipheriv("aes-256-gcm", activeKey, nonce, { authTagLength: TAG_BYTES });
-      cipher.setAAD(associatedData(userId, activeKeyId, kind));
+      cipher.setAAD(associatedData(userId, activeKeyId, provider, kind));
       const ciphertext = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
       return [activeKeyId, nonce.toString("base64url"), cipher.getAuthTag().toString("base64url"),
         ciphertext.toString("base64url")].join(":");
@@ -62,7 +64,7 @@ export function createTokenCipher({ activeKeyId, keys }: TokenCipherConfig): Tok
       const nonce = decodeBase64Url(encodedNonce, NONCE_BYTES);
       const tag = decodeBase64Url(encodedTag, TAG_BYTES);
       const ciphertext = decodeBase64Url(encodedCiphertext);
-      const aad = associatedData(userId, id, kind);
+      const aad = associatedData(userId, id, provider, kind);
       try {
         const decipher = createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: TAG_BYTES });
         decipher.setAAD(aad);

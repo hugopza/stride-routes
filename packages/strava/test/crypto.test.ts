@@ -52,6 +52,14 @@ describe("token encryption", () => {
       .toThrow(expect.objectContaining({ code: "invalid_ciphertext" }));
   });
 
+  it("a secret of one service does not open as another's", () => {
+    const other = createTokenCipher({ activeKeyId: "v1", keys: { v1 }, provider: "intervals" });
+    const encrypted = other.encryptToken(accessToken, "user-A", "access");
+    expect(other.decryptToken(encrypted, "user-A", "access")).toBe(accessToken);
+    expect(() => makeCipher().decryptToken(encrypted, "user-A", "access"))
+      .toThrow(expect.objectContaining({ code: "invalid_ciphertext" }));
+  });
+
   it("rejects missing and malformed keys", () => {
     expect(() => createTokenCipher({ activeKeyId: "v1", keys: { v2 } }))
       .toThrow(expect.objectContaining({ code: "invalid_key" }));
