@@ -12,14 +12,19 @@ export const OWNER_KEY = `${CACHE_PREFIX}owner`;
 
 export const cacheKey = (kind: "snapshot" | "plan" | "lastSync", userId: string) => `${CACHE_PREFIX}${kind}:${userId}`;
 
+/** Drops the cached data. The owner mark stays: it tells who the rest of the device data belongs to. */
 export function purgeCache(store: KeyValueStore) {
-  for (const k of store.keys()) if (k.startsWith(CACHE_PREFIX)) store.remove(k);
+  for (const k of store.keys()) if (k.startsWith(CACHE_PREFIX) && k !== OWNER_KEY) store.remove(k);
 }
 
-/** Purge every cached entry if the cache belongs to a different user, then claim it. */
+/**
+ * Claim the device data for a user. If it belonged to somebody else, everything Stride keeps here
+ * goes: cached data, the remembered start of their routes, routes kept on the device, answers.
+ */
 export function claimCache(store: KeyValueStore, userId: string) {
   const owner = store.get(OWNER_KEY);
   if (owner !== userId) {
+    if (owner) for (const k of store.keys()) if (k.startsWith(STORAGE_PREFIX)) store.remove(k);
     purgeCache(store);
     store.set(OWNER_KEY, userId);
   }

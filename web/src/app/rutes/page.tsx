@@ -26,7 +26,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { LoadingState, PageTitle } from "@/components/stride/states";
+import { LoadingState, PageTitle, WithData } from "@/components/stride/states";
 import { RouteCard } from "@/components/stride/route-card";
 import { FavouriteRow, Segmented, WatchHelp } from "@/components/stride/route-extras";
 import { formatKm, parseDuration } from "@/lib/format";
@@ -508,7 +508,8 @@ export default function RoutesPage() {
     <>
       <PageTitle>{t.routes.title}</PageTitle>
       <Suspense fallback={<LoadingState />}>
-        <RoutesInner />
+        {/* One instance per account: the start point in memory never outlives its session. */}
+        <WithData>{(data) => <RoutesInner key={data.decisionScope} />}</WithData>
       </Suspense>
     </>
   );

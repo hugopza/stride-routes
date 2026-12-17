@@ -24,6 +24,7 @@ export const ROUTE_ERROR_MESSAGES: Record<string, string> = {
   unauthenticated: "Cal iniciar sessió per generar rutes.",
   rate_limited: "Massa peticions seguides. Espera un moment i torna-ho a provar.",
   daily_budget: "S'ha arribat al límit diari de generació de rutes. Torna-ho a provar demà.",
+  daily_person: "Ja has fet totes les cerques de rutes d'avui. Demà en podràs fer més.",
   routing_not_configured:
     "El generador de rutes no està configurat en aquest servidor (falta la clau d'openrouteservice).",
   invalid_request: "Revisa els paràmetres de la ruta.",
@@ -78,6 +79,8 @@ export interface RoutesHandlerDeps {
   limiter: RouteRateLimiter;
   /** Authenticated user id (Supabase mode). */
   getUserId: () => Promise<string | null>;
+  /** Shared count per person and day (database). null = not available: only the in-memory limits apply. */
+  takeQuota?: () => Promise<"ok" | "person" | "everyone" | null>;
   /** Test seams. */
   generate?: (request: unknown, deps: GenerateDeps) => Promise<GenerateRoutesResult>;
   provider?: RouteProvider;
@@ -149,8 +152,10 @@ export async function handleRoutesRequest(req: Request, deps: RoutesHandlerDeps)
     const apiKey = deps.env.ORS_API_KEY?.trim();
     if (!apiKey && !deps.provider) return fail("routing_not_configured", 503, { retryable: false });
 
-    const budget = deps.limiter.consumeDaily();
+    const budget = deps.limiter.consumeDaily(key);
     if (!budget.ok) return fail(budget.reason, 429, { retryable: true, retryAfterS: budget.retryAfterS }, { "Retry-After": String(budget.retryAfterS) });
+    const quota = (await deps.takeQuota?.()) ?? null;
+    if (quota === "person" || quota === "everyone") return fail(quota === "person" ? "daily_person" : "daily_budget", 429, { retryable: true, retryAfterS: 3600 }, { "Retry-After": "3600" });
 
     const result = await generate(body, {
       ...(deps.provider ? { provider: deps.provider } : { apiKey, fetch: deps.fetch ?? fetch }),

@@ -5,6 +5,7 @@ import {
   coverageRows,
   createInitialPlan,
   gpsAdjustedPace,
+  moveTargets,
   previewAdaptation,
   refreshPlan,
   restrictionLifted,
@@ -289,6 +290,120 @@ describe("plan refresh and user adaptations (core replan + validatePlan)", () =>
     const blocked = results.filter((r) => r && r.issues.length > 0);
     expect(blocked.length).toBeGreaterThan(0);
     expect(blocked.some((r) => r!.issues.some((v) => v.ruleId.startsWith("SAFE")))).toBe(true);
+  });
+
+  describe("moving a session: the runner's choice of day wins, safety still decides", () => {
+    // Synthetic demo week (user A): Wed 13 easy run, Thu 14 tempo, Fri 15 gym (Fri: 45 min, gym),
+    // Sat 16 unavailable, Sun 17 long run, Mon 18 unavailable.
+    const on = <T extends { date: string; kind: string }>(core: { items: T[] }, date: string, kind: string) => core.items.find((i) => i.date === date && i.kind === kind);
+    const easy = () => v1.core!.items.find((i) => i.date === TODAY && i.kind === "run")!;
+    const gymDay = () => v1.core!.items.find((i) => i.kind === "strength" && i.date > TODAY)!;
+
+    it("a run moved onto a gym day keeps the gym there: both that day, no overlap, nothing swapped", () => {
+      const run = easy();
+      const gym = gymDay();
+      const p = previewAdaptation(state, v1, [v1], { type: "move", itemId: run.id, toDate: gym.date }, NOW)!;
+      expect(p.issues).toEqual([]);
+      const moved = on(p.next.core, gym.date, "run")!;
+      const keptGym = on(p.next.core, gym.date, "strength")!;
+      expect(moved).toMatchObject({ sessionType: run.sessionType, distanceM: run.distanceM });
+      expect(keptGym).toEqual(gym); // the gym session is untouched
+      expect(moved.window!.endMin <= keptGym.window!.startMin || keptGym.window!.endMin <= moved.window!.startMin).toBe(true);
+      // the old day is free, and no gym went there
+      expect(p.next.core.items.filter((i) => i.date === TODAY).map((i) => i.kind)).toEqual(["rest"]);
+    });
+
+    it("a gym session moved onto a run day keeps the run", () => {
+      const gym = gymDay();
+      const run = v1.core!.items.find((i) => i.kind === "run" && !i.isHard && i.date > gym.date)!;
+      const p = previewAdaptation(state, v1, [v1], { type: "move", itemId: gym.id, toDate: run.date }, NOW)!;
+      expect(p.issues).toEqual([]);
+      expect(on(p.next.core, run.date, "run")).toEqual(run);
+      expect(on(p.next.core, run.date, "strength")).toBeDefined();
+    });
+
+    it("a day outside the usual availability is offered and the move works, with a neutral note", () => {
+      const run = easy();
+      const sat = "2027-01-16"; // not available in the demo week
+      const t = moveTargets(state, v1, [v1], run.id).find((x) => x.date === sat);
+      expect(t).toEqual({ date: sat, outsideAvailability: true });
+      const p = previewAdaptation(state, v1, [v1], { type: "move", itemId: run.id, toDate: sat }, NOW)!;
+      expect(p.issues).toEqual([]);
+      expect(p.extendedDays).toEqual([sat]);
+      expect(on(p.next.core, sat, "run")).toBeDefined();
+      // the choice is kept as that day's availability, so the next replans keep the session
+      expect(p.next.core.events).toContainEqual(expect.objectContaining({ type: "availability_change", date: sat }));
+    });
+
+    it("every day to the end of the plan is offered, except the race day", () => {
+      const race = { ...inputs().race!, startLocal: `${addDays(TODAY, 9)}T09:00` };
+      const s = computeEngineState(inputs({ race }));
+      const v = asVersion(createInitialPlan(s, NOW).next);
+      const run = v.core!.items.find((i) => i.date >= TODAY && i.kind === "run")!;
+      const days = moveTargets(s, v, [v], run.id).map((x) => x.date);
+      expect(days).not.toContain(addDays(TODAY, 9));
+      expect(days).not.toContain(run.date);
+      const all = [...new Set(v.core!.items.filter((i) => i.date >= TODAY).map((i) => i.date))];
+      expect(days).toEqual(all.filter((d) => d !== run.date && d !== addDays(TODAY, 9)));
+      expect(previewAdaptation(s, v, [v], { type: "move", itemId: run.id, toDate: addDays(TODAY, 9) }, NOW)).toBeNull();
+    });
+
+    it("days stopped for safety are not offered, and a move there is still blocked", () => {
+      const hot = computeEngineState(inputs({ checkins: [ci(TODAY, { heat: true })] }));
+      const tomorrow = v1.core!.items.find((i) => i.kind === "run" && i.date > TODAY)!;
+      expect(moveTargets(hot, v1, [v1], tomorrow.id).map((x) => x.date)).not.toContain(TODAY);
+      // today's sessions are suspended for safety: nothing can be moved onto it
+      expect(previewAdaptation(hot, v1, [v1], { type: "move", itemId: tomorrow.id, toDate: TODAY }, NOW)).toBeNull();
+      // during a hold nothing can be moved
+      const ill = computeEngineState(inputs({ checkins: [ci(TODAY, { illness: ["fever"] })] }));
+      expect(moveTargets(ill, v1, [v1], easy().id)).toEqual([]);
+    });
+
+    it("two runs on one day are not kept: the two runs swap days, as before", () => {
+      const run = easy();
+      const other = v1.core!.items.find((i) => i.kind === "run" && !i.isHard && i.date > addDays(TODAY, 3))!;
+      const p = previewAdaptation(state, v1, [v1], { type: "move", itemId: run.id, toDate: other.date }, NOW)!;
+      expect(p.next.core.items.filter((i) => i.date === other.date && i.kind === "run")).toHaveLength(1);
+      expect(on(p.next.core, TODAY, "run")).toMatchObject({ distanceM: other.distanceM });
+    });
+
+    it("yesterday's missed run can be moved to a later day of its week; the past is kept and nothing is compensated", () => {
+      const d2 = addDays(TODAY, 1); // Thursday: Wednesday's easy run was not done
+      const s2 = computeEngineState(inputs({ today: d2, nowIso: `${d2}T08:00:00.000Z` }));
+      const up = refreshPlan(s2, v1, [v1], `${d2}T08:00:00.000Z`)!;
+      const v2 = asVersion(up.next, 2, v1.id);
+      const missed = v2.items.find((i) => i.date === TODAY && i.kind === "run")!;
+      expect(missed.status).toBe("missed");
+      const targets = moveTargets(s2, v2, [v1, v2], missed.id).map((x) => x.date);
+      expect(targets).not.toContain(d2); // Thursday already has a run: nothing can be swapped into the past
+      expect(targets.every((d) => d > TODAY && d <= "2027-01-17")).toBe(true); // same week only
+      const gym = on(v2.core!, "2027-01-15", "strength")!;
+      expect(targets).toContain(gym.date);
+      const p = previewAdaptation(s2, v2, [v1, v2], { type: "move", itemId: missed.id, toDate: gym.date }, `${d2}T08:05:00.000Z`)!;
+      expect(p.issues).toEqual([]);
+      expect(p.blockedBySafety).toEqual([]);
+      // the past is not rewritten; the original is marked as rescheduled
+      expect(p.next.core.items.find((i) => i.id === missed.id)).toEqual(v2.core!.items.find((i) => i.id === missed.id));
+      expect(p.next.items.find((i) => i.id === missed.id)!.status).toBe("rescheduled");
+      const moved = on(p.next.core, gym.date, "run")!;
+      expect(moved).toMatchObject({ distanceM: v1.core!.items.find((i) => i.id === missed.id)!.distanceM });
+      expect(on(p.next.core, gym.date, "strength")).toEqual(gym);
+      // the week holds what it was planned with, no more
+      const week = (items: { date: string; kind: string; distanceM: number | null }[]) => items.filter((i) => i.kind === "run" && i.date >= "2027-01-11" && i.date <= "2027-01-17" && i.date !== TODAY).reduce((a, i) => a + (i.distanceM ?? 0), 0);
+      expect(week(p.next.core.items)).toBe(week(v2.core!.items) + (moved.distanceM ?? 0));
+      // once moved, it cannot be moved again nor counted as missed
+      const v3 = asVersion(p.next, 3, v2.id);
+      expect(moveTargets(s2, v3, [v1, v2, v3], missed.id)).toEqual([]);
+      expect(previewAdaptation(s2, v3, [v1, v2, v3], { type: "move", itemId: missed.id, toDate: "2027-01-16" }, `${d2}T08:06:00.000Z`)).toBeNull();
+    });
+
+    it("a missed run is not moved into the next week (that would add volume on top)", () => {
+      const d2 = addDays(TODAY, 1);
+      const s2 = computeEngineState(inputs({ today: d2, nowIso: `${d2}T08:00:00.000Z` }));
+      const v2 = asVersion(refreshPlan(s2, v1, [v1], `${d2}T08:00:00.000Z`)!.next, 2, v1.id);
+      const missed = v2.items.find((i) => i.date === TODAY && i.kind === "run")!;
+      expect(previewAdaptation(s2, v2, [v1, v2], { type: "move", itemId: missed.id, toDate: "2027-01-18" }, `${d2}T08:05:00.000Z`)).toBeNull();
+    });
   });
 
   it("no adaptation is offered for rest or past days", () => {

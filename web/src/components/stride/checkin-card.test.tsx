@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { isKeyRun } from "@stride/core";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrideProvider } from "./stride-provider";
@@ -156,6 +157,31 @@ describe("PostWorkoutCard", () => {
     await user.click(await screen.findByRole("button", { name: "Era un entreno dur" }));
     await waitFor(() => expect(screen.queryByText("Era un test o una cursa?")).toBeNull());
     expect(stored().activities.filter((a) => a.startLocal.startsWith(`${today}T23:5`)).every((a) => a.effort == null)).toBe(true);
+  });
+
+  it("after a key session it asks for the effort of the blocks, apart from the whole run, and it can be skipped", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const repo = new DemoRepository(browserStore());
+      const first = render(<StrideProvider repository={repo}><PostWorkoutCard /></StrideProvider>);
+      await waitFor(() => expect(stored()?.planVersions.at(-1)?.core).toBeTruthy());
+      const today = dateInTz(new Date());
+      const key = stored().planVersions.at(-1)!.core!.items.find((i) => i.date > today && isKeyRun(i) && i.sessionType !== "test")!;
+      first.unmount();
+      vi.setSystemTime(new Date(`${key.date}T20:00:00Z`));
+      const user = userEvent.setup();
+      await repo.addActivity({ startLocal: `${key.date}T18:00`, distanceM: key.distanceM!, movingTimeSec: key.durationMin * 60, avgHr: null, rpeMin: null, rpeMax: null, notes: null }, { allowDuplicate: true });
+      render(<StrideProvider repository={repo}><PostWorkoutCard /></StrideProvider>);
+      await user.click(await screen.findByRole("button", { name: "Entrenant: Bé" }));
+      await user.click(await screen.findByRole("button", { name: "RPE 4" }));
+      await screen.findByTestId("block-effort");
+      expect(stored().checkins.at(-1)).toMatchObject({ rpe: 4, pain: false });
+      await user.click(screen.getByRole("button", { name: "RPE 7" }));
+      await waitFor(() => expect(stored().checkins.at(-1)).toMatchObject({ rpe: 4, pain: false, painDetails: { blockEffort: 7 } }));
+      await waitFor(() => expect(screen.queryByTestId("block-effort")).toBeNull());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the reasons reachable after a low feeling when the effort is already known", async () => {

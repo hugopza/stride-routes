@@ -243,6 +243,9 @@ export class SupabaseRepository implements StrideRepository {
       gym: Boolean(r.gym),
     }));
   }
+  async availabilityAnswered(): Promise<boolean> {
+    return (this.check(await this.sb.from("availability").select("weekday").limit(1)) as Row[]).length > 0;
+  }
   async saveAvailability(a: Availability) {
     const user_id = await this.uid();
     this.check(
@@ -276,9 +279,9 @@ export class SupabaseRepository implements StrideRepository {
     );
   }
 
-  async listActivities(): Promise<Activity[]> {
+  async listActivities(limit = 500): Promise<Activity[]> {
     const rows = this.check(
-      await this.sb.from("activities").select("*").order("start_local", { ascending: false }).limit(500),
+      await this.sb.from("activities").select("*").order("start_local", { ascending: false }).limit(limit),
     ) as Row[];
     await this.markSynced();
     // Synced rows past their retention deadline are not shown; the sync renews or deletes them.
@@ -580,15 +583,16 @@ export class SupabaseRepository implements StrideRepository {
     // Strava API rows are excluded until their export is verified against the API
     // terms. While a Strava account is connected, plans and predictions may derive
     // from them: excluded too (the plan is rebuilt on import).
-    const [profile, race, availability, preferences, activities, checkins, planVersions, predictions] = await Promise.all([
+    const [profile, race, availability, preferences, activities, checkins, planVersions, predictions, kept] = await Promise.all([
       this.getProfile(),
       this.getRace(),
       this.getAvailability(),
       this.getPreferences(),
-      this.listActivities(),
+      this.listActivities(1000),
       this.listCheckins(),
       this.listPlanVersions(),
       this.listPredictions(),
+      this.sb.from("kept_routes").select("name,profile,purpose,distance_m,ascent_m,geometry,created_at").limit(1000),
     ]);
     const { data: connection, error } = await this.sb.from("source_connections").select("id").eq("provider", "strava").limit(1);
     const derived = SYNCED_IN_ENGINE && (!!error || !!connection?.length || activities.some((a) => a.provenance === "strava"));
@@ -605,6 +609,7 @@ export class SupabaseRepository implements StrideRepository {
       checkins,
       planVersions: derived ? [] : planVersions,
       predictions: derived ? [] : predictions,
+      keptRoutes: (kept.data as Row[] | null) ?? [],
     };
   }
 

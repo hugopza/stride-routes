@@ -47,9 +47,10 @@ the browser; the publishable/anon key is safe because RLS protects all rows.
 | `ORS_API_KEY` (server-only) | openrouteservice key for `POST /api/routes`. Missing → 503 outside demo mode |
 | `ORS_BASE_URL` (optional) | Override ORS host |
 | `ROUTES_RATE_LIMIT_PER_MIN` / `ROUTES_DAILY_BUDGET` | In-memory guards (defaults 5/min per user, 150 generations/day per instance) |
-
+| `ROUTES_DAILY_PER_PERSON` | In-memory share per person (default 30). Migration 0011 also counts it in the database |
 | `INTERVALS_API_KEY` (server-only) | Personal Intervals.icu API key (Settings → Developer Settings) |
 | `INTERVALS_STRIDE_USER_ID` (server-only) | The only Stride user id allowed to use that key. Missing or malformed → sync is off for everyone |
+| `INTERVALS_PERSONAL_KEYS=1` + `TOKEN_ENCRYPTION_KEY` (server-only) | Everybody else connects with their own key, stored encrypted. Off by default; read `docs/open-to-testers.md` first |
 
 Never put the Intervals.icu key, the service-role key, Strava secrets or encryption keys in `NEXT_PUBLIC_*`.
 
@@ -65,7 +66,8 @@ activity_matches, fitness_snapshots, prediction_snapshots (immutable via trigger
 change_log, routes, route_favorites, sync_jobs; `0005_intervals_sync.sql`
 (`intervals` provenance, activity_sync_state; independent of 0004);
 `0006_stopped_early.sql` (`activities.stopped_early`; without it
-the "stopped early" option stays hidden).
+the "stopped early" option stays hidden); `0011_open_to_testers.sql` (personal
+connections, daily share of route searches, `delete_my_account()`).
 
 Every private table has `user_id → auth.users on delete cascade`, timestamps,
 RLS with select/insert/update/delete policies `auth.uid() = user_id`, and
@@ -87,7 +89,10 @@ Apply to a hosted project: `npx supabase link --project-ref <ref>` then
 password) and add `https://<your-domain>/auth/callback` to the redirect URLs.
 
 Auth pages: `/auth/login` (magic link + email/password), `/auth/callback`.
-`src/proxy.ts` refreshes the session cookie (no-op in demo mode).
+`/auth/nova-contrasenya` sets a new password. `src/proxy.ts` refreshes the session
+cookie (no-op in demo mode). A new account meets a four-step setup on `/` and gets no
+plan until it is finished (`src/components/stride/first-setup.tsx`).
+Inviting people, e-mail limits and open legal points: `docs/open-to-testers.md`.
 
 ## PWA / offline
 
@@ -190,15 +195,15 @@ Good to know:
 
 - Plans, adaptations ("no puc", "més suau", "moure"), missed/extra events, safety holds,
   predictions (immutable snapshots), load and data coverage come from `@stride/core`
-  0.5.0. Every preview is checked by core `validatePlan`. Core gaps and web workarounds:
+  0.6.0. Every preview is checked by core `validatePlan`. Core gaps and web workarounds:
   `docs/reviews/integration-notes.md`.
 - Route favourites are kept on the device until migration `0010_kept_routes.sql` is applied.
 - There is no data on traffic lights, crossings or the climb of the race, and the app says so.
 - Strava is an optional second source, off by default: see [Strava](#strava-optional). Tested with
   synthetic data only, never against Strava.
 - Automatic activities come from Intervals.icu (Apple Watch → Intervals Companion → Intervals.icu):
-  `src/lib/intervals` + `/api/intervals/{status,sync}`. Single user: one server-side key bound to one
-  Stride account; opening the app to more people would require their OAuth flow. Each sync re-reads the
+  `src/lib/intervals` + `/api/intervals/{status,sync}`. The server key is bound to one
+  Stride account; other people write their runs by hand unless personal keys are turned on (`docs/open-to-testers.md`). Each sync re-reads the
   last year. Activities no longer returned are deleted, except when the answer is an error,
   malformed or empty. Strava-sourced records are skipped and counted. Needs migration
   `0005_intervals_sync.sql`.

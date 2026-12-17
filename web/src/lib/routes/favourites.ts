@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { GeneratedRoute, GeoPoint, RoutePurpose, RouteProfile } from "@stride/routing";
 import { STORAGE_PREFIX, type KeyValueStore } from "@/lib/repo/storage";
+import { isMissingTable } from "@/lib/supabase/errors";
 
 /** A route kept to run it again. `key` is the engine's fingerprint: the same route is kept once. */
 export interface FavouriteRoute {
@@ -104,9 +105,6 @@ export class DeviceFavourites implements FavouriteStore {
     this.store.set(DEVICE_KEY, JSON.stringify(this.rows().filter((r) => r.route_key !== key)));
   }
 }
-
-/** PostgREST / Postgres codes for "that table does not exist (yet)". */
-const isMissingTable = (e: { code?: string } | null) => e?.code === "PGRST205" || e?.code === "42P01";
 
 /**
  * Favourites in the account (table `kept_routes`, migration 0010, RLS). Until the migration is

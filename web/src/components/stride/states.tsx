@@ -1,9 +1,9 @@
 "use client";
 import type { ReactNode } from "react";
-import Link from "next/link";
 import { AlertTriangle, Inbox, Loader2 } from "lucide-react";
 import { t } from "@/i18n";
 import { Button } from "@/components/ui/button";
+import { AuthScreen } from "./auth-screen";
 import { useStride } from "./stride-provider";
 
 export function LoadingState({ label = t.app.loading }: { label?: string }) {
@@ -52,11 +52,8 @@ export function WithData({ children }: { children: (data: NonNullable<ReturnType
   if (status === "loading" || (!data && status !== "error")) return <LoadingState />;
   if (status === "error" || !data) {
     if (repo.mode === "supabase" && error === "not-authenticated") {
-      return (
-        <EmptyState action={<Button size="lg" nativeButton={false} render={<Link href="/auth/login" />}>{t.more.login}</Button>}>
-          {t.auth.title}
-        </EmptyState>
-      );
+      // Signed out: the entry itself, so that signing in lands on the page that was asked for.
+      return <AuthScreen onSignedIn={reload} />;
     }
     return <ErrorState message={error} onRetry={() => void reload()} />;
   }

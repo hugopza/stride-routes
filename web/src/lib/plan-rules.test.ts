@@ -42,6 +42,19 @@ describe("plans made with older rules", () => {
       expect(refreshPlan(state, saved(up.next, 2), [before, saved(up.next, 2)], NOW)).toBeNull();
     }
   });
+  it("a 0.5.0 plan is rebuilt once: what was done and its marks stay as they were", () => {
+    const v = { ...old, core: { ...old.core, engineVersion: "0.5.0", rulesVersion: "0.5.0" } };
+    const day = addDays(TODAY, 2);
+    const done = { ...v, items: v.items.map((i) => (i.date < day && i.type !== "rest" ? { ...i, status: "done" as const } : i)) };
+    const up = refreshPlan(computeEngineState(inputs({ today: day, nowIso: `${day}T10:00:00.000Z` })), done, [done], `${day}T10:00:00.000Z`)!;
+    expect(up.next.core.engineVersion).toBe(CORE_VERSION);
+    expect(up.next.core.parentId).toBe(v.core.id);
+    expect(up.next.reason).toBe("Pla refet amb les regles noves");
+    expect(up.next.core.items.filter((i) => i.date < day)).toEqual(v.core.items.filter((i) => i.date < day));
+    expect(up.next.items.filter((i) => i.date < day).map((i) => [i.id, i.status])).toEqual(done.items.filter((i) => i.date < day).map((i) => [i.id, i.status]));
+    expect(up.next.items.some((i) => i.status === "done")).toBe(true);
+    expect(up.validation.errors).toEqual([]);
+  });
   it("are rebuilt once, keep the past and can be undone for good", () => {
     const up = refreshPlan(state, old, [old], NOW)!;
     expect(up.next.core.engineVersion).toBe(CORE_VERSION);

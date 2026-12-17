@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { claimCache, isConnectivityError, readCached, writeCached, OWNER_KEY } from "./offline-cache";
+import { claimCache, isConnectivityError, purgeCache, readCached, writeCached, OWNER_KEY } from "./offline-cache";
 import { memoryStore } from "./repo/storage";
 
 const A = "aaaaaaaa-0000-4000-8000-00000000000a";
@@ -24,6 +24,20 @@ describe("per-user offline cache", () => {
     expect(s.get("other-app")).toBe("keep");
     // even if A comes back, the old data is gone
     expect(readCached(s, "snapshot", A)).toBeNull();
+  });
+
+  it("the rest of what A left on the device goes when B comes in, also after A's session ended by itself", () => {
+    const s = memoryStore({ "other-app": "keep" });
+    claimCache(s, A);
+    s.set("stride:route-start", '{"lat":41,"lng":2}');
+    s.set("stride:route-favourites", "[]");
+    s.set(`stride:decisions:${A}`, "[]");
+    purgeCache(s);
+    claimCache(s, A); // A again: nothing is lost
+    expect(s.get("stride:route-start")).not.toBeNull();
+    purgeCache(s);
+    claimCache(s, B);
+    expect(s.keys().sort()).toEqual(["other-app", OWNER_KEY].sort());
   });
 
   it("falls back only on connectivity failures", () => {

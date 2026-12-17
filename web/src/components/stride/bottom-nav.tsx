@@ -4,6 +4,7 @@ import { usePathname } from "next/navigation";
 import { CalendarDays, ChartLine, Footprints, House, LayoutGrid } from "lucide-react";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { useStride } from "./stride-provider";
 
 const ITEMS = [
   { href: "/", label: t.nav.today, icon: House },
@@ -17,8 +18,10 @@ const MORE_ROUTES = ["/mes", "/cursa", "/rutes", "/configuracio", "/instal-lar",
 
 export function BottomNav() {
   const pathname = usePathname();
+  const { error, repo } = useStride();
   const isActive = (href: string) =>
     href === "/" ? pathname === "/" : href === "/mes" ? MORE_ROUTES.some((r) => pathname.startsWith(r)) : pathname.startsWith(href);
+  if (pathname.startsWith("/auth") || (repo.mode === "supabase" && error === "not-authenticated")) return null;
   return (
     <nav aria-label="Navegació principal" className="pb-safe pointer-events-none fixed inset-x-0 bottom-0 z-40 px-3">
       <ul className="pointer-events-auto mx-auto grid max-w-md grid-cols-5 rounded-[1.4rem] border border-border bg-card/90 p-1 shadow-[0_12px_40px_-12px_rgb(0_0_0/0.45)] backdrop-blur-xl supports-backdrop-filter:bg-card/75">

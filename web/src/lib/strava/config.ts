@@ -14,7 +14,7 @@ export interface StravaSetup {
 }
 
 /** 32 bytes, as base64 or 64 hex characters. */
-function parseKey(v: string | undefined): Uint8Array | null {
+export function parseKey(v: string | undefined): Uint8Array | null {
   const s = v?.trim();
   if (!s) return null;
   const bytes = /^[0-9a-f]{64}$/i.test(s) ? Buffer.from(s, "hex") : Buffer.from(s, "base64");

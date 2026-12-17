@@ -60,11 +60,11 @@ export function AppHeader() {
               {data.synthetic ? t.app.demoBadge : t.app.localBadge}
             </span>
           )}
-          <span className="flex items-center gap-1" title={t.offline.lastSync} data-testid="last-sync">
+          {data && <span className="flex items-center gap-1" title={t.offline.lastSync} data-testid="last-sync">
             <RefreshCw className="size-3" aria-hidden />
             <span className="sr-only">{t.offline.lastSync}: </span>
-            <span className="tabular">{formatSync(data?.lastSync ?? null).split(", ").at(-1)}</span>
-          </span>
+            <span className="tabular">{formatSync(data.lastSync).split(", ").at(-1)}</span>
+          </span>}
         </div>
       </div>
       {!online && (

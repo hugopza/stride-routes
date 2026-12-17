@@ -4,7 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { getRepository, type StrideRepository } from "@/lib/repo";
 import { browserStore } from "@/lib/repo/storage";
 import { getBrowserSupabase } from "@/lib/supabase/client";
-import { isConnectivityError, isOnline, purgeCache, readCached, writeCached } from "@/lib/offline-cache";
+import { claimCache, isConnectivityError, isOnline, purgeCache, readCached, writeCached } from "@/lib/offline-cache";
 import type {
   Activity,
   Availability,
@@ -62,6 +62,8 @@ export interface StrideData {
   lastSync: string | null;
   /** The fictional demo runner (false = the user's own data). */
   synthetic: boolean;
+  /** The account has no plan yet: the first-time setup asks before one is made. */
+  setup?: { daysAnswered: boolean } | null;
   /** True when shown from the per-user offline cache. */
   fromCache?: boolean;
 }
@@ -92,7 +94,7 @@ function currentDate(tz: string | undefined): ISODate {
 }
 
 /** Inputs needed to (re)compute engine state for the current data. */
-export function engineFor(d: Pick<StrideData, "today" | "profile" | "race" | "availability" | "preferences" | "activities" | "checkins">): EngineState {
+export function engineFor(d: Pick<StrideData, "today" | "profile" | "race" | "availability" | "preferences" | "activities" | "checkins"> & { plan?: PlanVersion | null }): EngineState {
   return computeEngineState({
     today: d.today,
     nowIso: new Date().toISOString(),
@@ -102,6 +104,7 @@ export function engineFor(d: Pick<StrideData, "today" | "profile" | "race" | "av
     preferences: d.preferences,
     activities: engineActivities(d.activities),
     checkins: d.checkins,
+    plan: d.plan?.core ?? null,
   });
 }
 
@@ -164,7 +167,7 @@ interface LoadOptions {
 
 /** Everything a screen needs, with the plan brought up to date. Exported for the season test, which lives day by day through it. */
 export async function load(repo: StrideRepository, scope: string, { historyStale = false, firstImport = false }: LoadOptions = {}): Promise<StrideData> {
-  const [profile, race, availability, preferences, activities, checkins, predictions] = await Promise.all([
+  const [profile, race, availability, preferences, activities, checkins, predictions, active] = await Promise.all([
     repo.getProfile(),
     repo.getRace(),
     repo.getAvailability(),
@@ -172,10 +175,11 @@ export async function load(repo: StrideRepository, scope: string, { historyStale
     repo.listActivities(),
     repo.listCheckins(),
     repo.listPredictions(),
+    repo.getActivePlan(),
   ]);
   const today = currentDate(profile?.timezone);
   const nowIso = new Date().toISOString();
-  const base = { today, profile, race, availability, preferences, activities };
+  const base = { today, profile, race, availability, preferences, activities, plan: active };
   const full = engineFor({ ...base, checkins });
   const decisions = readDecisions(browserStore(), scope);
   const redFlag = full.recovery.hold.active && full.recovery.hold.kind === "red_flag";
@@ -196,13 +200,15 @@ export async function load(repo: StrideRepository, scope: string, { historyStale
     }
   }
 
-  let plan = await repo.getActivePlan();
+  let plan = active;
   let history = await repo.listPlanVersions();
+  // A new account: nothing is planned on answers nobody has given.
+  const setup = repo.mode === "supabase" && !plan && history.length === 0 ? { daysAnswered: (await repo.availabilityAnswered?.()) ?? false } : null;
   // Rolling window, agreed safety changes, missed / extra sessions.
   const frozen = historyStale && plan != null && plan.safetyKey === engine.safetyKey;
   const importHistory = firstImport && SYNCED_IN_ENGINE && plan?.core != null && activities.some(isSynced);
   const known = planWithSyncedDone(plan, activities, today);
-  const update = frozen
+  const update = frozen || setup
     ? null
     : importHistory
       ? rebuildPlan(engine, known, history, nowIso, "Historial importat incorporat al pla")
@@ -228,7 +234,7 @@ export async function load(repo: StrideRepository, scope: string, { historyStale
 
   // Immutable prediction snapshots: only on material change or periodically.
   let preds = predictions;
-  const snap = historyStale ? null : snapshotIfChanged(engine, predictions.at(-1), nowIso);
+  const snap = historyStale || setup ? null : snapshotIfChanged(engine, predictions.at(-1), nowIso);
   if (snap) {
     await repo.addPrediction(snap);
     preds = [...predictions, snap];
@@ -257,6 +263,7 @@ export async function load(repo: StrideRepository, scope: string, { historyStale
     decisionScope: scope,
     lastSync: await repo.getLastSync(),
     synthetic: await repo.isSynthetic(),
+    setup,
   };
 }
 
@@ -289,6 +296,14 @@ export function StrideProvider({ children, repository, activitySync }: { childre
       userId = await repo.currentUserId();
       if (repo.mode === "supabase" && !userId) throw new Error("not-authenticated");
       const scope = userId ?? repo.mode;
+      // Before anything is read or shown: what another account left on this device goes.
+      if (repo.mode === "supabase" && userId) {
+        try {
+          claimCache(store, userId);
+        } catch {
+          /* storage unavailable: nothing is kept on this device */
+        }
+      }
 
       // Bring synced activities up to date BEFORE computing the plan.
       const options: LoadOptions = {};

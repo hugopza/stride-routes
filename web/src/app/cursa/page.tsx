@@ -17,15 +17,10 @@ import { PageTitle, WithData } from "@/components/stride/states";
 import { engineFor, useStride, type StrideData } from "@/components/stride/stride-provider";
 import { HALF_MARATHON_M, gpsAdjustedPace, rebuildPlan, splitTable } from "@/lib/engine";
 import { splitByConsent } from "@/lib/safety-consent";
+import { RACE_DISTANCES as DISTANCES } from "@/lib/races";
 import { formatDuration, formatKm, formatPace, parseDuration } from "@/lib/format";
 import { addDays, formatShortDate, isNonexistentLocalTime } from "@/lib/time";
 import type { Race } from "@/lib/types";
-
-const DISTANCES = [
-  { label: "Mitja (21,0975 km)", m: HALF_MARATHON_M },
-  { label: "10 km", m: 10000 },
-  { label: "5 km", m: 5000 },
-];
 
 function RaceCenter({ data }: { data: StrideData }) {
   const { repo, reload } = useStride();
@@ -58,7 +53,7 @@ function RaceCenter({ data }: { data: StrideData }) {
     const next: Race = { ...race, name: race.name.trim(), goalTimeSec: goalSec };
     await repo.saveRace(next);
     const old = data.race;
-    if (!old || old.startLocal !== next.startLocal || old.distanceM !== next.distanceM || old.goalTimeSec !== next.goalTimeSec) {
+    if (!data.setup && (!old || old.startLocal !== next.startLocal || old.distanceM !== next.distanceM || old.goalTimeSec !== next.goalTimeSec)) {
       // Phases and targets depend on the race: rebuild from today (undoable). Same consent rule as the provider.
       const engine = engineFor({ ...data, race: next, checkins: splitByConsent(data.checkins, data.decisions).planCheckins });
       await repo.savePlanVersion(rebuildPlan(engine, data.plan, data.history, new Date().toISOString(), "Cursa o objectiu actualitzats").next);

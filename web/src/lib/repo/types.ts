@@ -43,6 +43,8 @@ export interface StrideRepository {
   saveRace(race: Race): Promise<void>;
 
   getAvailability(): Promise<Availability>;
+  /** False while `getAvailability` only returns a starting point nobody has confirmed. Account store only. */
+  availabilityAnswered?(): Promise<boolean>;
   saveAvailability(availability: Availability): Promise<void>;
 
   getPreferences(): Promise<Preferences>;

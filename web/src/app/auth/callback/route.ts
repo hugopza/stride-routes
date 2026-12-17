@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import type { EmailOtpType } from "@supabase/supabase-js";
 import { isSupabaseConfigured } from "@/lib/config";
+import { callbackTarget } from "@/lib/auth";
 import { NO_STORE, createSessionClient } from "@/lib/supabase/session-response";
 
 export const dynamic = "force-dynamic";
@@ -19,7 +20,7 @@ export async function GET(request: NextRequest) {
   const type = url.searchParams.get("type") as EmailOtpType | null;
 
   // Session cookies are written onto THIS redirect response.
-  let target = home;
+  let target = new URL(callbackTarget(url.searchParams.get("next")), url.origin);
   const { supabase, holder } = createSessionClient(request, () => NextResponse.redirect(target));
   let ok = false;
   if (code) ok = !(await supabase.auth.exchangeCodeForSession(code)).error;

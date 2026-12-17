@@ -16,9 +16,14 @@ async function getUserId(): Promise<string | null> {
   return data.user?.id ?? null;
 }
 
+async function takeQuota() {
+  const { data, error } = (await (await getServerSupabase())?.rpc("take_route_quota")) ?? { data: null, error: null };
+  return !error && (data === "ok" || data === "person" || data === "everyone") ? data : null;
+}
+
 /** Generate routes server-side. Body: @stride/routing RouteRequest. */
 export async function POST(request: Request) {
-  return handleRoutesRequest(request, { env: process.env, demo: isDemoMode, limiter, getUserId });
+  return handleRoutesRequest(request, { env: process.env, demo: isDemoMode, limiter, getUserId, takeQuota });
 }
 
 export async function GET() {

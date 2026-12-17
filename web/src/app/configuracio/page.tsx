@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { AccountCard } from "@/components/stride/account-card";
 import { IntervalsCard } from "@/components/stride/intervals-card";
 import { StravaCard } from "@/components/stride/strava-card";
 import { PageTitle, WithData } from "@/components/stride/states";
@@ -66,11 +67,13 @@ function Settings({ data }: { data: StrideData }) {
     // Re-plan so the calendar respects the new availability/preferences.
     // Past days are history: core keeps them verbatim; today/future are rebuilt.
     // Same rule as the provider: protections always count, advice only when it was accepted.
-    const engine = engineFor({ ...data, availability, preferences: prefs, checkins: splitByConsent(data.checkins, data.decisions).planCheckins });
-    await repo.savePlanVersion(rebuildPlan(engine, data.plan, data.history, new Date().toISOString(), "Disponibilitat o preferències actualitzades").next);
+    if (!data.setup) {
+      const engine = engineFor({ ...data, availability, preferences: prefs, checkins: splitByConsent(data.checkins, data.decisions).planCheckins });
+      await repo.savePlanVersion(rebuildPlan(engine, data.plan, data.history, new Date().toISOString(), "Disponibilitat o preferències actualitzades").next);
+    }
     setTheme(prefs.theme);
     await reload();
-    toast.success(t.plan.applied);
+    toast.success(data.setup ? t.app.saved : t.plan.applied);
   }
 
   /** Rebuild from today (undoable) with what is now stored; the state on screen is older. */
@@ -78,14 +81,14 @@ function Settings({ data }: { data: StrideData }) {
     const [prof, race, av, pr, activities, checkins, plan, history] = await Promise.all([
       repo.getProfile(), repo.getRace(), repo.getAvailability(), repo.getPreferences(), repo.listActivities(), repo.listCheckins(), repo.getActivePlan(), repo.listPlanVersions(),
     ]);
-    const engine = engineFor({ today: data.today, profile: prof, race, availability: av, preferences: pr, activities, checkins: splitByConsent(checkins, data.decisions).planCheckins });
+    const engine = engineFor({ today: data.today, profile: prof, race, availability: av, preferences: pr, activities, checkins: splitByConsent(checkins, data.decisions).planCheckins, plan });
     const known = planWithSyncedDone(plan, activities, data.today);
     await repo.savePlanVersion(rebuildPlan(engine, known, history, new Date().toISOString(), reason).next);
     return { profile: prof, availability: av, preferences: pr };
   }
 
   async function afterSync(first: boolean) {
-    if (first) await replan("Historial importat incorporat al pla");
+    if (first && !data.setup) await replan("Historial importat incorporat al pla");
     await reload();
   }
 
@@ -277,6 +280,8 @@ function Settings({ data }: { data: StrideData }) {
           </Button>
         </CardContent>
       </Card>
+
+      {repo.mode === "supabase" && <AccountCard />}
 
       <details className="rounded-2xl border border-border bg-card px-4 py-3 text-sm" data-testid="tech-info">
         <summary className="cursor-pointer font-semibold">{t.settings.techInfo}</summary>

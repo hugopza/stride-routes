@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { useStride, type StrideData } from "@/components/stride/stride-provider";
 import { BottomSheet, SheetDescription, SheetFooter, SheetTitle } from "@/components/stride/bottom-sheet";
 import { SessionSummary, TYPE_COLOR, coreItemFor } from "@/components/stride/session";
-import { previewAdaptation, rebuildPlan, type Adaptation, type AdaptationPreview } from "@/lib/engine";
+import { moveTargets, previewAdaptation, rebuildPlan, type Adaptation, type AdaptationPreview } from "@/lib/engine";
 import { toWebItem } from "@/lib/core-mapping";
 import { sessionRoute, sessionRouteHref } from "@/lib/routes/session-route";
 import { canApply, previewChecks, violationText } from "@/lib/plan-safety";
@@ -84,7 +84,7 @@ export function usePlanActions(data: StrideData, onChanged?: () => void) {
 
   async function apply() {
     if (!preview) return;
-    const checks = previewChecks(preview.validation, preview.issues);
+    const checks = previewChecks(preview.validation, preview.issues, preview.warnings);
     if (!canApply(checks, preview.diff.changes.length > 0)) {
       toast.error(checks.blocking[0] ? violationText(checks.blocking[0]) : t.plan.noChanges);
       return;
@@ -124,27 +124,38 @@ export function usePlanActions(data: StrideData, onChanged?: () => void) {
 export type PlanActions = ReturnType<typeof usePlanActions>;
 
 export function isActionable(item: PlanItem, hold: boolean): boolean {
-  return item.type !== "rest" && item.type !== "race" && !item.blockedBySafety && !hold && item.status !== "done" && item.status !== "skipped";
+  return item.type !== "rest" && item.type !== "race" && !item.blockedBySafety && !hold && item.status !== "done" && item.status !== "skipped" && item.status !== "rescheduled";
 }
 
-/** Fet / Canviar / No puc, then soften / move-to-day. Same rules as before. */
+/**
+ * Fet / Canviar / No puc, then soften / move-to-day. A day is offered for a move whatever the
+ * usual availability or the other sessions that day (engine `moveTargets`); a session of a past
+ * day of this week that was not done can be moved too.
+ */
 export function SessionActions({ item, data, actions }: { item: PlanItem; data: StrideData; actions: PlanActions }) {
   const [mode, setMode] = useState<"detail" | "change" | "move">("detail");
   const hold = data.engine.recovery.hold.active;
-  const items = data.plan?.items ?? [];
-  const isAvailable = (date: string) => data.availability.find((a) => a.weekday === weekdayOf(date))?.available ?? false;
-  const moveTargets = [
-    ...new Set(items.filter((i) => i.date >= data.today && i.date !== item.date && i.type !== "race" && !i.blockedBySafety).map((i) => i.date)),
-  ].filter(isAvailable);
-  const route = sessionRoute(item, coreItemFor(data.plan, item.id));
   const actionable = isActionable(item, hold);
+  const targets = actionable ? moveTargets(data.engine, data.plan, data.history, item.id) : [];
+  const route = sessionRoute(item, coreItemFor(data.plan, item.id));
+  const pastMovable = item.date < data.today && targets.length > 0;
 
   return (
     <div className="space-y-2">
-      {actionable && mode === "detail" && item.date < data.today && (
+      {actionable && mode === "detail" && item.date < data.today && !pastMovable && (
         <Button size="lg" className="h-12 w-full text-base" onClick={() => void actions.markDone(item)}>
           <Check aria-hidden /> {t.plan.markDone}
         </Button>
+      )}
+      {actionable && mode === "detail" && pastMovable && (
+        <div className="grid grid-cols-2 gap-2">
+          <Button size="lg" className="h-12 text-base" onClick={() => void actions.markDone(item)}>
+            <Check aria-hidden strokeWidth={2.75} /> {t.plan.markDone}
+          </Button>
+          <Button size="lg" variant="secondary" className="h-12" data-testid="move-past" onClick={() => setMode("move")}>
+            <Shuffle aria-hidden /> {t.plan.move}
+          </Button>
+        </div>
       )}
       {actionable && mode === "detail" && item.date >= data.today && (
         <div className="grid grid-cols-[1.3fr_1fr_1fr] gap-2">
@@ -177,20 +188,28 @@ export function SessionActions({ item, data, actions }: { item: PlanItem; data: 
       {mode === "move" && (
         <div>
           <p className="mb-2 eyebrow">{t.plan.moveTo}</p>
+          {targets.length === 0 && <p className="text-sm text-muted-foreground">{t.plan.moveNone}</p>}
           <div className="grid grid-cols-4 gap-2">
-            {moveTargets.map((d) => (
+            {targets.map(({ date: d, outsideAvailability }) => (
               <Button
                 key={d}
                 variant="secondary"
-                className="h-14 flex-col gap-0"
+                className="h-16 flex-col gap-0"
+                data-testid={`move-target-${d}`}
+                title={outsideAvailability ? t.plan.moveOutside : undefined}
                 onClick={() => actions.propose({ type: "move", itemId: item.id, toDate: d })}
               >
                 <span className="text-[11px] uppercase text-muted-foreground">{WD_SHORT[weekdayOf(d)]}</span>
                 <span className="tabular font-semibold">{formatShortDate(d)}</span>
+                {outsideAvailability && (
+                  <span className="text-[10px] text-muted-foreground" aria-label={t.plan.moveOutside}>
+                    {t.plan.moveOutsideShort}
+                  </span>
+                )}
               </Button>
             ))}
           </div>
-          <Button size="lg" variant="ghost" className="mt-2 h-11 w-full" onClick={() => setMode("change")}>
+          <Button size="lg" variant="ghost" className="mt-2 h-11 w-full" onClick={() => setMode(pastMovable ? "detail" : "change")}>
             {t.app.back}
           </Button>
         </div>
@@ -214,7 +233,7 @@ export function SessionActions({ item, data, actions }: { item: PlanItem; data: 
 /** Adaptation preview: core replan/diff + validatePlan, as a bottom sheet. */
 export function AdaptationPreviewSheet({ actions }: { actions: PlanActions }) {
   const { preview, setPreview, busy, apply } = actions;
-  const checks = preview ? previewChecks(preview.validation, preview.issues) : null;
+  const checks = preview ? previewChecks(preview.validation, preview.issues, preview.warnings) : null;
   const previewItems = preview ? preview.diff.changes.flatMap((c) => (c.after ? [toWebItem(c.after)] : [])) : [];
   return (
     <BottomSheet open={preview != null} onOpenChange={(o) => !o && setPreview(null)}>
@@ -244,6 +263,11 @@ export function AdaptationPreviewSheet({ actions }: { actions: PlanActions }) {
               <p className="text-sm text-muted-foreground">{t.plan.noChanges}</p>
             ) : (
               <ChangeList changes={preview.diff.changes} testId="preview-changes" />
+            )}
+            {preview.extendedDays.length > 0 && (
+              <p className="rounded-2xl bg-surface-2 px-3 py-2 text-sm text-muted-foreground" data-testid="preview-extended-day">
+                {t.plan.moveExtraDay}
+              </p>
             )}
             {checks.warnings.length > 0 && (
               <div className="space-y-1 rounded-2xl border border-warning/40 bg-warning/5 p-3 text-sm" data-testid="preview-warnings">

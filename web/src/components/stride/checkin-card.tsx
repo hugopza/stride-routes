@@ -10,6 +10,7 @@ import { Bandage, Check, ChevronRight, HeartPulse, Phone, Siren, Sun, Thermomete
 import { BottomSheet, SheetDescription, SheetTitle } from "./bottom-sheet";
 import type { CheckIn, Feeling, FeelingReason, IllnessSymptom, RedFlagSymptom } from "@/lib/types";
 import type { NewCheckIn } from "@/lib/repo/types";
+import { keySessionOf } from "@/lib/engine";
 import { MAYBE_TEST_RPE, pendingPostWorkout } from "@/lib/day-activity";
 import { actualSummary } from "./actual-workout";
 import { saveEffort } from "./effort-sheet";
@@ -432,6 +433,7 @@ export function PostWorkoutCard() {
   const [skipped, setSkipped] = useState<ReadonlySet<string>>(new Set());
   const [keepOpen, setKeepOpen] = useState<string | null>(null);
   const [askTest, setAskTest] = useState<string | null>(null);
+  const [askBlocks, setAskBlocks] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   if (!data) return null;
   // After a low feeling the card stays on that activity (reasons, pain) even if nothing else is missing.
@@ -450,6 +452,13 @@ export function PostWorkoutCard() {
     if (patch.rpe != null && patch.rpe >= MAYBE_TEST_RPE && activity.sport === "run" && activity.effort !== "test" && activity.effort !== "race") {
       setKeepOpen(activity.id);
       setAskTest(activity.id);
+    }
+    // A key session: the effort of its blocks is asked apart from the effort of the whole run. It is optional: other runs without an answer come first.
+    const d = data as StrideData;
+    const others = pendingPostWorkout(d.activities.filter((a) => a.id !== activity.id), d.checkins, d.today, skipped);
+    if ((patch.rpe != null || patch.feeling != null) && !others && keySessionOf(d.plan?.core, activity)) {
+      setKeepOpen(activity.id);
+      setAskBlocks(activity.id);
     }
     try {
       if (checkin) await repo.updateCheckin(checkin.id, patch);
@@ -481,9 +490,10 @@ export function PostWorkoutCard() {
         await saveEffort(repo, data as StrideData, activity.id, { effort });
         await reload();
         toast.success(t.app.saved);
+        setAskBlocks(null);
       }
       setAskTest(null);
-      if (!low) setKeepOpen(null);
+      if (!low && (effort || askBlocks !== activity.id)) setKeepOpen(null);
     } catch {
       toast.error(t.checkin.saveError, { action: { label: t.app.retry, onClick: () => void answerTest(effort) } });
     } finally {
@@ -493,6 +503,11 @@ export function PostWorkoutCard() {
 
   const low = checkin?.feeling != null && checkin.feeling <= 2;
   const asking = askTest === activity.id && !needsFeeling && !needsRpe;
+  const blocks = askBlocks === activity.id && !asking && !needsFeeling && !needsRpe && checkin?.painDetails?.blockEffort == null;
+  const answerBlocks = async (n: number) => {
+    await save({ painDetails: { ...(checkin?.painDetails ?? {}), blockEffort: n } }, t.checkin.rpeSaved);
+    if (!low) setKeepOpen(null);
+  };
   const toggleReason = (r: FeelingReason) => {
     const list = checkin?.reasons ?? [];
     return save({ reasons: list.includes(r) ? list.filter((x) => x !== r) : [...list, r] });
@@ -502,7 +517,7 @@ export function PostWorkoutCard() {
     <Card data-testid="post-workout-card">
       <CardHeader className="flex flex-row items-center justify-between">
         <div>
-          <CardTitle className="text-lg">{asking ? t.effort.ask : needsFeeling || !needsRpe ? t.postWorkout.title : t.checkin.rpeTitle}</CardTitle>
+          <CardTitle className="text-lg">{asking ? t.effort.ask : blocks ? t.checkin.blocksTitle : needsFeeling || !needsRpe ? t.postWorkout.title : t.checkin.rpeTitle}</CardTitle>
           <p className="text-sm tabular text-muted-foreground">{[t.actual.sport[activity.sport], actualSummary(activity)].filter(Boolean).join(" · ")}</p>
         </div>
         <Button variant="ghost" size="sm" onClick={() => {
@@ -538,6 +553,18 @@ export function PostWorkoutCard() {
                 {t.effort.answers[e ?? "none"]}
               </Button>
             ))}
+          </div>
+        )}
+        {blocks && (
+          <div data-testid="block-effort">
+            <div role="group" aria-label={t.checkin.blocksTitle} className="grid grid-cols-5 gap-2">
+              {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+                <Button key={n} type="button" variant="secondary" className="h-12 text-lg tabular" disabled={busy} onClick={() => void answerBlocks(n)} aria-label={`RPE ${n}`}>
+                  {n}
+                </Button>
+              ))}
+            </div>
+            <p className="mt-2 text-xs text-muted-foreground">{t.checkin.blocksHint}</p>
           </div>
         )}
         {low && (

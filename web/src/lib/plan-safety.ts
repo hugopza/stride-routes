@@ -16,10 +16,11 @@ export interface PreviewChecks {
   blockedBySafety: string[];
 }
 
-export function previewChecks(validation: ValidationResult, introducedErrors: Violation[]): PreviewChecks {
+/** `warnings` defaults to the validator's; a preview may add errors it shows as warnings (see `previewAdaptation`). */
+export function previewChecks(validation: ValidationResult, introducedErrors: Violation[], warnings: Violation[] = validation.warnings): PreviewChecks {
   return {
     blocking: introducedErrors,
-    warnings: validation.warnings,
+    warnings,
     blockedBySafety: validation.blockedBySafety,
   };
 }

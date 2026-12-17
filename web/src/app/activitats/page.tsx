@@ -20,6 +20,7 @@ import { TypeIcon, toneStyle } from "@/components/stride/session";
 import { weeklyVolume } from "@/lib/engine";
 import { maybeTest } from "@/lib/day-activity";
 import { EmptyState, PageTitle, WithData } from "@/components/stride/states";
+import { saveEarlierRun } from "@/lib/earlier-runs";
 import { useStride, type StrideData } from "@/components/stride/stride-provider";
 import { validateActivityForm, type ActivityFormValues } from "@/lib/activity-form";
 import { DASH, formatDuration, formatKm, formatPace, paceSecPerKm } from "@/lib/format";
@@ -41,7 +42,7 @@ function rpeLabel(a: Activity, postRpe: number | undefined): string {
 }
 
 function ActivityForm({ onDone }: { onDone: () => void }) {
-  const { repo, reload } = useStride();
+  const { repo, reload, data } = useStride();
   const [v, setV] = useState<ActivityFormValues>({ ...EMPTY, startLocal: nowLocal() });
   const [isRange, setIsRange] = useState(false);
   const [errors, setErrors] = useState<Partial<Record<keyof ActivityFormValues, true>>>({});
@@ -56,7 +57,8 @@ function ActivityForm({ onDone }: { onDone: () => void }) {
         setDup({ input, existing: res.duplicateOf });
         return;
       }
-      toast.success(t.app.saved);
+      const replanned = data != null && (await saveEarlierRun(repo, data, res.activity));
+      toast.success(replanned ? t.setup.replanned : t.app.saved);
       await reload();
       onDone();
     } catch (e) {

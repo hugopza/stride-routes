@@ -412,7 +412,9 @@ function StepItem({ step }: { step: StepRow }) {
 export function SegmentList({ core }: { core: CorePlanItem | null }) {
   const groups = segmentGroups(core);
   if (groups.length === 0) return null;
+  const easy = core?.run && ["easy", "long"].includes(core.run.type);
   return (
+    <>
     <ol className="space-y-1.5" aria-label={t.session.segments}>
       {groups.map((g, i) =>
         g.repeat ? (
@@ -433,6 +435,8 @@ export function SegmentList({ core }: { core: CorePlanItem | null }) {
         ),
       )}
     </ol>
+    {easy && <p className="mt-2 text-xs text-muted-foreground" data-testid="slower-ok">{t.session.slowerOk}</p>}
+    </>
   );
 }
 

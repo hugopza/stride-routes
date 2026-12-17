@@ -139,6 +139,8 @@ export interface PainDetails {
    * check-in of their own. They live here because this column holds free JSON: no migration.
    */
   heatReturn?: { symptomFree?: boolean | null; conditionsOk?: boolean | null };
+  /** Not a pain either: effort of the work blocks alone (1–10), optional, in the check-in of a key session. `rpe` is the effort of the whole run. */
+  blockEffort?: number;
 }
 
 export interface CheckIn {
@@ -274,4 +276,6 @@ export interface ExportBundle {
   checkins: CheckIn[];
   planVersions: PlanVersion[];
   predictions: PredictionSnapshot[];
+  /** Routes kept in the account. Only exported: an import ignores them. */
+  keptRoutes?: Record<string, unknown>[];
 }

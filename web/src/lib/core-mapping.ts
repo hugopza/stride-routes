@@ -27,6 +27,7 @@ import {
   deriveFitnessProfile,
   localDateTimeToInstant,
   markFatiguedEfforts,
+  isKeyRun,
   normalizeActivities,
   type CheckIn as CoreCheckIn,
   type ClassifiedActivity,
@@ -72,7 +73,7 @@ export const REPORTED_FATIGUE_SCORE = 4;
 
 const SPORT: Record<Activity["sport"], string> = { run: "run", gym: "WeightTraining", other: "other" };
 
-/** Minutes from local midnight of "YYYY-MM-DDTHH:mm" (defaults to noon when time is missing). */
+/** Minutes from local midnight of "YYYY-MM-DDTHH:mm". */
 function minutesOf(startLocal: string): number {
   const m = /T(\d{2}):(\d{2})/.exec(startLocal);
   return m ? Number(m[1]) * 60 + Number(m[2]) : 12 * 60;
@@ -86,7 +87,8 @@ export function toRawActivity(a: Activity, timezone: string = DEFAULT_TZ, postRp
     source: a.provenance,
     externalId: a.externalId,
     sport: SPORT[a.sport] ?? "other",
-    start: localDateTimeToInstant(date, minutesOf(a.startLocal), timezone),
+    // Without its hour only the day is given: core does not take it for a run at noon.
+    start: /T\d{2}:\d{2}/.test(a.startLocal) ? localDateTimeToInstant(date, minutesOf(a.startLocal), timezone) : date,
     timezone,
     distance: a.distanceM != null ? { value: a.distanceM, unit: "m" } : null,
     movingTime: a.movingTimeSec,
@@ -126,20 +128,29 @@ export interface ClassifiedResult {
 export function classifyWebActivities(
   activities: Activity[],
   checkins: CheckIn[],
-  opts: { asOf: ISODate; timezone?: string; nowIso?: string; rules?: RulesConfig; targetDistanceM?: number | null },
+  opts: { asOf: ISODate; timezone?: string; nowIso?: string; rules?: RulesConfig; targetDistanceM?: number | null; /** Plan in force: what was planned helps to know what a run was. */ plan?: CorePlanVersion | null },
 ): ClassifiedResult {
   const rules = opts.rules ?? DEFAULT_RULES;
   const tz = opts.timezone ?? DEFAULT_TZ;
   const post = postRpeByActivity(checkins);
   const raws = activities.map((a) => toRawActivity(a, tz, post.get(a.id) ?? null));
   const { kept, duplicates } = dedupeActivities(normalizeActivities(raws, rules, opts.nowIso));
-  const first = classifyActivities(kept, { asOf: opts.asOf }, rules);
+  // What is inside a run decides what it was; its average alone takes a threshold session for an easy run.
+  const details = Object.fromEntries(activities.flatMap((a) => (a.detail ? [[a.id, a.detail]] : [])));
+  const planned = Object.fromEntries((opts.plan?.items ?? []).flatMap((i) => (i.run && isKeyRun(i) && i.sessionType !== "test" && i.blockedBySafety !== true && i.date <= opts.asOf ? [[i.date, i.run]] : [])));
+  const first = classifyActivities(kept, { asOf: opts.asOf, details, planned }, rules);
   // Both passes use the race distance: paces and prediction come from the same estimate.
-  const aim = { targetDistanceM: opts.targetDistanceM ?? null };
+  const aim = { targetDistanceM: opts.targetDistanceM ?? null, startedOn: planStart(opts.plan) ?? opts.asOf };
   const prelim = deriveFitnessProfile(first, opts.asOf, rules, aim);
-  const second = classifyActivities(kept, { asOf: opts.asOf, thresholdPaceSPerKm: prelim.thresholdPaceSPerKm }, rules);
+  const second = classifyActivities(kept, { asOf: opts.asOf, thresholdPaceSPerKm: prelim.thresholdPaceSPerKm, details, planned }, rules);
   const classified = markFatiguedEfforts(second, rules);
   return { classified, fitness: deriveFitnessProfile(classified, opts.asOf, rules, aim), duplicates };
+}
+
+/** First day of the season of a plan. What was run before it is the form it started from. */
+export function planStart(plan: CorePlanVersion | null | undefined): ISODate | null {
+  if (!plan) return null;
+  return plan.summary.anchor?.setOn ?? plan.items.reduce<ISODate | null>((m, i) => (m === null || i.date < m ? i.date : m), null);
 }
 
 /* ------------------------------------------------------------------ */
@@ -370,7 +381,7 @@ export function describeCoreItem(item: CorePlanItem): string {
  */
 export function toWebItem(item: CorePlanItem, previous?: PlanItem): PlanItem {
   const pace = sessionPace(item);
-  const carried = previous && (previous.status === "done" || previous.status === "missed") ? previous.status : "planned";
+  const carried = previous && (previous.status === "done" || previous.status === "missed" || previous.status === "rescheduled") ? previous.status : "planned";
   return {
     id: item.id,
     date: item.date,

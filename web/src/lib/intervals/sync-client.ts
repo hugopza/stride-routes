@@ -5,7 +5,9 @@ export type IntervalsStatus =
   | { state: "other_account" }
   /** The database does not have migration 0005 yet. */
   | { state: "no_storage" }
-  | { state: "ready"; lastSyncedAt: string | null; needsKey: boolean; skippedStrava: number };
+  /** This person can connect their own account. */
+  | { state: "disconnected" }
+  | { state: "ready"; /** Connected with the person's own key: it can be changed and removed here. */ own?: true; lastSyncedAt: string | null; needsKey: boolean; skippedStrava: number };
 
 export type SyncResult =
   | { ok: true; synced: number; skippedStrava: number; /** First successful import: the plan has to be rebuilt with it. */ first: boolean }
@@ -19,6 +21,19 @@ export async function fetchStatus(): Promise<IntervalsStatus | null> {
     return null;
   }
 }
+
+async function post(path: string, body: unknown): Promise<{ ok: boolean; message: string | null }> {
+  try {
+    const res = await fetch(`/api/intervals/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const b = (await res.json().catch(() => null)) as { message?: string } | null;
+    return { ok: res.ok, message: b?.message ?? null };
+  } catch {
+    return { ok: false, message: null };
+  }
+}
+
+export const connectIntervals = (key: string) => post("connect", { key });
+export const disconnectIntervals = () => post("disconnect", {});
 
 export async function requestSync(auto: boolean): Promise<SyncResult> {
   try {

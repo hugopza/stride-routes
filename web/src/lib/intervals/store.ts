@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { isMissingTable } from "../supabase/errors";
 import type { IntervalsActivityRow } from "./map";
 
 export interface SyncState {
@@ -30,6 +31,36 @@ export interface IntervalsStore {
 export class IntervalsStoreError extends Error {
   constructor() {
     super("intervals: storage");
+  }
+}
+
+/** A person's own key, as ciphertext. Their session, RLS and their user id in every query. */
+export interface KeyStore {
+  /** null = none. undefined = the database has no place for it yet (migration 0011). */
+  read(): Promise<string | null | undefined>;
+  save(encrypted: string): Promise<void>;
+  remove(): Promise<void>;
+}
+
+export class SupabaseKeyStore implements KeyStore {
+  constructor(
+    private readonly sb: SupabaseClient,
+    private readonly userId: string,
+  ) {}
+
+  async read() {
+    const { data, error } = await this.sb.from("intervals_connections").select("key_encrypted").eq("user_id", this.userId).maybeSingle();
+    if (error && isMissingTable(error)) return undefined;
+    if (error) throw new IntervalsStoreError();
+    return (data as { key_encrypted: string } | null)?.key_encrypted ?? null;
+  }
+  async save(encrypted: string) {
+    const { error } = await this.sb.from("intervals_connections").upsert({ user_id: this.userId, key_encrypted: encrypted }, { onConflict: "user_id" });
+    if (error) throw new IntervalsStoreError();
+  }
+  async remove() {
+    const { error } = await this.sb.from("intervals_connections").delete().eq("user_id", this.userId);
+    if (error) throw new IntervalsStoreError();
   }
 }
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { Suspense, useState } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Check, ChevronLeft, ChevronRight, Flag, Moon, ShieldAlert, X } from "lucide-react";
 import { t } from "@/i18n";
@@ -23,7 +24,7 @@ import { SessionHero } from "@/components/stride/session-hero";
 import { BottomSheet, SheetTitle } from "@/components/stride/bottom-sheet";
 import { AdaptationPreviewSheet, ChangeList, WD_SHORT, usePlanActions } from "@/components/stride/plan-actions";
 import type { StrideData } from "@/components/stride/stride-provider";
-import { rebuildPlan } from "@/lib/engine";
+import { rebuildPlan, weekStandingM } from "@/lib/engine";
 import { tagsFor } from "@/lib/safety-consent";
 import { addDays, dateInTz, diffDays, formatShortDate, weekStart, weekdayOf } from "@/lib/time";
 import { formatKm } from "@/lib/format";
@@ -160,7 +161,7 @@ function WeekView({ data, onOpen, onOpenDay }: { data: StrideData; onOpen: (id: 
       )}
       {[...weeks.entries()].map(([ws, list]) => {
         const phase = list[0].phase;
-        const km = list.filter((i) => i.targetDistanceM != null && i.type !== "race" && !i.blockedBySafety && i.status !== "skipped").reduce((s, i) => s + (i.targetDistanceM ?? 0), 0);
+        const km = weekStandingM(list, data.activities, ws, data.today);
         const sessions = list.filter((i) => i.type !== "rest").length;
         const loggedOnly = Array.from({ length: 7 }, (_, n) => addDays(ws, n)).filter((d) => !list.some((i) => i.date === d) && activitiesOn(data.activities, d).length > 0);
         const before = loggedOnly.filter((d) => d < list[0].date);
@@ -397,6 +398,9 @@ function PlanView({ data, initialDay }: { data: StrideData; initialDay: string |
   const raceDate = data.race?.startLocal.slice(0, 10) ?? null;
   const currentPhase = items.find((i) => i.date === data.today)?.phase ?? items[0]?.phase;
 
+  if (data.setup) {
+    return <EmptyState action={<Button nativeButton={false} size="lg" render={<Link href="/" />}>{t.setup.finish}</Button>}>{t.setup.pending}</EmptyState>;
+  }
   if (!data.plan || items.length === 0) {
     return (
       <EmptyState

@@ -15,6 +15,7 @@ import { TypeIcon, coreItemFor, sessionTargets, toneStyle } from "@/components/s
 import { ActualWorkouts } from "@/components/stride/actual-workout";
 import { activitiesOn } from "@/lib/day-activity";
 import { addDays, formatShortDate, weekStart, weekdayOf } from "@/lib/time";
+import { FirstSetup, NoHistoryNote } from "@/components/stride/first-setup";
 import type { StrideData } from "@/components/stride/stride-provider";
 import type { PlanItem as CorePlanItem } from "@stride/core";
 import type { PlanItem } from "@/lib/types";
@@ -163,6 +164,7 @@ function Today({ data }: { data: StrideData }) {
         </section>
       )}
 
+      <NoHistoryNote data={data} />
       <AdaptationPreviewSheet actions={actions} />
     </div>
   );
@@ -171,7 +173,7 @@ function Today({ data }: { data: StrideData }) {
 export default function HomePage() {
   return (
     <WithData>
-      {(data) => (
+      {(data) => data.setup ? <FirstSetup data={data} /> : (
         <>
           <h1 className="sr-only">{t.nav.today}</h1>
           <p className="mb-3 text-[1.6rem] leading-tight font-extrabold tracking-tight">

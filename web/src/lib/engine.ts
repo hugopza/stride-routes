@@ -2,7 +2,7 @@
  * Engine adapter. The UI ONLY talks to the engines through this module.
  *
  * Plan generation, replanning, validation, predictions, load and recovery are
- * all delegated to `@stride/core` (v0.5.0). Type mapping lives in
+ * all delegated to `@stride/core` (v0.6.0). Type mapping lives in
  * `core-mapping.ts`; this file orchestrates core calls for the web flows.
  *
  * Web-only logic kept here (core has no equivalent):
@@ -17,6 +17,7 @@
  */
 import {
   DEFAULT_RULES,
+  RULE_IDS,
   ENGINE_VERSION as CORE_ENGINE_VERSION,
   HALF_MARATHON_M as CORE_HALF_MARATHON_M,
   RULES_VERSION as CORE_RULES_VERSION,
@@ -28,6 +29,7 @@ import {
   diffPlans,
   evaluateRecovery,
   generatePlan,
+  givesBackMore,
   hashString,
   metricCoverage,
   predict,
@@ -37,6 +39,7 @@ import {
   easyWeekBackOver,
   withoutPainSetAside,
   validatePlan,
+  withPaces,
   weekdayOf as coreWeekdayOf,
   type CheckIn as CoreCheckIn,
   type ClassifiedActivity,
@@ -61,6 +64,8 @@ import {
   type ValidationResult,
   type Violation,
   assessSessions,
+  plannedDistance,
+  isKeyRun,
   evaluateWorkBlocks,
   planSeason,
   racePaceInfo,
@@ -70,6 +75,7 @@ import {
   testReadiness,
   type SeasonPlan,
   type SessionOutcome,
+  type TimeWindow,
   type WorkBlocksResult,
 } from "@stride/core";
 import type {
@@ -78,6 +84,7 @@ import type {
   CheckIn,
   ISODate,
   NewPlanVersion,
+  PlanItem as WebPlanItem,
   PlanVersion,
   Preferences,
   PredictionSnapshot,
@@ -85,21 +92,23 @@ import type {
 } from "./types";
 import { addDays, diffDays, weekStart } from "./time";
 import {
+  AVAILABILITY_ANCHOR,
   DEFAULT_TZ,
   classifyWebActivities,
   toCoreCheckIns,
   toRaceGoal,
   toTrainingPreferences,
   toWeeklyAvailability,
+  planStart,
   toWebItems,
 } from "./core-mapping";
 
 export { CORE_ENGINE_VERSION, CORE_RULES_VERSION };
-export const ENGINE_VERSION = `web-adapter-0.5.0+core-${CORE_ENGINE_VERSION}`;
+export const ENGINE_VERSION = `web-adapter-0.6.0+core-${CORE_ENGINE_VERSION}`;
 
 /** Web-only parameters (Race Center). Everything else comes from core `DEFAULT_RULES`. */
 export const RULES = {
-  version: `web-0.5.0+rules-${CORE_RULES_VERSION}`,
+  version: `web-0.6.0+rules-${CORE_RULES_VERSION}`,
   riegelExponent: DEFAULT_RULES.prediction.riegelK,
   negativeSplitDelta: 0.01,
   gpsOverDistancePct: 0.01,
@@ -130,6 +139,8 @@ export interface EngineInputs {
   preferences: Preferences;
   activities: Activity[];
   checkins: CheckIn[];
+  /** Plan in force, to know what each run was meant to be. */
+  plan?: CorePlanVersion | null;
 }
 
 export interface EngineState {
@@ -144,7 +155,7 @@ export interface EngineState {
   safetyKey: string;
   prediction: CorePrediction | null;
   predictionInput: PredictionInput | null;
-  inputs: EngineInputs;
+  inputs: Omit<EngineInputs, "plan">;
 }
 
 /** Active restrictions, as stable flags. Used to know when the plan must be rebuilt. */
@@ -180,10 +191,10 @@ export function restrictionLifted(prevKey: string | null, nextKey: string): bool
   return REMOVING.some((p) => prev.some((f) => f.startsWith(p)) && !next.some((f) => f.startsWith(p)));
 }
 
-export function computeEngineState(inp: EngineInputs): EngineState {
+export function computeEngineState({ plan, ...inp }: EngineInputs): EngineState {
   const tz = inp.timezone ?? DEFAULT_TZ;
-  const { classified, fitness } = classifyWebActivities(inp.activities, inp.checkins, { asOf: inp.today, timezone: tz, nowIso: inp.nowIso, targetDistanceM: inp.race?.distanceM ?? null });
-  const load = computeLoad(classified, inp.today);
+  const { classified, fitness } = classifyWebActivities(inp.activities, inp.checkins, { asOf: inp.today, timezone: tz, nowIso: inp.nowIso, targetDistanceM: inp.race?.distanceM ?? null, plan: plan ?? null });
+  const load = computeLoad(classified, inp.today, DEFAULT_RULES, { planned: plan ? plannedDistance(plan.items) : null });
   const checkIns = withoutPainSetAside(toCoreCheckIns(inp.checkins), inp.today);
   const recovery = evaluateRecovery(checkIns, inp.today, DEFAULT_RULES, { runDates: load.runDates, runStarts: load.runStarts });
   let prediction: CorePrediction | null = null;
@@ -197,6 +208,7 @@ export function computeEngineState(inp: EngineInputs): EngineState {
       raceDate: inp.race.startLocal.slice(0, 10),
       load,
       safetyHoldActive: recovery.hold.active,
+      startedOn: planStart(plan) ?? inp.today,
     };
     prediction = predict(predictionInput);
   }
@@ -254,7 +266,7 @@ export function sessionOutcomes(state: EngineState, plan: CorePlanVersion | null
     const item = detail && plan.items.find((i) => i.kind === "run" && i.run && i.date === a.localDate);
     if (detail && item?.run) blocks[a.id] = evaluateWorkBlocks(item.run, detail);
   }
-  return assessSessions({ items: plan.items.filter((i) => i.date <= state.today), activities: state.classified, checkIns: state.checkIns, asOf: state.today, blocks });
+  return assessSessions({ items: plan.items.filter((i) => i.date <= state.today), activities: state.classified, checkIns: state.checkIns, asOf: state.today, blocks, blockRpe: Object.fromEntries(state.inputs.checkins.flatMap((c) => (c.activityId && c.painDetails?.blockEffort != null ? [[c.activityId, c.painDetails.blockEffort]] : []))) });
 }
 
 export function buildPlanInput(
@@ -400,7 +412,8 @@ export function detectEvents(state: EngineState, active: PlanVersion, history: P
   for (const i of core.items) {
     if (i.kind !== "run" || i.blockedBySafety || i.date >= today || i.date < from || i.date < core.startDate) continue;
     const st = webStatus.get(i.id);
-    if (st === "done" || st === "missed" || runDates.has(i.date) || recorded.has(`missed:${i.id}`)) continue;
+    // "rescheduled": the runner moved it to a later day (see `previewAdaptation`), so it is not missed.
+    if (st === "done" || st === "missed" || st === "rescheduled" || runDates.has(i.date) || recorded.has(`missed:${i.id}`)) continue;
     events.push({ type: "missed", date: i.date, itemId: i.id, note: "Sense activitat registrada" });
   }
   for (const a of state.classified) {
@@ -464,11 +477,20 @@ export function refreshPlan(state: EngineState, active: PlanVersion | null, hist
   // and a new version is kept only when something really changes.
   const ranToday = state.classified.some((a) => isRunActivity(a) && a.localDate === today);
   const onlyToday = !rolled && !safetyChanged && !testOff && events.length === 0;
-  if (onlyToday && !ranToday) return null;
+  // The detail of a run may arrive later and change what is known about easy pace: paces that no
+  // longer hold are not left in the plan until the next day.
+  const paces = Object.fromEntries(state.fitness.paceRanges.filter((p) => p.zone !== "goal").map((p) => [p.zone, p.paceSPerKm]));
+  const noPaces = Object.values(paces).every((p) => p === null);
+  const open = prev.items.filter((i) => i.date >= today && i.kind === "run" && i.run && !i.locked && !i.blockedBySafety);
+  const pacesOff = onlyToday && !ranToday && open.some((i) => i.run && withPaces(i.run, paces, noPaces) !== null);
+  // The same detail may show that a recent run was a hard one: the next hard day has to keep its distance.
+  const lastHard = state.load.lastHardDate;
+  const hardClose = lastHard != null && open.some((i) => i.isHard && i.date <= addDays(lastHard, 2));
+  if (onlyToday && !ranToday && !pacesOff && !hardClose) return null;
 
   const overrides = pendingAvailabilityOverrides(active, history, today);
   const input = buildPlanInput(state, { createdAt, overrides, plan: prev });
-  const why = onlyToday ? "Pla ajustat a com ha anat la sessió d'avui" : autoReason(events, safetyChanged, rolled, testOff);
+  const why = pacesOff ? "Ritmes actualitzats amb els teus últims entrenaments" : onlyToday && !ranToday ? "Un entrenament recent ha estat fort: el pla deixa els dies de marge" : onlyToday ? "Pla ajustat a com ha anat la sessió d'avui" : autoReason(events, safetyChanged, rolled, testOff);
   let core: CorePlanVersion;
   let ctx: ValidationContext;
   const lifted = state.recovery.status !== "stop" && restrictionLifted(active.safetyKey, state.safetyKey);
@@ -476,7 +498,10 @@ export function refreshPlan(state: EngineState, active: PlanVersion | null, hist
   const same = state.safetyKey === "ok" || state.recovery.reasons.some((x) => x.key === "heat.return");
   const before = lifted && same ? beforePause(active, history, today) : null;
   // The easy week after a short break is over: the next ones are not planned from it.
-  if (!lifted && state.recovery.status === "ok" && easyWeekBackOver(input, prev.startDate)) return rebuildPlan(state, active, history, createdAt, "Tornes al volum d'abans dels dies sense córrer", events);
+  if (!lifted && state.recovery.status === "ok" && easyWeekBackOver(input, prev.startDate)) {
+    const back = rebuildPlan(state, active, history, createdAt, "Tornes al volum d'abans dels dies sense córrer", events);
+    if (givesBackMore(back.next.core as CorePlanVersion, prev, today)) return back;
+  }
   if (lifted && !before) {
     // Core `replan` never re-adds sessions to days it emptied for safety: rebuild the future.
     const gen = generatePlan({ ...input, priorItems: prev.items.filter((i) => i.date < today && i.date >= addDays(today, -7)) });
@@ -491,7 +516,7 @@ export function refreshPlan(state: EngineState, active: PlanVersion | null, hist
     ctx = r.validationContext;
     if (onlyToday) {
       // What was planned for today stays as it was: it is already done.
-      core = { ...core, items: [...core.items.filter((i) => i.date < today), ...prev.items.filter((i) => i.date === today), ...core.items.filter((i) => i.date > today)] };
+      if (ranToday) core = { ...core, items: [...core.items.filter((i) => i.date < today), ...prev.items.filter((i) => i.date === today), ...core.items.filter((i) => i.date > today)] };
       if (diffPlans(prev, core, { fromDate: today }).changes.length === 0) return null;
     }
   }
@@ -579,6 +604,8 @@ export interface AdaptationPreview {
   /** Items the validator marks as blocked by safety (can never be accepted as is). */
   blockedBySafety: string[];
   reason: string;
+  /** Days a move counts as available although they are not usually (the runner chose them). */
+  extendedDays: LocalDate[];
 }
 
 const vKey = (v: Violation) => `${v.ruleId}|${v.date}|${v.message}`;
@@ -602,6 +629,99 @@ function dayAvailability(input: PlanInput, date: LocalDate): CoreDayAvailability
   return input.availabilityOverrides?.[date] ?? input.availability[coreWeekdayOf(date)];
 }
 
+/* ---- "Moure": availability is a preference, the runner's choice of day wins ---- */
+
+const DAY_MIN = 24 * 60;
+const MOVED_MISSED = "user_move_missed";
+
+/**
+ * Where `item` goes on `date`, next to the sessions already there (they stay). Inside the usual
+ * availability when it fits; otherwise at a free time of the day, and `availability` is that day
+ * with the new slot added: choosing the day says the runner is available then.
+ * null = no free time left in the whole day.
+ */
+function placeOn(item: CorePlanItem, others: CorePlanItem[], avail: CoreDayAvailability): { window: TimeWindow; availability: CoreDayAvailability | null } | null {
+  const d = item.durationMin;
+  const personal = avail.windows.filter((w) => w.endMin > w.startMin);
+  const gym = !avail.gymOpen ? [] : avail.gymWindows ? personal.flatMap((p) => avail.gymWindows!.flatMap((g) => (Math.min(p.endMin, g.endMin) > Math.max(p.startMin, g.startMin) ? [{ startMin: Math.max(p.startMin, g.startMin), endMin: Math.min(p.endMin, g.endMin) }] : []))) : personal;
+  const usable = item.kind === "strength" ? gym : personal;
+  const busy = others.flatMap((o) => (o.kind !== "rest" && o.window ? [o.window] : []));
+  const free = (s: number) => s >= 0 && s + d <= DAY_MIN && !busy.some((b) => s < b.endMin && b.startMin < s + d);
+  const fits = (s: number) => usable.some((w) => s >= w.startMin && s + d <= w.endMin);
+  const starts = [...new Set([...usable.flatMap((w) => [w.startMin, w.endMin - d]), ...busy.flatMap((b) => [b.endMin, b.startMin - d]), AVAILABILITY_ANCHOR.startMin])].sort((a, b) => a - b);
+  const inside = starts.find((s) => free(s) && fits(s));
+  if (inside !== undefined) return { window: { startMin: inside, endMin: inside + d }, availability: null };
+  const any = starts.find(free);
+  if (any === undefined) return null;
+  const window = { startMin: any, endMin: any + d };
+  const strength = item.kind === "strength";
+  return {
+    window,
+    availability: {
+      ...avail,
+      windows: [...personal, window],
+      gymOpen: avail.gymOpen || strength,
+      ...(strength && avail.gymWindows ? { gymWindows: [...avail.gymWindows, window] } : {}),
+    },
+  };
+}
+
+/** Last day of the Monday–Sunday week of `date`. */
+const weekEnd = (date: ISODate) => addDays(weekStart(date), 6);
+
+/**
+ * A session of a past day that can still be moved to today or later: a run or gym session of this
+ * week, not done, not skipped, nothing of its kind logged that day, not moved already.
+ * Kept to the same week so the week's planned volume does not grow (SAFE-006).
+ */
+function movableFromPast(state: EngineState, active: PlanVersion, item: CorePlanItem): boolean {
+  const today = state.today;
+  if (item.date >= today || item.date < weekStart(today) || (item.kind !== "run" && item.kind !== "strength")) return false;
+  const st = active.items.find((i) => i.id === item.id)?.status;
+  if (st === "done" || st === "skipped" || st === "rescheduled") return false;
+  const logged = state.classified.some((a) => a.localDate === item.date && (item.kind === "run" ? isRunActivity(a) : a.sport === "strength"));
+  if (logged) return false;
+  return !active.core?.items.some((i) => i.reasons.some((r) => r.key === MOVED_MISSED && r.params?.from === item.id));
+}
+
+export interface MoveTarget {
+  date: LocalDate;
+  /** The day is outside the usual availability (or the gym is not usually open): it is offered anyway. */
+  outsideAvailability: boolean;
+}
+
+/**
+ * Days a session can be moved to: any day from today to the end of the plan, whatever the usual
+ * availability or the other sessions that day. Never the race day or a day stopped for safety;
+ * nothing at all during a safety hold. A session of a past day only moves within its own week.
+ */
+export function moveTargets(state: EngineState, active: PlanVersion | null, history: PlanVersion[], itemId: string): MoveTarget[] {
+  const core = active?.core;
+  if (!active || !core || state.recovery.hold.active) return [];
+  const today = state.today;
+  const item = core.items.find((i) => i.id === itemId);
+  if (!item || item.locked || item.blockedBySafety || (item.kind !== "run" && item.kind !== "strength")) return [];
+  const fromPast = item.date < today;
+  if (fromPast && !movableFromPast(state, active, item)) return [];
+  const last = fromPast && weekEnd(item.date) < core.endDate ? weekEnd(item.date) : core.endDate;
+  const raceDate = toRaceGoal(state.inputs.race)?.raceDate ?? null;
+  const noExercise = state.recovery.noExerciseUntil;
+  const input = buildPlanInput(state, { createdAt: state.inputs.nowIso, overrides: pendingAvailabilityOverrides(active, history, today) });
+  const out: MoveTarget[] = [];
+  for (let d = today; d <= last; d = addDays(d, 1)) {
+    if (d === item.date || d === raceDate || (noExercise != null && d <= noExercise)) continue;
+    const there = core.items.filter((i) => i.date === d);
+    if (there.some((i) => i.kind === "race" || i.blockedBySafety)) continue;
+    if (fromPast && there.some((i) => i.kind === item.kind)) continue; // nothing can go back to a past day
+    const av = dayAvailability(input, d);
+    out.push({ date: d, outsideAvailability: av.windows.length === 0 || (item.kind === "strength" && !av.gymOpen) });
+  }
+  return out;
+}
+
+/** Introduced errors that a move chosen by the runner shows as a warning: the shape of the week, not safety. */
+const SOFT_FOR_MOVE: ReadonlySet<string> = new Set([RULE_IDS.realRestDay]);
+
 export function previewAdaptation(
   state: EngineState,
   active: PlanVersion,
@@ -613,12 +733,16 @@ export function previewAdaptation(
   if (!prev) return null;
   const today = state.today;
   const target = prev.items.find((i) => i.id === action.itemId);
-  if (!target || target.date < today || target.kind === "rest" || target.kind === "race") return null;
+  if (!target || target.kind === "rest" || target.kind === "race") return null;
+  // A past session not done can still be moved (only moved) to today or later in its week.
+  if (target.date < today && !(action.type === "move" && movableFromPast(state, active, target))) return null;
   const input = buildPlanInput(state, { createdAt, overrides: pendingAvailabilityOverrides(active, history, today), plan: prev });
   const why = new Map<string, Reason[]>();
   let core: CorePlanVersion;
   let ctx: ValidationContext;
   let label: string;
+  let extended: Record<LocalDate, CoreDayAvailability> = {};
+  let rescheduledId: string | null = null;
 
   if (action.type === "cant_do") {
     label = `No puc: ${target.title} (${target.date})`;
@@ -670,53 +794,74 @@ export function previewAdaptation(
       }
       why.set(cur.id, [r]);
     } else {
+      // Only the chosen session moves. Whatever else is on the new day (gym, another activity) stays
+      // there, and the usual availability does not block the day: the runner chose it. A session of
+      // the same kind on the new day (two runs, two gym sessions) swaps places with it, as no day
+      // has two of a kind. Safety still decides: the validator checks the result like any change.
       const toDate = action.toDate;
-      if (toDate < today || toDate === cur.date) return null;
-      label = `Moure ${cur.title}: ${cur.date} → ${toDate}`;
-      const r = reason("user_move", "Moguda a petició teva.", "PREF-002");
       const fromDate = cur.date;
-      const moving = items.filter((i) => i.date === fromDate && i.kind !== "rest" && !i.locked);
-      const swapping = items.filter((i) => i.date === toDate && i.kind !== "rest" && !i.locked);
-      if (items.some((i) => (i.date === toDate || i.date === fromDate) && (i.locked || i.kind === "race"))) return null;
-      const relocate = (i: CorePlanItem, date: LocalDate): CorePlanItem => {
-        const win = dayAvailability(input, date).windows[0] ?? null;
-        return {
-          ...i,
-          id: `${date}:${i.kind}`,
-          date,
-          weekday: coreWeekdayOf(date),
-          window: i.window && win ? { startMin: win.startMin, endMin: win.startMin + i.durationMin } : i.window,
-          reasons: [...i.reasons, r],
-        };
+      const fromPast = fromDate < today;
+      if (toDate < today || toDate === fromDate || toDate > base.version.endDate || cur.locked) return null;
+      if (fromPast && toDate > weekEnd(fromDate)) return null;
+      if (items.some((i) => i.date === toDate && (i.kind === "race" || i.blockedBySafety))) return null;
+      const partner = items.find((i) => i.date === toDate && i.kind === cur.kind) ?? null;
+      // Nothing goes back to a past day, and a locked session is never moved.
+      if (partner && (fromPast || partner.locked)) return null;
+      label = `Moure ${cur.title}: ${fromDate} → ${toDate}`;
+      const r: Reason = fromPast
+        ? { key: MOVED_MISSED, text: `Sessió del ${fromDate} no feta, moguda a petició teva. No s'afegeix a cap altra sessió.`, ruleId: "PREF-002", params: { from: cur.id } }
+        : reason("user_move", "Moguda a petició teva.", "PREF-002");
+      const availOn = (d: LocalDate) => extended[d] ?? dayAvailability(input, d);
+      const relocate = (i: CorePlanItem, date: LocalDate, others: CorePlanItem[]): CorePlanItem | null => {
+        const spot = placeOn(i, others, availOn(date));
+        if (!spot) return null;
+        if (spot.availability) extended = { ...extended, [date]: spot.availability };
+        return { ...i, id: `${date}:${i.kind}`, date, weekday: coreWeekdayOf(date), window: spot.window, reasons: [...i.reasons, r] };
       };
-      const rest = items.filter((i) => i.date !== fromDate && i.date !== toDate);
-      const moved = [...moving.map((i) => relocate(i, toDate)), ...swapping.map((i) => relocate(i, fromDate))];
-      for (const d of [fromDate, toDate]) {
-        if (!moved.some((i) => i.date === d)) {
-          const phase = items.find((i) => i.date === d)?.phase ?? cur.phase;
-          moved.push(restCoreItem(d, phase, [reason("user_move_rest", "Dia lliure després de moure la sessió.", "PREF-002")]));
-        }
+      const staying = (d: LocalDate) => items.filter((i) => i.date === d && i.kind !== "rest" && i !== cur && i !== partner);
+      const moved = relocate(cur, toDate, staying(toDate));
+      const back = partner ? relocate(partner, fromDate, staying(fromDate)) : null;
+      if (!moved || (partner && !back)) return null;
+      const out = items.filter((i) => i !== partner && (fromPast || i !== cur) && !(i.date === toDate && i.kind === "rest"));
+      out.push(moved);
+      if (back) out.push(back);
+      if (!fromPast && !out.some((i) => i.date === fromDate)) {
+        out.push(restCoreItem(fromDate, cur.phase, [reason("user_move_rest", "Dia lliure després de moure la sessió.", "PREF-002")]));
       }
-      items.splice(0, items.length, ...rest, ...moved);
-      for (const i of moved) why.set(i.id, [r]);
-      for (const i of [...moving, ...swapping]) why.set(i.id, [r]);
+      items.splice(0, items.length, ...out);
+      for (const i of [cur, moved, ...(partner ? [partner] : []), ...(back ? [back] : [])]) why.set(i.id, [r]);
+      if (fromPast) {
+        rescheduledId = cur.id;
+        // The week keeps the volume it was planned with: a session of this week moved within it is
+        // not missed volume added on top (SAFE-006 compares against the plan as if it had been there).
+        ctx = { ...ctx, previous: { ...prev, items: [...prev.items.filter((i) => i.id !== cur.id && i.id !== moved.id), moved] } };
+      }
+      if (Object.keys(extended).length > 0) ctx = { ...ctx, availabilityOverrides: { ...ctx.availabilityOverrides, ...extended } };
     }
-    core = recountWeeks(childVersion(prev, base.version, items, [], label, createdAt));
+    const events: PlanEvent[] = Object.entries(extended).map(([date, availability]) => ({ type: "availability_change", date, availability, note: "Dia triat en moure una sessió" }));
+    core = recountWeeks(childVersion(prev, base.version, items, events, label, createdAt));
   }
 
   const diff = diffPlans(prev, core, { fromDate: today, why });
   const validation = validatePlan(core, ctx);
   const baseline = new Set(validatePlan(prev, { ...ctx, previous: null }).errors.map(vKey));
-  const issues = validation.errors.filter((v) => !baseline.has(vKey(v)));
+  const introduced = validation.errors.filter((v) => !baseline.has(vKey(v)));
+  // A day the runner chose for a move may break the usual shape of the week (a rest day every 7):
+  // shown, not blocking. Safety, race and past/locked integrity errors still block.
+  const soft = action.type === "move" ? introduced.filter((v) => SOFT_FOR_MOVE.has(v.ruleId)) : [];
+  const issues = introduced.filter((v) => !soft.includes(v));
+  const webItems = toWebItems(core.items, active.items);
+  if (rescheduledId) for (const i of webItems) if (i.id === rescheduledId) i.status = "rescheduled";
   return {
     action,
-    next: { core, items: toWebItems(core.items, active.items), reason: label, source: "user", safetyKey: state.safetyKey },
+    next: { core, items: webItems, reason: label, source: "user", safetyKey: state.safetyKey },
     diff,
     validation,
     issues,
-    warnings: validation.warnings,
+    warnings: [...soft, ...validation.warnings],
     blockedBySafety: validation.blockedBySafety,
     reason: label,
+    extendedDays: Object.keys(extended).sort(),
   };
 }
 
@@ -814,6 +959,23 @@ export function weekDoneDistanceM(activities: Activity[], today: ISODate): numbe
   const we = addDays(ws, 6);
   const runs = activities.filter((a) => a.sport === "run" && a.distanceM != null && a.startLocal.slice(0, 10) >= ws && a.startLocal.slice(0, 10) <= we);
   return runs.length ? runs.reduce((s, a) => s + (a.distanceM as number), 0) : null;
+}
+
+/** Kilometres of a week as they stand: what was really run on each day, and the plan for what is left. */
+export function weekStandingM(items: WebPlanItem[], activities: Activity[], ws: ISODate, today: ISODate): number {
+  let total = 0;
+  for (let n = 0; n < 7; n++) {
+    const date = addDays(ws, n);
+    const runs = activities.filter((a) => a.sport === "run" && a.distanceM != null && a.startLocal.slice(0, 10) === date);
+    if (runs.length > 0) total += runs.reduce((s, a) => s + (a.distanceM as number), 0);
+    else if (date >= today) total += items.filter((i) => i.date === date && i.targetDistanceM != null && i.type !== "race" && !i.blockedBySafety && i.status !== "skipped").reduce((s, i) => s + (i.targetDistanceM as number), 0);
+  }
+  return total;
+}
+
+/** The planned session with work blocks behind a run, if there was one that day. */
+export function keySessionOf(plan: CorePlanVersion | null | undefined, activity: Activity): CorePlanItem | null {
+  return (activity.sport === "run" && plan?.items.find((i) => i.date === activity.startLocal.slice(0, 10) && isKeyRun(i) && i.sessionType !== "test" && i.blockedBySafety !== true)) || null;
 }
 
 export function longestRun(activities: Activity[]): Activity | null {

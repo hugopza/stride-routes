@@ -59,7 +59,7 @@ function EffortForm({ activity, data, onDone }: { activity: Activity; data: Stri
         // Gone by now and nobody says it was strong: a note of that day, not a current pain report.
         const passed = askStill && still === false;
         const momentary = passed && details.severity == null && !hasStopFlag(details) && !details.worsening;
-        const report = momentary ? { pain: false, painNote: t.effort.painGoneNote } : { pain: true, painNote: where, painDetails: details };
+        const report = momentary ? { pain: false, painNote: t.effort.painGoneNote } : { pain: true, painNote: where, painDetails: { ...(post?.painDetails ?? {}), ...details } };
         if (post) await repo.updateCheckin(post.id, report);
         else
           await repo.addCheckin({
