@@ -40,8 +40,10 @@ describe('HEUR-022 a runner who comes back and does every session makes progress
           // Never stuck. The first week back may be the largest of its three, so it is not a step down either.
           const block = (i: number) => x.km.slice(i, i + 3).reduce((a, b) => a + b, 0);
           expect(block(3), at).toBeGreaterThan(Math.min(block(0), km * 3 * 0.6));
-          expect(block(6), at).toBeGreaterThan(Math.min(block(0) * 1.3, km * 3 * 0.6));
-          expect(block(6), at).toBeGreaterThan(Math.min(block(3) * 1.12, km * 3 * 0.6));
+          // These runners have no mark. Since 0.6.0 the average of their threshold sessions gives them no paces,
+          // so the key session stays by effort instead of growing at race pace; the long run still grows.
+          expect(block(6), at).toBeGreaterThan(Math.min(block(0) * 1.28, km * 3 * 0.6));
+          expect(block(6), at).toBeGreaterThan(Math.min(block(3) * 1.08, km * 3 * 0.6));
           // What 10 % steps can reach in a season from the starter week (9 km), or most of what there was.
           expect(x.peak, at).toBeGreaterThanOrEqual(Math.min(km * 0.9, 15.5));
           expect(x.longest, at).toBeGreaterThanOrEqual(Math.min(km * 0.35, 6));

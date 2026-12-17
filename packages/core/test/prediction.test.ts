@@ -256,7 +256,7 @@ describe('prediction: immutable snapshots', () => {
       exponent: 1.07,
     });
     expect(snap.engineVersion).toBe(ENGINE_VERSION);
-    expect(snap.rulesVersion).toBe('0.5.0');
+    expect(snap.rulesVersion).toBe('0.6.0');
     expect(snap.reason).toBe('new_max_test');
     expect(snap.prediction.expectedTimeS).toBeCloseTo(5600.2899, 3);
   });

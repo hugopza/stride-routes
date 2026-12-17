@@ -147,7 +147,8 @@ describe('HEUR-001 an old mark over the race distance does not hide recent train
     const D = '2030-10-01';
     const raws: RawActivity[] = [run(D, 10, '0:00', { id: 'm', avgPace: null, movingTime: 2700, elapsedTime: 2700, declaredKind: 'test', declaredEffort: 'max_test' })];
     for (let n = 20; n <= 140; n += 20) raws.push(run(addDays(D, n), 6, '5:40', { id: `e${n}`, declaredKind: 'easy' }));
-    raws.push(run('2031-02-25', 10, '0:00', { id: 'q', avgPace: null, movingTime: 2500, elapsedTime: 2500, declaredKind: 'quality' }));
+    // Several on different days: one good run does not move form (0.6.0).
+    for (const d of ['2031-02-11', '2031-02-18', '2031-02-25']) raws.push(run(d, 10, '0:00', { id: `q${d}`, avgPace: null, movingTime: 2500, elapsedTime: 2500, declaredKind: 'quality' }));
     const p = predict({ efforts: classify(raws, TODAY), targetDistanceM: 10000, asOf: TODAY });
     expect(p.expectedTimeS!).toBeLessThan(2600);
   });
@@ -186,7 +187,7 @@ describe('third review', () => {
     const mark = (n: number, km: number, s: number) => run(addDays(D, n), km, '0:00', { id: `m${n}`, avgPace: null, movingTime: s, elapsedTime: s, declaredKind: 'test', declaredEffort: 'max_test' });
     const raws: RawActivity[] = [mark(0, 10, 2400), mark(80, 8, 2800)];
     for (let n = 20; n <= 220; n += 20) if (n !== 80) raws.push(run(addDays(D, n), 6, '5:40', { id: `e${n}`, declaredKind: 'easy' }));
-    raws.push(run(addDays(D, 228), 10, '0:00', { id: 'q', avgPace: null, movingTime: 2300, elapsedTime: 2300, declaredKind: 'quality' }));
+    for (const n of [214, 221, 228]) raws.push(run(addDays(D, n), 10, '0:00', { id: `q${n}`, avgPace: null, movingTime: 2300, elapsedTime: 2300, declaredKind: 'quality' }));
     const p = predict({ efforts: classify(raws, addDays(D, 230)), targetDistanceM: 10000, asOf: addDays(D, 230) });
     expect(p.expectedTimeS!).toBeLessThan(2450);
   });

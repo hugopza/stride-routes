@@ -82,11 +82,12 @@ describe('one estimate for paces and prediction (HEUR-001/002)', () => {
     expect(at([base], 34).range!.slowS).toBeGreaterThan(at([base], 5).range!.slowS);
   });
 
-  it('training can only improve it, and needs two runs that agree', () => {
+  it('training can only improve it, and needs three runs that agree, over a week at least', () => {
     const v = T([base], 40);
     expect(T([base, hard('q1', 20, 10, 2500)], 40)).toBe(v);
-    const two = T([base, hard('q1', 20, 10, 2500), hard('q2', 30, 10, 2540)], 40);
-    expect(two).toBeCloseTo(eq(10, 2540), 1);
+    expect(T([base, hard('q1', 20, 10, 2500), hard('q2', 30, 10, 2540)], 40)).toBe(v);
+    expect(T([base, hard('q1', 20, 10, 2500), hard('q2', 25, 10, 2520), hard('q3', 30, 10, 2540)], 40)).toBeCloseTo(eq(10, 2540), 1);
+    expect(T([base, hard('q1', 26, 10, 2500), hard('q2', 28, 10, 2520), hard('q3', 30, 10, 2540)], 40)).toBe(v);
     expect(T([base, hard('q1', 20, 10, 2950), hard('q2', 30, 10, 2960)], 40)).toBe(v);
   });
 
@@ -146,10 +147,12 @@ describe('a mark that gets old does not take the form away', () => {
     }
   });
   it('once the mark is old, recent training counts as it does without one: it can only improve the value, and only on the day of a run', () => {
-    const runs = [...weekly(125), hard('t1', 130, 10, 2700), hard('t2', 140, 10, 2760)];
+    const runs = [...weekly(125), hard('t1', 130, 10, 2700), hard('t2', 135, 10, 2730), hard('t3', 140, 10, 2760)];
     const slow = mark('m1', 0, 5, 1400);
     const alone = T(runs, 141);
-    expect(T([slow, ...runs], 141)).toBeCloseTo(alone, 6);
+    // As good as the slowest of the three that agree: a single one does not set it.
+    expect(T([slow, ...runs], 141)).toBeCloseTo(eq(10, 2760), 1);
+    expect(T([slow, ...runs.slice(0, -1)], 141)).toBeGreaterThan(eq(10, 2760) + 60);
     expect(T([slow, ...runs], 160)).toBeCloseTo(T([slow, ...runs], 141), 6);
     expect(T([mark('m1', 0, 5, 1200), ...runs], 141)).toBeLessThan(alone);
     // While it is recent the mark still rules: one quick run is not a race.

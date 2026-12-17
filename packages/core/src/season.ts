@@ -360,7 +360,7 @@ export function buildSeason(input: SeasonInput, rules: RulesConfig = DEFAULT_RUL
       key: 'season_limited',
       ruleId: RULE_IDS.season,
       params: { peakWeeklyM, aimWeeklyM, peakLongRunM, aimLongRunM },
-      text: `Amb les setmanes que queden i augments prudents s’arriba a uns ${km(peakWeeklyM)} setmanals i una tirada de ${km(peakLongRunM)}; l’orientació per a aquesta distància és de ${km(aimWeeklyM)} i ${km(aimLongRunM)}. L’objectiu no canvia, però els augments no es forcen.`,
+      text: `Si tot va bé, amb les setmanes que queden i augments prudents s’arriba a uns ${km(peakWeeklyM)} setmanals i una tirada de ${km(peakLongRunM)}; l’orientació per a aquesta distància és de ${km(aimWeeklyM)} i ${km(aimLongRunM)}. L’objectiu no canvia, però els augments no es forcen.`,
     });
   }
   return {
@@ -394,7 +394,7 @@ function checkpoints(goal: RaceGoal, weeks: SeasonWeek[], racePace: RacePaceInfo
   const last = goalWeeks[goalWeeks.length - 1];
   if (mid && mid !== last) out.push({ key: 'goal_pace_mid', date: mid.startDate, text: `Uns ${mid.goalPaceMin} min a ${pace} en blocs, amb un esforç de 7 sobre 10 com a màxim i l’últim bloc igual que el primer.` });
   const longWeek = weeks.reduce<SeasonWeek | null>((m, w) => ((w.longRunM ?? 0) > (m?.longRunM ?? 0) ? w : m), null);
-  if (longWeek?.longRunM) out.push({ key: 'long_run', date: longWeek.startDate, text: `Tirada llarga d’uns ${formatDistance(longWeek.longRunM, { decimals: 0 })} acabada amb bones sensacions.` });
-  if (last) out.push({ key: 'goal_pace_last', date: last.startDate, text: `Uns ${last.goalPaceMin} min a ${pace} en blocs llargs sense arribar al límit.` });
+  if (longWeek?.longRunM) out.push({ key: 'long_run', date: longWeek.startDate, text: `Si tot va bé, tirada llarga d’uns ${formatDistance(longWeek.longRunM, { decimals: 0 })}. No és cap obligació: s’hi arriba si el cos assimila les setmanes d’abans, i si se’n perd alguna no es recupera.` });
+  if (last) out.push({ key: 'goal_pace_last', date: last.startDate, text: `Si tot va bé, uns ${last.goalPaceMin} min a ${pace} en blocs llargs sense arribar al límit.` });
   return out.sort((a, b) => a.date.localeCompare(b.date));
 }

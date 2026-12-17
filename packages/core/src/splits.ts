@@ -1,8 +1,9 @@
 /**
  * Per-kilometre splits and work blocks from the per-second recording of a run.
  *
- * Nothing here feeds paces, load or predictions, so it has its own version. The only link with
- * the plan is `assessSessions`: whether the planned blocks came out (HEUR-021).
+ * No pace measured here feeds form, load or predictions, so it has its own version. Two things are
+ * read from it: whether the planned blocks came out (`assessSessions`, HEUR-021) and whether a run
+ * held fast work (`fastWorkS`, for the classification).
  *
  * Pauses: a stop of at least `pauseMinS` (the watch stopped recording, or it did not move) is
  * taken OUT of every time used for pace and reported apart (`pausedS`). Shorter stops stay in:
@@ -509,6 +510,28 @@ function bestSeries(options: Candidate[][], expected: Expected[]): { best: Readi
       return Math.min(c.endS, b.endS) - Math.max(c.startS, b.startS) < b.durationS / 2;
     });
   return { best, ambiguous: layer.some((r) => r.score >= best.score * R.ambiguousShare && elsewhere(r)) };
+}
+
+/**
+ * Seconds run at `maxPace` or faster in stretches of at least `minBoutS`, clearly faster than the
+ * rest of the run. Strides are too short to count, and an even run has nothing that stands out: 0.
+ */
+export function fastWorkS(sections: readonly RunSection[], maxPaceSPerKm: number, o: { minBoutS: number; minContrast: number; minRestShare: number }): number {
+  const fast = (s: RunSection) => s.distanceM > 0 && (s.durationS / s.distanceM) * 1000 <= maxPaceSPerKm;
+  const bouts: Array<{ t: number; d: number; end: number }> = [];
+  for (const s of sections.filter(fast)) {
+    const last = bouts[bouts.length - 1];
+    if (last && s.startS - last.end <= SPLIT_RULES.blocks.bridgePauseS) {
+      last.t += s.durationS;
+      last.d += s.distanceM;
+      last.end = s.startS + s.durationS;
+    } else bouts.push({ t: s.durationS, d: s.distanceM, end: s.startS + s.durationS });
+  }
+  const total = sections.reduce((a, s) => ({ t: a.t + s.durationS, d: a.d + s.distanceM }), { t: 0, d: 0 });
+  const quick = bouts.reduce((a, b) => ({ t: a.t + b.t, d: a.d + b.d }), { t: 0, d: 0 });
+  const rest = { t: total.t - quick.t, d: total.d - quick.d };
+  if (rest.t < total.t * o.minRestShare || rest.d <= 0) return 0;
+  return bouts.filter((b) => b.t >= o.minBoutS && (b.d / b.t) * (1 - o.minContrast) >= rest.d / rest.t).reduce((a, b) => a + b.t, 0);
 }
 
 /**

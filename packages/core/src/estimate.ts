@@ -1,6 +1,6 @@
 import type { ClassifiedActivity, InactivityPeriod, LocalDate, RulesConfig } from './types';
 import { DEFAULT_RULES } from './rules';
-import { addDays, diffDays } from './dates';
+import { addDays, diffDays, maxDate } from './dates';
 
 /**
  * One estimate of current form, used by the paces and by the race prediction (HEUR-002).
@@ -34,6 +34,11 @@ export interface FormOptions {
   confirmedInactivity?: InactivityPeriod[];
   /** Days with illness, heat or marked fatigue: those runs say nothing about form. */
   excludeDates?: LocalDate[];
+  /**
+   * Start of the plan. The hard runs up to that day form the reading it starts from, as good as the
+   * best of them; from then on form only goes up with a mark or with several runs that agree.
+   */
+  startedOn?: LocalDate | null;
 }
 
 /** Time for a training run (short stops ignored) or a mark (timed on the clock). */
@@ -121,6 +126,8 @@ export function formEstimate(activities: ClassifiedActivity[], asOf: LocalDate, 
   let measuredUntil: LocalDate | null = null;
   let steppedDown = false;
   let lastMark: LocalDate | null = null;
+  /** Day form was seen to go down: what was run before it does not bring it back up. */
+  let dropped: LocalDate | null = null;
   const training: Effort[] = [];
   const value = () => toRef({ t: (s as FormEstimate).timeS, d: (s as FormEstimate).distanceM });
   const scale = (f: number) => {
@@ -138,6 +145,7 @@ export function formEstimate(activities: ClassifiedActivity[], asOf: LocalDate, 
       (a) =>
         a.sport === 'run' &&
         (a.classification.kind === 'easy' || a.classification.kind === 'long') &&
+        !a.classification.mixedPace &&
         !a.stoppedEarly &&
         a.avgHrBpm !== null &&
         a.paceSPerKm !== null &&
@@ -163,6 +171,26 @@ export function formEstimate(activities: ClassifiedActivity[], asOf: LocalDate, 
     return { pct: median(bad.map((c) => c.pct)), ids: bad.map((c) => c.id) };
   };
 
+  /**
+   * What several hard runs on different days agree on (`training.agreeRuns` of them over at least
+   * `agreeSpanDays`): the slowest of the best ones, so every one of them is as good. Against a mark
+   * that still holds, a stricter exponent keeps a quick short run from counting as a race.
+   */
+  const consistent = (on: LocalDate, distanceM: number, after: LocalDate | null, strict: boolean): { x: Effort; v: number } | null => {
+    const best = new Map<LocalDate, { x: Effort; v: number }>();
+    for (const x of training) {
+      if (diffDays(on, x.date) > P.training.windowDays || (after !== null && x.date <= after)) continue;
+      const v = Math.max(x.t * Math.pow(distanceM / x.d, k), strict ? x.t * Math.pow(distanceM / x.d, P.training.floorK) : 0);
+      if (v < (best.get(x.date)?.v ?? Infinity)) best.set(x.date, { x, v });
+    }
+    const rows = [...best.values()].sort((a, b) => a.v - b.v);
+    for (let n = P.training.agreeRuns; n <= rows.length; n++) {
+      const days = rows.slice(0, n).map((r) => r.x.date).sort();
+      if (diffDays(days[n - 1] as LocalDate, days[0] as LocalDate) >= P.training.agreeSpanDays) return rows[n - 1] as { x: Effort; v: number };
+    }
+    return null;
+  };
+
   const breaks = (opts.confirmedInactivity ?? []).filter((b) => b.to <= asOf && diffDays(b.to, b.from) + 1 > P.break.freeDays);
   type Ev = { date: LocalDate; order: number; run: () => void };
   const events: Ev[] = [];
@@ -174,6 +202,7 @@ export function formEstimate(activities: ClassifiedActivity[], asOf: LocalDate, 
         if (!s || s.lastEvidenceDate >= b.to) return;
         scale(1 + Math.min(P.break.maxPct, (diffDays(b.to, b.from) + 1 - P.break.freeDays) * P.break.pctPerDay) / 100);
         s.reasons.push('confirmed_break');
+        dropped = b.to;
       },
     });
   }
@@ -218,7 +247,18 @@ export function formEstimate(activities: ClassifiedActivity[], asOf: LocalDate, 
         if (s === null || s.basis === 'training' || s.basis === 'estimate' || oldMark) {
           // Training shows what the runner can do at least: between the fastest one and, of those
           // close to it, the one nearest to the distance.
-          const pool = training.filter((x) => diffDays(e.date, x.date) <= P.maxAgeDays);
+          // Once there is a value, one good day does not move it: it takes several, on different days.
+          const starting = opts.startedOn ? e.date <= opts.startedOn : !oldMark && diffDays(e.date, (training[0] as Effort).date) <= P.training.startDays;
+          if (s !== null && s.basis !== 'estimate' && !starting) {
+            const agreed = consistent(e.date, ref, s.basis === 'training' ? dropped : maxDate(dropped, s.lastEvidenceDate), false);
+            if (agreed && agreed.v < value() - 1e-9) {
+              set(agreed.x, 'training', 'training');
+              scale(agreed.v / toRef(agreed.x));
+            }
+            return;
+          }
+          const pool = training.filter((x) => diffDays(e.date, x.date) <= P.maxAgeDays && (dropped === null || x.date > dropped));
+          if (pool.length === 0) return;
           const fastest = pool.reduce((m, x) => (toRef(x) < toRef(m) ? x : m));
           const ratio = (x: Effort) => Math.max(ref / x.d, x.d / ref);
           const near = pool.filter((x) => toRef(x) <= toRef(fastest) * (1 + P.training.clusterPct / 100)).sort((a, b) => ratio(a) - ratio(b))[0] as Effort;
@@ -229,15 +269,9 @@ export function formEstimate(activities: ClassifiedActivity[], asOf: LocalDate, 
           }
           return;
         }
-        // With a mark, training can only improve it, and only when two runs agree. A stricter
-        // exponent keeps a quick short run from counting as a race.
+        // With a mark, training can only improve it, and only when several runs agree.
         const cur = s as FormEstimate;
-        const asMark = (x: Effort) => Math.max(x.t * Math.pow(cur.distanceM / x.d, k), x.t * Math.pow(cur.distanceM / x.d, P.training.floorK));
-        const recent = training
-          .filter((x) => diffDays(e.date, x.date) <= P.training.windowDays && x.date > cur.lastEvidenceDate)
-          .map((x) => ({ x, v: asMark(x) }))
-          .sort((a, b) => a.v - b.v);
-        const second = recent[1];
+        const second = consistent(e.date, cur.distanceM, maxDate(dropped, cur.lastEvidenceDate), true);
         // While a worse mark waits, agreeing training also limits how bad it can turn out to be.
         if (second && cur.pending) {
           const shown = second.v * Math.pow(cur.pending.distanceM / cur.distanceM, k);
@@ -270,6 +304,7 @@ export function formEstimate(activities: ClassifiedActivity[], asOf: LocalDate, 
           scale(1 + Math.min(C.maxPct, bad.pct / 2) / 100);
           s.reasons.push('comparable_runs');
         }
+        dropped = c.date;
         s.askControl = true;
         s.usedIds.push(...bad.ids);
         steppedDown = true; // once, until a mark says more

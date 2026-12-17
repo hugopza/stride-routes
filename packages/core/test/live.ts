@@ -1,12 +1,12 @@
 import { addDays, diffDays, WEEKDAYS } from '../src/dates';
 import { classifyActivities, dedupeActivities, deriveFitnessProfile, markFatiguedEfforts, normalizeActivities } from '../src/fitness';
 import { DEFAULT_PREFERENCES } from '../src/library';
-import { computeLoad } from '../src/load';
+import { computeLoad, evaluateRecovery, plannedDistance } from '../src/load';
 import { assessSessions } from '../src/outcomes';
 import { predict } from '../src/prediction';
-import { workMinutes } from '../src/rolling';
+import { isKeyRun, workMinutes } from '../src/rolling';
 import { DEFAULT_RULES } from '../src/rules';
-import { generatePlan } from '../src/training';
+import { easyWeekBackOver, generatePlan, givesBackMore } from '../src/training';
 import { replan } from '../src/versions';
 import { validatePlan } from '../src/validator';
 import type { CheckIn, LocalDate, PlanEvent, PlanInput, PlanItem, PlanVersion, Prediction, RaceGoal, RawActivity, WeeklyAvailability, Weekday } from '../src/types';
@@ -74,8 +74,12 @@ export interface LiveOptions {
   lostWeek?: number;
   /** Days of the season on which the plan is built again from nothing instead of replanned. */
   rebuild?: (n: number) => boolean;
+  /** As the app does: when a restriction ends the plan from before a short pause comes back, or a new one is made. */
+  app?: boolean;
   failKeys?: number[];
   stopAfter?: number;
+  /** Share of the planned distance really run (1 = as planned). */
+  share?: (i: PlanItem, n: number) => number;
   /** Sessions the runner never does. */
   skip?: (i: PlanItem) => boolean;
   checkIns?: (n: number, date: LocalDate) => CheckIn[];
@@ -105,36 +109,53 @@ export function live(r: Runner, o: LiveOptions = {}): Lived {
   let plan: PlanVersion | null = null;
   let events: PlanEvent[] = [];
   let keys = 0;
+  const kept: Array<{ plan: PlanVersion; flags: string[] }> = [];
   for (let date = begin, n = 0; date <= race && n <= (o.stopAfter ?? Infinity); date = addDays(date, 1), n++) {
     checkIns.push(...(o.checkIns?.(n, date) ?? []));
-    const kept = dedupeActivities(normalizeActivities(raws)).kept;
-    const aim = { targetDistanceM: goal.distanceM };
-    const rough = deriveFitnessProfile(classifyActivities(kept, { asOf: date }), date, DEFAULT_RULES, aim);
-    const seen = markFatiguedEfforts(classifyActivities(kept, { asOf: date, thresholdPaceSPerKm: rough.thresholdPaceSPerKm }));
+    const unique = dedupeActivities(normalizeActivities(raws)).kept;
+    const aim = { targetDistanceM: goal.distanceM, startedOn: begin };
+    // As the app does: what was planned helps to know what a run was.
+    const wanted = Object.fromEntries((plan?.items ?? []).flatMap((i) => (i.run && isKeyRun(i) && i.sessionType !== 'test' && i.blockedBySafety !== true && i.date < date ? [[i.date, i.run]] : [])));
+    const rough = deriveFitnessProfile(classifyActivities(unique, { asOf: date, planned: wanted }), date, DEFAULT_RULES, aim);
+    const seen = markFatiguedEfforts(classifyActivities(unique, { asOf: date, thresholdPaceSPerKm: rough.thresholdPaceSPerKm, planned: wanted }));
     const input: PlanInput = {
       startDate: date,
       createdAt: `${date}T06:00:00Z`,
       goal,
       availability,
       preferences,
-      load: computeLoad(seen, date, DEFAULT_RULES, { confirmedInactivity: o.inactivity as never }),
+      load: computeLoad(seen, date, DEFAULT_RULES, { confirmedInactivity: o.inactivity as never, planned: plan ? plannedDistance(plan.items) : null }),
       ...(o.inactivity ? { confirmedInactivity: o.inactivity as never } : {}),
       fitness: deriveFitnessProfile(seen, date, DEFAULT_RULES, aim),
       checkIns: [...checkIns],
       outcomes: plan ? assessSessions({ items: plan.items.filter((i) => i.date < date), activities: seen, checkIns, asOf: date }) : [],
     };
     let before: PlanVersion | null = null;
+    const rec = evaluateRecovery(checkIns, date, DEFAULT_RULES, { runDates: input.load.runDates, runStarts: input.load.runStarts });
+    const flags = [rec.hold.active && 'hold', rec.runningSuspended && 'stop', rec.maxRunMinutes !== null && 'max', rec.durationFactor < 1 && 'short', rec.qualityPaused && 'quality', rec.intensityPaused && 'mild', (rec.noHardUntil || rec.reduceLegsUntil) && 'soft'].filter((x): x is string => typeof x === 'string');
+    const was = kept[kept.length - 1]?.flags ?? [];
+    const lifted = o.app === true && rec.status !== 'stop' && was.some((f) => f !== 'soft' && !flags.includes(f));
+    const pause = lifted && flags.length === 0 ? kept.slice().reverse().find((k) => k.flags.length === 0) : undefined;
+    if (plan && pause && diffDays(date, pause.plan.startDate) <= 7) {
+      const now: PlanVersion = plan;
+      plan = { ...pause.plan, id: now.id, version: now.version, items: [...now.items.filter((i) => i.date < date), ...pause.plan.items.filter((i) => i.date >= date)] };
+    }
+    const again = (from: PlanVersion): PlanVersion => {
+      const past: PlanItem[] = from.items.filter((i) => i.date < date);
+      const g = generatePlan({ ...input, priorItems: past.filter((i) => i.date >= addDays(date, -7)), anchor: from.summary.anchor ?? null });
+      return { ...g, version: from.version + 1, items: [...past, ...g.items] };
+    };
+    const back: PlanVersion | null = plan && o.app === true && !lifted && rec.status === 'ok' && easyWeekBackOver(input, plan.startDate) ? again(plan) : null;
     if (!plan) plan = generatePlan(input);
-    else if (o.rebuild?.(n)) {
-      const past: PlanItem[] = plan.items.filter((i) => i.date < date);
-      const g = generatePlan({ ...input, priorItems: past.filter((i) => i.date >= addDays(date, -7)), anchor: plan.summary.anchor ?? null });
-      plan = { ...g, version: plan.version + 1, items: [...past, ...g.items] };
-    } else {
+    else if (back !== null && givesBackMore(back, plan, date)) plan = back;
+    else if ((lifted && !(pause && diffDays(date, pause.plan.startDate) <= 7)) || o.rebuild?.(n)) plan = again(plan);
+    else {
       before = plan;
       plan = replan({ previous: plan, events, input, today: date, createdAt: input.createdAt }).version;
     }
     events = [];
     const current: PlanVersion = plan;
+    kept.push({ plan: current, flags });
     const errors = validatePlan(current, { availability, preferences, goal, load: input.load, checkIns, today: date, previous: before }).errors.map((e) => `${date} ${e.ruleId} ${e.message}`);
     // Every seven-day window that touches today or a planned day, against the four before it.
     const planned = new Map<LocalDate, number>();
@@ -155,7 +176,7 @@ export function live(r: Runner, o: LiveOptions = {}): Lived {
       over = Math.max(over, Math.min(ahead, sum(end) - Math.max(best * 1.2, best + 1500)));
       if (best >= 8000) jump = Math.max(jump, sum(end) / best - 1);
     }
-    out.days.push({ date, plan: current, errors, over, jump, prediction: predict({ efforts: seen, targetDistanceM: goal.distanceM, asOf: date, goalTimeS: goal.targetTimeS, raceDate: race, load: input.load }) });
+    out.days.push({ date, plan: current, errors, over, jump, prediction: predict({ efforts: seen, targetDistanceM: goal.distanceM, asOf: date, goalTimeS: goal.targetTimeS, raceDate: race, load: input.load, startedOn: begin }) });
     out.input = input;
 
     for (const i of current.items.filter((x) => x.date === date && x.kind === 'run' && x.blockedBySafety !== true)) {
@@ -166,12 +187,13 @@ export function live(r: Runner, o: LiveOptions = {}): Lived {
         continue;
       }
       const failed = key && (o.failKeys?.includes(keys) === true || rnd() < (o.fail ?? 0));
-      const m = (i.distanceM as number) * (failed ? 0.65 : 1);
+      const share = failed ? 0.65 : (o.share?.(i, n) ?? 1);
+      const m = (i.distanceM as number) * share;
       if (i.sessionType === 'test' && !failed) {
         const km = (i.run!.blocks.find((b) => b.workDistanceM)!.workDistanceM as number) / 1000;
         add(date, km, r.abil * Math.pow(km / 10, 1.07), { avgHr: 176, declaredKind: 'test', declaredEffort: 'max_test', rpe: 10 });
         if (m / 1000 - km > 0.5) add(date, m / 1000 - km, (m / 1000 - km) * easy, { start: `${date}T18:30:00Z`, rpe: 3 });
-      } else add(date, m / 1000, i.durationMin * 60 * (failed ? 0.65 : 1), { avgHr: key ? 165 : Math.round(50 + 96 * (easy / ((i.durationMin * 60) / (i.distanceM as number) * 1000))), rpe: failed ? 10 : key ? 7 : 3, stoppedEarly: failed });
+      } else add(date, m / 1000, i.durationMin * 60 * share, { avgHr: key ? 165 : Math.round(50 + 96 * (easy / ((i.durationMin * 60) / (i.distanceM as number) * 1000))), rpe: failed ? 10 : key ? 7 : 3, stoppedEarly: failed });
       note(date, m);
       out.done.push({ date, item: i, distanceM: m, failed });
     }

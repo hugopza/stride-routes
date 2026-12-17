@@ -29,7 +29,7 @@ const sum7 = (s: DaySeries, end: LocalDate) => {
  * weeks before the first run) has no full window to compare with yet: the first week may reach
  * the starter volume, and the second one is compared with the first.
  */
-export function rollingCapM(series: DaySeries, end: LocalDate, rules: RulesConfig = DEFAULT_RULES): number {
+export function rollingCapM(series: DaySeries, end: LocalDate, rules: RulesConfig = DEFAULT_RULES, /** No step up: at most what one of the four windows held. */ hold = false): number {
   const R = rules.training.rolling;
   let ref = 0;
   for (let w = 1; w <= R.compareWindows; w++) ref = Math.max(ref, sum7(series, addDays(end, -7 * w)));
@@ -46,7 +46,7 @@ export function rollingCapM(series: DaySeries, end: LocalDate, rules: RulesConfi
   const since = first === null ? 0 : diffDays(end, first);
   if (since < 7) return Math.max(rules.training.starterWeeklyM, ref * (1 + R.maxPct / 100), ref + R.minStepM);
   if (since < 14) ref = Math.max(ref, sum7(series, addDays(first as LocalDate, 6)));
-  return Math.max(ref * (1 + R.maxPct / 100), ref + R.minStepM);
+  return hold ? ref : Math.max(ref * (1 + R.maxPct / 100), ref + R.minStepM);
 }
 
 export const windowM = sum7;
@@ -58,6 +58,9 @@ export function isNewcomer(load: Pick<LoadSummary, 'runByDate'>, today: LocalDat
   for (const d of dates) if (first === null || diffDays(d, dates[dates.indexOf(d) - 1] as LocalDate) >= 28) first = d;
   return first === null || diffDays(today, dates[dates.length - 1] as LocalDate) >= 28 || diffDays(today, first) < 14;
 }
+
+/** Four weeks without running before a date: the cap starts again from the week that begins there. */
+export const startsAnew = (load: Pick<LoadSummary, 'runByDate'>, date: LocalDate): boolean => !Array.from({ length: 28 }, (_, k) => load.runByDate[addDays(date, -1 - k)] ?? 0).some((m) => m > 0);
 
 /** Most metres in seven days, among the four weeks before `today`. */
 export function bestRecentWindowM(load: Pick<LoadSummary, 'runByDate'>, today: LocalDate): number {
@@ -108,18 +111,25 @@ export function withSpec(item: PlanItem, spec: RunSessionSpec, why: Reason): Pla
   };
 }
 
-/** The same session with the paces of today, or null when none moves 1 % or more. */
-export function withPaces(spec: RunSessionSpec, paces: Partial<Record<PaceZone, Range | null>>): RunSessionSpec | null {
+/**
+ * The same session with the paces of today, or null when none moves 1 % or more. `gone`: there is
+ * no evidence left for any pace, so the ones it had are taken off and it goes by effort.
+ */
+export function withPaces(spec: RunSessionSpec, paces: Partial<Record<PaceZone, Range | null>>, gone = false): RunSessionSpec | null {
   let moved = false;
   const now = (zone: PaceZone, old: Range | null): Range | null => {
     const p = paces[zone] ?? null;
+    if (gone && !p && old && zone !== 'goal') {
+      moved = true;
+      return null;
+    }
     if (!p || (old && Math.abs((p.min + p.max) / (old.min + old.max) - 1) < 0.01)) return old;
     moved = true;
     return p;
   };
   const main = SESSION_LIBRARY[spec.type].continuous ? (spec.blocks[0]?.zone ?? 'easy') : null;
   const blocks = spec.blocks.map((b) => ({ ...b, paceSPerKm: b.paceSPerKm === null && b.zone === 'test' ? null : now(b.zone, b.paceSPerKm) }));
-  const paceSPerKm = main ? (blocks[0]?.paceSPerKm ?? spec.paceSPerKm) : spec.paceSPerKm;
+  const paceSPerKm = main ? (blocks[0]?.paceSPerKm ?? (gone ? null : spec.paceSPerKm)) : now('easy', spec.paceSPerKm); // warm-up and cool-down
   return moved ? { ...spec, blocks, paceSPerKm } : null;
 }
 
@@ -172,17 +182,18 @@ export function shortenKey(item: PlanItem, limits: { maxDistanceM?: number; maxW
  */
 export function fitRolling(
   items: PlanItem[],
-  o: { load: Pick<LoadSummary, 'runByDate' | 'asOf'>; /** Days before `today`, for those the load does not cover. */ past?: PlanItem[]; /** Volume the plan wants for the seven days ending on a date. */ targetM?: (end: LocalDate) => number; today: LocalDate; from?: LocalDate; end: LocalDate; weeklyM: number; ctx: RebuildContext; onChange?: (before: PlanItem, after: PlanItem | null, why: Reason) => void },
+  o: { load: Pick<LoadSummary, 'runByDate' | 'asOf'>; /** Days before `today`, for those the load does not cover. */ past?: PlanItem[]; /** Volume the plan wants for the seven days ending on a date. */ targetM?: (end: LocalDate) => number; today: LocalDate; from?: LocalDate; end: LocalDate; weeklyM: number; ctx: RebuildContext; /** The last key session was not assimilated: no step up in the windows ending until then. */ holdUntil?: LocalDate | null; onChange?: (before: PlanItem, after: PlanItem | null, why: Reason) => void },
 ): PlanItem[] {
   const { ctx, today, end } = o;
   const { rules } = ctx;
   const R = rules.training.rolling;
   const from = o.from ?? today;
+  const held = (d: LocalDate) => Boolean(o.holdUntil && d <= o.holdUntil);
   const easyMin = minEasyM(o.weeklyM, ctx.easyPaceSPerKm, rules);
   const past = (o.past ?? []).filter((i) => i.date < today);
   let out = items.slice();
   const changed = new Map<string, Reason>();
-  const why = (cap: number): Reason => ({
+  const why = (cap: number, hold = false): Reason => hold ? { key: 'assimilation_hold', ruleId: RULE_IDS.sessionOutcome, text: 'Sense augmentar els quilòmetres uns dies: el cos encara no ha assimilat l’última sessió de ritme.' } : ({
     key: 'rolling_cap',
     ruleId: RULE_IDS.rollingLoad,
     text: `Ajustada perquè cap període de 7 dies passi de ${formatDistance(cap)}: com a màxim un ${R.maxPct} % o ${formatDistance(R.minStepM)} més que el millor dels quatre anteriors.`,
@@ -200,10 +211,10 @@ export function fitRolling(
   for (let d = from; d <= end; d = addDays(d, 1)) {
     for (let guard = 0; guard < 30; guard++) {
       const series = loadSeries(o.load, [...past, ...out], today);
-      const cap = Math.min(rollingCapM(series, d, rules), o.targetM?.(d) ?? Infinity);
+      const cap = Math.min(rollingCapM(series, d, rules, held(d)), o.targetM?.(d) ?? Infinity);
       const over = sum7(series, d) - cap;
       if (over <= rules.validator.distanceToleranceM) break;
-      const r = why(cap);
+      const r = why(cap, held(d) && sum7(series, d) <= rollingCapM(series, d, rules) + rules.validator.distanceToleranceM);
       const inWin = out.filter((i) => i.kind === 'run' && !i.locked && i.blockedBySafety !== true && i.run && i.date >= from && i.date > addDays(d, -7) && i.date <= d && !(i.date === today && (o.load.runByDate[today] ?? 0) > 0));
       const easies = inWin.filter((i) => SESSION_LIBRARY[i.run!.type].continuous && i.sessionType !== 'long').sort((a, b) => (b.distanceM ?? 0) - (a.distanceM ?? 0) || b.date.localeCompare(a.date));
       const longs = inWin.filter((i) => i.sessionType === 'long').sort((a, b) => b.date.localeCompare(a.date));
@@ -252,7 +263,7 @@ export function fitRolling(
   if (changed.size === 0) return out;
 
   // Trimming day by day may take more than needed: give back what fits under every window.
-  const capAt = (series: DaySeries, d: LocalDate) => Math.min(rollingCapM(series, d, rules), o.targetM?.(d) ?? Infinity) + rules.validator.distanceToleranceM;
+  const capAt = (series: DaySeries, d: LocalDate) => Math.min(rollingCapM(series, d, rules, held(d)), o.targetM?.(d) ?? Infinity) + rules.validator.distanceToleranceM;
   const fits = (list: PlanItem[], before: PlanItem[]) => {
     const now = loadSeries(o.load, [...past, ...list], today);
     const was = loadSeries(o.load, [...past, ...before], today);
@@ -289,6 +300,48 @@ export function fitRolling(
       out = list;
       break;
     }
+  }
+  // A very small week that lost a run: with one run of the usual length left, the next week is
+  // compared with it and never grows. The same cap holds the lost run, shorter, when the one
+  // before or after it also gives way a little.
+  const open = (i: PlanItem | undefined): i is PlanItem => Boolean(i && i.kind === 'run' && i.run && !i.locked && i.blockedBySafety !== true && !isKeyRun(i) && i.date >= from && !(i.date === today && (o.load.runByDate[today] ?? 0) > 0));
+  const brief = (i: PlanItem, m: number): PlanItem | null => {
+    const spec = buildRunSession('easy', { paces: ctx.paces, easyPaceSPerKm: ctx.easyPaceSPerKm, targetDistanceM: m, maxMinutes: i.durationMin, minMinutes: R.splitMinutes, rules });
+    return spec && spec.estDistanceM >= rules.training.minRunM ? withSpec(i, spec, changed.get(i.id) as Reason) : null;
+  };
+  /** The first run in a month is the one the next ones are measured by: it is not made tiny. */
+  const measured = (i: PlanItem, series: DaySeries) => Array.from({ length: rules.load.sessionSpike.windowDays }, (_, k) => series(addDays(i.date, -1 - k))).some((m) => m >= minEasyM(0, ctx.easyPaceSPerKm, rules));
+  // After four empty weeks the cap already starts from the first week back (`rollingCapM`): nothing to split.
+  const next = out.filter((i) => i.kind === 'run' && i.date >= today).map((i) => i.date).sort()[0];
+  const fresh = next !== undefined && startsAnew(o.load, next);
+  for (const lost of fresh ? [] : items.filter((i) => open(i) && !out.some((x) => x.id === i.id))) {
+    const series = loadSeries(o.load, [...past, ...out], today);
+    if (rollingCapM(series, lost.date, rules) >= rules.training.starterWeeklyM && sum7(series, addDays(lost.date, 6)) >= rules.training.starterWeeklyM) continue;
+    if (!measured(lost, series)) continue;
+    const runs = out.filter((i) => i.kind === 'run');
+    const near = [undefined, runs.filter((i) => i.date < lost.date).pop(), runs.find((i) => i.date > lost.date)].filter((i, k) => k === 0 || (open(i) && measured(i, series)));
+    let best: { list: PlanItem[]; gain: number; other?: PlanItem } | null = null;
+    for (const other of near) {
+      const size = other?.distanceM ?? 0;
+      for (let y = other ? floor100(size - 1) : 0; y >= (other ? rules.training.minRunM : 0); y -= 100) {
+        if (other && !changed.has(other.id)) changed.set(other.id, why(rollingCapM(series, other.date, rules)));
+        const cut = other ? brief(other, y) : null;
+        if (other && !cut) break;
+        for (let m = floor100(lost.distanceM ?? 0); m >= rules.training.minRunM; m -= 100) {
+          if (m - (size - y) <= (best?.gain ?? 0)) break;
+          const back = brief(lost, m);
+          if (!back) break;
+          const gain = (back.distanceM ?? 0) + (cut?.distanceM ?? 0) - size;
+          if (gain <= (best?.gain ?? 0)) break;
+          const list = [...out.filter((i) => i !== other), ...(cut ? [cut] : []), back].sort((x, z) => x.date.localeCompare(z.date));
+          if (!fits(list, out)) continue;
+          best = { list, gain, ...(other ? { other } : {}) };
+          break;
+        }
+        if (!other) break;
+      }
+    }
+    if (best) out = best.list;
   }
   for (const orig of items) {
     const now = out.find((i) => i.id === orig.id) ?? null;

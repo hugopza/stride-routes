@@ -1,4 +1,4 @@
-import type { CheckIn, ClassifiedActivity, LocalDate, PlanItem, Reason, RulesConfig, SessionOutcome, SessionStatus, SessionType } from './types';
+import type { Assimilation, CheckIn, ClassifiedActivity, LocalDate, PlanItem, Reason, RulesConfig, SessionOutcome, SessionStatus, SessionType } from './types';
 import { DEFAULT_RULES, RULE_IDS } from './rules';
 import { addDays, diffDays } from './dates';
 import { SESSION_LIBRARY, buildRunSession } from './library';
@@ -17,6 +17,8 @@ export interface AssessInput {
   asOf: LocalDate;
   /** `evaluateWorkBlocks` per activity id, when the run has its detail. */
   blocks?: Record<string, WorkBlocksResult | null | undefined>;
+  /** Effort of the work blocks alone per activity id, when the runner gave it. The effort of the whole run is another thing. */
+  blockRpe?: Record<string, number | null | undefined>;
 }
 
 /**
@@ -46,24 +48,76 @@ export function assessSessions(input: AssessInput, rules: RulesConfig = DEFAULT_
     else if (i.blockedBySafety === true || i.date === asOf) continue;
     // Cut short by a discomfort the runner has set aside: it says nothing about the work.
     if (a && (input.checkIns ?? []).some((c) => c.date === a.localDate && c.hadPainSetAside) && cutShort(i, a, O)) continue;
-    const status: SessionStatus = a === null ? (pain ? 'paused_for_pain' : 'not_recorded') : judge(i, a, pain, input.blocks?.[a.id] ?? null, O);
+    const status: SessionStatus = a === null ? (pain ? 'paused_for_pain' : 'not_recorded') : judge(i, a, pain, input.blocks?.[a.id] ?? null, input.blockRpe?.[a.id] ?? null, O);
     out.push({ itemId: i.id, date: a?.localDate ?? i.date, sessionType: i.sessionType as SessionType, isKey: isKey(i), status, workMin: Math.round(workMinutes(i) * 10) / 10, activityId: a?.id ?? null });
   }
-  return out;
+  return out.map((o, n) => (o.isKey && o.activityId !== null ? { ...o, assimilated: assimilation(o, out.slice(n + 1).find((x) => x.isKey) ?? null, input, rules) } : o));
 }
 
-const cutShort = (i: PlanItem, a: ClassifiedActivity, O: RulesConfig['training']['outcomes']) => a.stoppedEarly || (a.distanceM !== null && i.distanceM !== null && a.distanceM < i.distanceM * O.cutShortShare);
+/**
+ * How the body took a key session, apart from having done it: answers and pain of the next days,
+ * effort and heart rate of the next easy run against the usual ones, and the next key session.
+ * A single weak sign is a normal day after hard work: it decides nothing.
+ */
+function assimilation(o: SessionOutcome, next: SessionOutcome | null, input: AssessInput, rules: RulesConfig): Assimilation {
+  const R = rules.training.outcomes.response;
+  const C = rules.prediction.comparable;
+  const { asOf } = input;
+  let good = false;
+  let weak = 0;
+  const answers = (input.checkIns ?? []).filter((c) => c.date >= o.date && c.date <= addDays(o.date, R.days) && c.date <= asOf && (next === null || c.date < next.date));
+  if (answers.some((c) => c.pain && (c.pain.severity ?? 1) > 0)) return 'no';
+  if (next && (next.status === 'failed' || next.status === 'cut_short' || next.status === 'paused_for_pain')) return 'no';
+  const L = rules.load;
+  const poor = (c: CheckIn) => (c.fatigue ?? 0) >= L.poorRecoveryFatigueMin || (c.legFatigue ?? 0) >= L.poorRecoveryLegFatigueMin || (c.mood ?? 5) <= 2;
+  weak += new Set(answers.filter(poor).map((c) => c.date)).size;
+  good ||= answers.some((c) => c.date > o.date && (c.mood ?? 0) >= R.goodMood && !poor(c)) || next?.status === 'done';
+  const easy = input.activities.filter((a) => isRun(a) && a.localDate !== null && (a.classification.kind === 'easy' || a.classification.kind === 'long') && !a.classification.mixedPace);
+  const after = easy.filter((a) => (a.localDate as string) > o.date && (a.localDate as string) <= addDays(o.date, R.easyRunDays) && (a.localDate as string) <= asOf && (next === null || (a.localDate as string) < next.date)).sort((a, b) => (a.localDate as string).localeCompare(b.localDate as string))[0];
+  if (after) {
+    const felt = rpeMid(after.rpe);
+    if (felt !== null) {
+      if (felt >= R.easyRpeHigh) weak++;
+      else if (felt <= rules.fitness.zones.rpe.easy.max) good = true;
+    }
+    // Heartbeats per kilometre, only at a heart rate like the usual one: slower on purpose says nothing.
+    const beats = (a: ClassifiedActivity) => (a.avgHrBpm !== null && a.paceSPerKm !== null && (a.movingTimeS ?? 0) >= C.minMinutes * 60 ? { cost: a.avgHrBpm * a.paceSPerKm, hr: a.avgHrBpm } : null);
+    const base = easy.filter((a) => (a.localDate as string) < o.date && diffDays(o.date, a.localDate as LocalDate) <= R.baselineDays).map(beats).filter((b): b is { cost: number; hr: number } => b !== null);
+    const now = beats(after);
+    if (now && base.length >= R.baselineRuns) {
+      const mid = (xs: number[]) => xs.sort((a, b) => a - b)[xs.length >> 1] as number;
+      const dearer = (now.cost / mid(base.map((b) => b.cost)) - 1) * 100;
+      if (dearer >= C.slowerPct && now.hr >= mid(base.map((b) => b.hr)) * C.sameHrShare) weak++;
+      else if (dearer <= C.slowerPct / 2) good = true;
+    }
+  }
+  return weak >= R.weakSigns ? 'no' : good && weak === 0 ? 'yes' : 'unknown';
+}
 
-function judge(i: PlanItem, a: ClassifiedActivity, pain: boolean, blocks: WorkBlocksResult | null, O: RulesConfig['training']['outcomes']): SessionStatus {
+/**
+ * A key session was not assimilated: weekly volume takes no step up until this date. A later one
+ * that was ends it; a later one nobody knows about does not.
+ */
+export function growthHeldUntil(outcomes: SessionOutcome[] | null | undefined, today: LocalDate, rules: RulesConfig = DEFAULT_RULES): LocalDate | null {
+  const last = (outcomes ?? []).filter((x) => x.isKey && x.date <= today && (x.assimilated === 'yes' || x.assimilated === 'no')).sort((a, b) => a.date.localeCompare(b.date)).pop();
+  const until = last?.assimilated === 'no' ? addDays(last.date, rules.training.outcomes.response.holdDays) : null;
+  return until !== null && until >= today ? until : null;
+}
+
+/** Short of the plan in distance AND in time: running slower to the same time is not cutting it short. */
+const cutShort = (i: PlanItem, a: ClassifiedActivity, O: RulesConfig['training']['outcomes']) => a.stoppedEarly || (a.distanceM !== null && i.distanceM !== null && a.distanceM < i.distanceM * O.cutShortShare && !(SESSION_LIBRARY[i.run?.type ?? 'easy'].continuous && a.movingTimeS !== null && i.durationMin > 0 && a.movingTimeS >= i.durationMin * 60 * O.cutShortShare));
+
+function judge(i: PlanItem, a: ClassifiedActivity, pain: boolean, blocks: WorkBlocksResult | null, blockRpe: number | null, O: RulesConfig['training']['outcomes']): SessionStatus {
   const rpe = a.rpe === null ? null : rpeMid(a.rpe);
   const short = cutShort(i, a, O);
   if (pain && (short || a.stoppedEarly)) return 'paused_for_pain';
-  if (rpe !== null && rpe >= O.failedRpe) return 'failed';
+  if ((rpe !== null && rpe >= O.failedRpe) || (blockRpe !== null && blockRpe >= O.failedRpe)) return 'failed';
   if (blocks?.status === 'matched') {
     const slow = blocks.blocks.filter((b) => b.verdict === 'slower').length;
     if (slow * 2 >= blocks.planned) return 'failed';
   }
   if (short) return 'cut_short';
+  if (blockRpe !== null) return blockRpe >= O.borderlineRpe || (rpe !== null && rpe >= O.borderlineRpe) ? 'borderline' : blockRpe <= O.easyRpe ? 'unknown' : 'done';
   // As easy as a jog and nothing in the run says it was faster: the planned work was probably not done.
   if (rpe !== null && rpe <= O.easyRpe && !a.classification.isHard && blocks?.status !== 'matched') return 'unknown';
   if (rpe !== null) return rpe >= O.borderlineRpe ? 'borderline' : 'done';
@@ -157,7 +211,7 @@ export function applyOutcomes(
   const reduced = last.status === 'failed' || last.status === 'paused_for_pain';
   const less = Math.max(base * O.reduceFactor, Math.min(base, O.minKeyMin));
   // Without a result there is no proof the work was handled: half a step.
-  let limit = easing ? base * O.easeKeyFactor : reduced ? less : last.status === 'done' ? step(handled) : last.status === 'unknown' ? Math.min((handled + step(handled)) / 2, before === null ? Infinity : step(before)) : base;
+  let limit = easing ? base * O.easeKeyFactor : reduced ? less : last.status === 'done' ? (last.assimilated === 'no' ? handled : step(handled)) : last.status === 'unknown' ? Math.min((handled + step(handled)) / 2, before === null ? Infinity : step(before)) : base;
   const held = firstBack && limit > O.minKeyMin;
   if (held) limit = O.minKeyMin;
   let answered = !reduced;
@@ -183,7 +237,7 @@ export function applyOutcomes(
       if (!i.reasons.some((r) => r.key === 'after_outcome' && r.params?.of === last.itemId)) limit = Math.min(limit, Math.max(work * O.reduceFactor, Math.min(work, O.minKeyMin)));
     }
     if (work > limit + 1e-9) {
-      const said = TEXT[last.status];
+      const said = TEXT[last.status] ?? (last.assimilated === 'no' ? 'el cos encara no ha assimilat l’última sessió de ritme' : undefined);
       const why: Reason = eased
         ? { key: 'ease_week', ruleId: RULE_IDS.sessionOutcome, text: 'Més suau: les dues últimes sessions de ritme no han sortit. Uns dies amb menys càrrega ajuden a assimilar-les.' }
         : said

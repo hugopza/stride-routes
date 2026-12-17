@@ -9,6 +9,7 @@ import type {
   PlanHistory,
   PlanInput,
   PlanItem,
+  PlanPhase,
   PlanVersion,
   Reason,
   ReplanInput,
@@ -44,8 +45,8 @@ import {
   summarize,
 } from './training';
 import { startingWeeklyM } from './season';
-import { fitRolling, withPaces, minEasyM } from './rolling';
-import { applyOutcomes } from './outcomes';
+import { fitRolling, startsAnew, withPaces, minEasyM } from './rolling';
+import { applyOutcomes, growthHeldUntil } from './outcomes';
 import { ENGINE_VERSION } from './version';
 
 /** Notes about one planned week (with its dates in `params`). */
@@ -165,6 +166,16 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
 
     // Notes about weeks still ahead stay: nothing here re-plans those weeks.
     notes.push(...previous.summary.notes.filter((n) => WEEK_NOTES.has(n.key) && String(n.params?.to ?? '') >= today));
+
+    // HEUR-022: runs made very short counting on an earlier one that was then missed. After four
+    // weeks without running the first one sets the measure: the season starts again from one of
+    // the usual length.
+    const firstM = Math.max(minEasyM(0, pc.easyPaceSPerKm, rules) - 100, T.starterWeeklyM / 4);
+    for (const i of work.filter((x) => x.kind === 'run').sort((a, b) => a.date.localeCompare(b.date))) {
+      if (i.locked || i.sessionType !== 'easy' || (i.distanceM ?? 0) >= firstM || !startsAnew(load, i.date) || !work.some((x) => x.kind === 'run' && x.date > i.date && !changedAvailability.has(x.date) && (x.distanceM ?? 0) >= firstM)) break;
+      work = work.filter((x) => x !== i);
+      addWhy(i.id, reason('rolling_cap', 'Sortida massa curta per tornar a començar: es comença amb la següent.', RULE_IDS.rebaseline));
+    }
 
     // ── horizon extension
     const prevEnd = previous.endDate < end ? previous.endDate : end;
@@ -361,9 +372,11 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
     // New paces (a test, a better session) reach what is already planned: same work and distance.
     // Paces only follow the fitness profile, so a day that just goes by changes nothing.
     for (const i of unlockedRuns()) {
-      if (!i.run || i.date < today || pc.source !== 'fitness') continue;
-      const next = withPaces(i.run, pc.paces);
-      if (next) replace(i, { ...i, run: next, durationMin: i.durationMin, reasons: i.reasons.filter((r) => r.key !== 'paces_updated') }, reason('paces_updated', 'Ritmes actualitzats amb la teva forma d’ara; la feina i la distància no canvien.', RULE_IDS.paceRanges));
+      // The only evidence behind the paces may turn out to be something else once its detail arrives.
+      const gone = args.input.fitness != null && args.input.fitness.paceRanges.every((p) => p.paceSPerKm === null);
+      if (!i.run || i.date < today || (pc.source !== 'fitness' && !gone)) continue;
+      const next = withPaces(i.run, pc.paces, gone);
+      if (next) replace(i, { ...i, run: next, durationMin: i.durationMin, reasons: i.reasons.filter((r) => r.key !== 'paces_updated') }, reason('paces_updated', gone ? 'Ara no hi ha prou dades per donar-te un ritme: fes-ho per sensacions; la feina i la distància no canvien.' : 'Ritmes actualitzats amb la teva forma d’ara; la feina i la distància no canvien.', RULE_IDS.paceRanges));
     }
 
     // HEUR-021: the next key session answers to how the last one went, the same day it is known.
@@ -463,7 +476,7 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
         const r = reason('spike_cap', 'Distància reduïda: superava en més d’un 10 % la sessió més llarga realment feta en 30 dies. No es compensa el volum perdut.', RULE_IDS.sessionSpike);
         const tpl = i.run ? SESSION_LIBRARY[i.run.type] : null;
         if (tpl && tpl.continuous) {
-          const spec = buildRunSession(tpl.type, { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, targetDistanceM: floor100(cap), maxMinutes: i.durationMin, rules });
+          const spec = buildRunSession(tpl.type, { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, targetDistanceM: floor100(cap), maxMinutes: i.durationMin, minMinutes: T.rolling.splitMinutes, rules });
           if (spec && spec.estDistanceM >= T.minRunM) {
             const w = i.window ? { startMin: i.window.startMin, endMin: i.window.startMin + spec.estDurationMin } : null;
             replace(i, runItem(i.date, i.phase, spec, w, i.reasons), r);
@@ -493,7 +506,7 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
 
     // HEUR-018: no seven days in a row above the cap, with what has really been run.
     const underCap = () => {
-      if (!recovery.runningSuspended) work = fitRolling(work, { load, past, today, end, weeklyM: baseWeekly, ctx, onChange: touched });
+      if (!recovery.runningSuspended) work = fitRolling(work, { load, past, today, end, weeklyM: baseWeekly, ctx, holdUntil: growthHeldUntil(args.input.outcomes, today, rules), onChange: touched });
     };
     underCap();
 
@@ -540,12 +553,20 @@ export function replan(args: ReplanInput, rules: RulesConfig = DEFAULT_RULES): R
       const prevRest = keptRaw.find((i) => i.date === date && i.kind === 'rest');
       future.push(
         prevRest ??
-          restItem(date, phaseForDate(date, goal, phaseWeekly, rules), [reason('rest_after_replan', 'Dia de descans després de replanificar: el volum perdut no es recupera.', RULE_IDS.noCompensation)]),
+          // The block of that day does not change because it is now a rest day.
+          restItem(date, previous.items.find((i) => i.date === date)?.phase ?? phaseForDate(date, goal, phaseWeekly, rules), [reason('rest_after_replan', 'Dia de descans després de replanificar: el volum perdut no es recupera.', RULE_IDS.noCompensation)]),
       );
     }
   }
 
   sortItems(future);
+  // A block that has begun does not go back: a week added later may see the taper a day or two longer.
+  const order: PlanPhase[] = ['base', 'aerobic_development', 'specific', 'taper', 'post_race'];
+  let reached = 0;
+  future = future.map((i) => {
+    reached = Math.max(reached, order.indexOf(i.phase));
+    return order.indexOf(i.phase) < reached ? { ...i, phase: order[reached] as PlanPhase } : i;
+  });
   const items = [...past, ...future];
   const runDays = previous.summary.runDaysPerWeek;
   const summary = { ...summarize(future, today, span, goal, baseWeekly, runDays, notes, rules, phaseWeekly), anchor: anchorFor(effectiveInput, load.unknownGap === true, true) };

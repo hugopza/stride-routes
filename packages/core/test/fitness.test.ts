@@ -184,7 +184,7 @@ describe('fitness: profile, ranges, dedupe', () => {
     const d60 = 5000 * Math.pow(3600 / 1260, 1 / 1.07);
     expect(p.thresholdPaceSPerKm).toBeCloseTo(3600 / (d60 / 1000), 6);
     const zone = (z: string) => p.paceRanges.find((r) => r.zone === z)!;
-    expect(zone('easy').paceSPerKm!.min).toBeCloseTo(p.thresholdPaceSPerKm! * 1.2, 6);
+    expect(zone('easy').paceSPerKm!.min).toBeCloseTo(p.thresholdPaceSPerKm! * 1.16, 6);
     expect(zone('hm').paceSPerKm!.min).toBeCloseTo((riegel(1260, 5000, 21097.5) / 21.0975) * 0.99, 6);
     expect(zone('easy').paceSPerKm!.min).toBeGreaterThan(zone('threshold').paceSPerKm!.max);
     expect(zone('threshold').paceSPerKm!.min).toBeGreaterThan(zone('interval').paceSPerKm!.max);

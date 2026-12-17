@@ -33,13 +33,13 @@ import { DEFAULT_RULES, RULE_IDS } from './rules';
 import { WEEKDAYS, addDays, diffDays, maxDate, weekdayOf } from './dates';
 import { clone, hashString, stableStringify } from './hash';
 import { DEFAULT_STRENGTH_SPLIT, SESSION_LIBRARY, buildRunSession, strengthSplitFor } from './library';
-import { evaluateRecovery, longestStillCounting, sessionDistanceCap, suspendedBySafety, testReadiness } from './load';
+import { evaluateRecovery, illnessClearance, longestStillCounting, sessionDistanceCap, suspendedBySafety, testReadiness } from './load';
 import { formatDistance, formatPace } from './units';
 import { ENGINE_VERSION } from './version';
 import { buildSeason, goalRepLimit, phaseForDate, racePaceInfo, startingWeeklyM, workingPaceRange } from './season';
 import { painBrake } from './past-pain';
 import { fitRolling, isKeyRun, loadSeries, minEasyM, rollingCapM, starterLevelM, windowM as sevenDaysM, workMinutes } from './rolling';
-import { applyOutcomes } from './outcomes';
+import { applyOutcomes, growthHeldUntil } from './outcomes';
 
 export { phaseForDate, taperDaysFor } from './season';
 
@@ -186,31 +186,72 @@ const afterBreak = (input: PlanInput, rules: RulesConfig): boolean =>
   (input.confirmedInactivity ?? []).some((p) => diffDays(p.to, p.from) + 1 >= rules.training.return.disruptionDays && p.to >= addDays(input.startDate, -28) && p.from < input.startDate);
 
 /**
+ * HEUR-022: first day on which an illness no longer holds the return back, `null` while it does.
+ * Not the calendar alone: the runner has said that the symptoms are gone, a whole week has passed
+ * since, and there are `returnPainFreeRuns` recorded runs on different days in it. The stop and
+ * the easy days of SAFE-008 are not touched by this.
+ */
+function illnessOverOn(checkIns: CheckIn[], load: Pick<LoadSummary, 'runDates' | 'runStarts'>, rules: RulesConfig): LocalDate | null {
+  const all = [...checkIns].sort((a, b) => a.date.localeCompare(b.date));
+  const last = maxDate(...all.filter((c) => (c.illnessSymptoms ?? []).length > 0).map((c) => c.date)) as LocalDate;
+  // The answer that ended the stop, not an earlier one that it did not accept (SAFE-008).
+  const stop = illnessClearance(all, rules);
+  if (stop && !stop.clear) return null;
+  const clear = all.slice(stop?.clear ? all.indexOf(stop.clear) : 0).find((c) => c.symptomFree === true && c.date > last);
+  if (clear === undefined) return null;
+  // A run of the same day counts when it is known to come after the answer.
+  const since = (d: LocalDate) => d > clear.date || (d === clear.date && clear.at !== undefined && load.runStarts?.[d]?.some((x) => Date.parse(x) > Date.parse(clear.at as string)) === true);
+  const enough = [...new Set(load.runDates)].filter(since).sort()[rules.load.pain.returnPainFreeRuns - 1];
+  return enough === undefined ? null : maxDate(addDays(clear.date, rules.training.return.disruptionDays), addDays(enough, 1));
+}
+
+/** First day from which a return may follow HEUR-022, `null` while a pain or an illness holds it. */
+function returnFreeFrom(input: Pick<PlanInput, 'load' | 'checkIns' | 'startDate'>, rules: RulesConfig): LocalDate | null {
+  const c = input.load.comeback;
+  if (!c) return null;
+  const from = addDays(c.lastBefore, -rules.training.return.disruptionDays);
+  const near = (input.checkIns ?? []).filter((x) => x.date >= from && x.date <= input.startDate);
+  if (near.some((x) => (x.pain && (x.pain.severity ?? 1) > 0) || (x.symptoms ?? []).length > 0 || x.heatSymptoms === true)) return null;
+  if (!near.some((x) => (x.illnessSymptoms ?? []).length > 0)) return from;
+  const over = illnessOverOn(near, input.load, rules);
+  return over !== null && over <= input.startDate ? over : null;
+}
+
+/**
  * HEUR-022: volume up to which a runner back from a break gives a larger share of the week to the
- * long run. Nobody who reported a pain or an illness around the break or since does: those
- * returns keep their own, slower, path (SAFE-001, SAFE-008).
+ * long run. Nobody who reported a pain around the break or since does, nor an illness until it is
+ * over (`illnessOverOn`): those returns keep their own, slower, path (SAFE-001, SAFE-008).
  */
 export function regainToM(input: Pick<PlanInput, 'load' | 'checkIns' | 'startDate'>, rules: RulesConfig): number | null {
   const R = rules.training.return;
   const c = input.load.comeback;
   if (!c || (c.firstAfter !== null && diffDays(input.startDate, c.firstAfter) > R.regainDays)) return null;
-  const from = addDays(c.lastBefore, -R.disruptionDays);
-  const setback = (input.checkIns ?? []).some((x) => x.date >= from && x.date <= input.startDate && ((x.pain && (x.pain.severity ?? 1) > 0) || (x.illnessSymptoms ?? []).length > 0 || (x.symptoms ?? []).length > 0 || x.heatSymptoms === true));
-  return setback ? null : c.beforeWeeklyM * R.regainShare;
+  return returnFreeFrom(input, rules) === null ? null : c.beforeWeeklyM * R.regainShare;
 }
 
 /**
  * HEUR-022: a break of less than `fullShareDays` costs one easy week, not the weeks after it too.
  * True once, when that week is over between `from` (the day of the plan in force) and the start:
  * what was laid out before knowing that the runner was back is laid out again. The seven-day cap
- * and the single-run limit decide how far it goes. Never with a pain or an illness around the break.
+ * and the single-run limit decide how far it goes. Never with a pain around the break, and after
+ * an illness not before it is over.
  */
 export function easyWeekBackOver(input: Pick<PlanInput, 'load' | 'checkIns' | 'startDate'>, from: LocalDate, rules: RulesConfig = DEFAULT_RULES): boolean {
   const c = input.load.comeback;
   if (!c || c.firstAfter === null || regainToM(input, rules) === null) return false;
   if (diffDays(c.firstAfter, c.lastBefore) - 1 >= rules.training.return.fullShareDays) return false;
-  const over = addDays(c.firstAfter, 7);
+  const over = maxDate(addDays(c.firstAfter, 7), returnFreeFrom(input, rules)) as LocalDate;
   return from < over && over <= input.startDate;
+}
+
+/**
+ * The plan laid out again after the easy week back is for getting back what the break took: used
+ * only when it runs more than the one in force, over the days both cover.
+ */
+export function givesBackMore(next: Pick<PlanVersion, 'items' | 'endDate'>, current: Pick<PlanVersion, 'items' | 'endDate'>, today: LocalDate): boolean {
+  const end = next.endDate < current.endDate ? next.endDate : current.endDate;
+  const ahead = (p: Pick<PlanVersion, 'items'>) => p.items.filter((i) => i.kind === 'run' && i.blockedBySafety !== true && i.date >= today && i.date <= end).reduce((a, i) => a + (i.distanceM ?? 0), 0);
+  return ahead(next) > ahead(current);
 }
 
 /** Season outline (HEUR-016) for the same input the generator uses. `null` without a race ahead. */
@@ -881,6 +922,9 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     const hasRace = block.some((d) => d.blocked === 'race');
     const allPost = block.every((d) => d.phase === 'post_race');
     const placedRuns: Array<{ day: Day; role: 'long' | 'quality' | 'easy' }> = [];
+    /** The single-run limit may ask for less than the usual shortest run: that is better than no run at all. */
+    const tiny = cap < shortestM;
+    const minMinutes = tiny ? T.rolling.splitMinutes : T.minRunMinutes;
     // HEUR-018: what still fits in the seven days ending on a date, with the weeks already laid out.
     const laidOut = loadSeries(load, [...prior, ...days.flatMap((d) => d.items)], start);
     const windowRoomM = (d: Day) => rollingCapM(laidOut, d.date, rules) - sevenDaysM(laidOut, d.date);
@@ -1142,7 +1186,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
       }
       target = floor100(target);
       const goalFinishMin = longDay.phase === 'specific' && (recovery.status === 'ok' || pastTired) ? (week?.longRunGoalPaceMin ?? 0) : 0;
-      const spec = target >= T.minRunM ? buildRunSession('long', { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, targetDistanceM: target, maxMinutes: maxRunMin(longDay), goalFinishMin, rules }) : null;
+      const spec = target >= T.minRunM ? buildRunSession('long', { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, targetDistanceM: target, maxMinutes: maxRunMin(longDay), minMinutes, goalFinishMin, rules }) : null;
       const rs: Reason[] = [
         longDay.weekday === prefs.longRunWeekday
           ? reason('long_preferred_day', 'Tirada llarga al dia preferit.', RULE_IDS.longRunWeekday)
@@ -1239,7 +1283,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
       const per = remaining / easies.length;
       // Fewer, useful easy runs rather than several tiny ones, as long as three runs remain.
       const runsNow = easies.length + lockedRuns.length + (longDay ? 1 : 0) + (qualitySpec ? 1 : 0);
-      const need = runsNow > 3 ? usefulM : Math.min(usefulM, easyFloorM);
+      const need = tiny ? T.minRunM : runsNow > 3 ? usefulM : Math.min(usefulM, easyFloorM);
       // A little over the week's volume rather than a run too short to be worth it, as long as the week grows no more than usual.
       const lift = Math.max(0, baseWeekly * Math.pow(1 + T.weeklyGrowthTargetPct, b + 1) - weekBudget) / easies.length;
       let ok = per >= need || (runsNow <= 3 && per >= need * 0.75 && need > T.minRunM);
@@ -1251,7 +1295,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
           const limit = Math.min(Math.max(per, Math.min(need, per + lift)), lastDays, cap, (rules.fitness.classification.longRunMinMin * 0.9 * 60 * 1000) / pc.easyPaceSPerKm, longRef > 0 ? Math.max(shortestM, longRef * (runsNow === 2 ? 1 : T.easyVsLongMaxShare)) : Infinity, winCap(e.day));
           const target = floor100(limit);
           const type: RunSessionType = e.day.phase === 'post_race' ? 'recovery' : 'easy';
-          const spec = target >= T.minRunM ? buildRunSession(type, { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, targetDistanceM: target, maxMinutes: maxRunMin(e.day), rules }) : null;
+          const spec = target >= T.minRunM ? buildRunSession(type, { paces: pc.paces, easyPaceSPerKm: pc.easyPaceSPerKm, targetDistanceM: target, maxMinutes: maxRunMin(e.day), minMinutes, rules }) : null;
           if (!spec) {
             // This day cannot host even a minimal run: drop it and retry.
             easies = easies.filter((x) => x !== e);
@@ -1357,15 +1401,16 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
       const day = (x: LocalDate) => `${Number(x.slice(8, 10))}/${Number(x.slice(5, 7))}`;
       const restNeeded = block.some((d) => d.restReserved);
       /** First later week of the outline whose volume holds every run. */
+      const usefulAt = (weeklyM: number) => Math.max(T.usefulEasyM, minEasyM(weeklyM, pc.easyPaceSPerKm, rules));
       const fullFrom = (from: number): string => {
-        const w = season?.weeks.slice(from + 1).find((x) => x.buildWeeksLeft !== null && x.targetWeeklyM - (x.longRunM ?? 0) - keyRoomNeededM(x, 1) >= (runDays - 2) * T.usefulEasyM * 0.9);
+        const w = season?.weeks.slice(from + 1).find((x) => x.buildWeeksLeft !== null && x.targetWeeklyM - (x.longRunM ?? 0) - keyRoomNeededM(x, 1) >= (runDays - 2) * usefulAt(x.targetWeeklyM) * 0.9);
         return w ? `. S’hi afegirà quan el volum ho permeti, cap a la setmana del ${day(w.startDate)}` : '';
       };
       const [why, rule] =
         recovery.runningSuspended || (recovery.restUntil !== null && recovery.restUntil >= first.date)
           ? ['la recuperació o el dolor ho desaconsellen', RULE_IDS.painNoHard]
           : (fewer.get(b) ?? 0) > 0 || runsPlaced < placedRuns.length + lockedRuns.length
-            ? [`la tirada llarga i la sessió principal van primer i, augmentant el volum amb seguretat, encara no hi cap una altra sortida de ${formatDistance(T.usefulEasyM).replace('.', ',')} o més${fullFrom(b)}`, RULE_IDS.weeklyIncrement]
+            ? [`la tirada llarga i la sessió principal van primer i, augmentant el volum amb seguretat, encara no hi cap una altra sortida de ${formatDistance(usefulAt(week?.targetWeeklyM ?? baseWeekly)).replace('.', ',')} o més${fullFrom(b)}`, RULE_IDS.weeklyIncrement]
             : block.some((d) => d.blocked === 'pre_race' || d.blocked === 'post_race_rest')
               ? ['els dies al voltant de la cursa són de descans', RULE_IDS.raceWeekPriority]
               : block.some((d) => d.blocked === 'unavailable' || (d.blocked === null && maxFreeMinutes(d.windows) < T.minRunMinutes))
@@ -1405,7 +1450,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     // Easy running of the days already planned gives way before the key session of the new week
     // does (HEUR-018): `replan` shortens the real ones by the same rule.
     const open = answered.map((i) => (kept(i) && i.kind === 'run' && i.sessionType === 'easy' && i.locked && input.lockedItems?.find((x) => x.id === i.id)?.locked !== true ? { ...i, locked: false } : i));
-    const fitted = fitRolling(open, { load, past: prior, today: start, end, weeklyM: baseWeekly, ctx, ...(targetM ? { targetM } : {}) });
+    const fitted = fitRolling(open, { load, past: prior, today: start, end, weeklyM: baseWeekly, ctx, holdUntil: growthHeldUntil(input.outcomes, start, rules), ...(targetM ? { targetM } : {}) });
     // The cap left a small week without one of its easy runs: the week is laid out again with one
     // run less, so that the others carry its volume. Otherwise the same run falls out every week.
     if (recovery.status === 'ok') {

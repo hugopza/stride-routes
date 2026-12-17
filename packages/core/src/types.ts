@@ -9,6 +9,8 @@
  * - Nothing here is specific to any user: everything comes from inputs or `RulesConfig`.
  */
 
+import type { RunDetail } from './splits';
+
 // ───────────────────────────── primitives ─────────────────────────────
 
 export type LocalDate = string;
@@ -142,6 +144,8 @@ export interface NormalizedActivity {
   sport: Sport;
   /** UTC instant (`...Z`). `null` only when the date was invalid. */
   startInstant: IsoInstant | null;
+  /** Written down with its day only: `startInstant` is local noon, not a real hour. */
+  hourUnknown?: true;
   timezone: string;
   localDate: LocalDate | null;
   weekday: Weekday | null;
@@ -176,6 +180,11 @@ export interface Classification {
   effortDeclared: boolean;
   /** True for demanding days: quality, test, long, or RPE at/above the hard threshold. */
   isHard: boolean;
+  /**
+   * Fast work inside easy running, seen in its stretches or planned for that day and not ruled
+   * out: the average pace of the whole says nothing about easy pace nor about form.
+   */
+  mixedPace?: true;
   /** Only true when the ambiguity would materially change load/plan/prediction. */
   needsConfirmation: boolean;
   /** Question to show when `needsConfirmation`. */
@@ -197,6 +206,24 @@ export interface ClassificationContext {
   observedHrMaxBpm?: number | null;
   /** Longest run in the previous 30 days (m). */
   longestRecentRunM?: number | null;
+  /** What was run inside this activity, or what had been planned for it. */
+  work?: RunWork | null;
+}
+
+/** What is known about the fast work inside one run. */
+export interface RunWork {
+  /** `blocks`: the planned ones came out. `stretches`: its own fast stretches. `planned`: no detail, and the average fits the planned session. `none`: nothing says it was. */
+  evidence: 'blocks' | 'stretches' | 'planned' | 'none';
+  /** The average pace mixes fast work and easy running, or may do so. */
+  mixed: boolean;
+}
+
+/** Evidence for `classifyActivities`, kept out of the activities: it is only read. */
+export interface WorkEvidence {
+  /** Detail per activity id. */
+  details?: Record<string, Pick<RunDetail, 'sections'> | undefined>;
+  /** Key session planned for a day (not the tests). */
+  planned?: Record<LocalDate, Pick<RunSessionSpec, 'blocks' | 'estDistanceM' | 'estDurationMin'> | undefined>;
 }
 
 /** `goal` is the pace of the user's race goal. It comes from the goal, never from the fitness profile. */
@@ -323,6 +350,8 @@ export interface PredictionInput {
   confirmedInactivity?: InactivityPeriod[];
   /** Days with illness, heat or marked fatigue: easy runs on them say nothing about form. */
   excludeDates?: LocalDate[];
+  /** Start of the plan: see `FormOptions.startedOn`. */
+  startedOn?: LocalDate | null;
 }
 
 export interface Prediction {
@@ -892,7 +921,12 @@ export interface SessionOutcome {
   /** Minutes above easy that were planned. */
   workMin: number;
   activityId: string | null;
+  /** How the body took it. Not the same as having done it; missing = unknown, neither good nor bad. */
+  assimilated?: Assimilation;
 }
+
+/** `no`: pain afterwards, the next key session not coming out, or several weak signs. `yes`: a good sign and no bad one. */
+export type Assimilation = 'yes' | 'no' | 'unknown';
 
 /** Pace of the race-pace sessions. The goal is never changed by it. */
 export interface RacePaceInfo {
@@ -1152,6 +1186,8 @@ export interface RulesConfig {
       /** Ambiguity is material only for activities this recent. */
       materialWindowDays: number;
       confirmBelowConfidence: number;
+      /** Fast work inside a run: stretches of at least `minBoutS`, this much faster than the rest of it. */
+      work: { minBoutS: number; minContrast: number; hardS: number; mixedS: number; minRestShare: number; minBlocksShare: number; minDistanceShare: number; averageMargin: number; jogRpe: number };
     };
     zones: {
       /** Threshold pace ≈ pace of the Riegel-equivalent effort of this duration. */
@@ -1190,7 +1226,7 @@ export interface RulesConfig {
     /** A new mark up to `fullDropPct` worse counts in full; beyond it, `firstShare` until confirmed. */
     mark: { fullDropPct: number; firstShare: number };
     /** Undeclared hard runs: they show what the runner can do at least. */
-    training: { clusterPct: number; windowDays: number; floorK: number; shortStopPct: number };
+    training: { clusterPct: number; windowDays: number; floorK: number; shortStopPct: number; /** Hard runs on different days, over at least `agreeSpanDays`, that must agree before form goes up without a mark. */ agreeRuns: number; agreeSpanDays: number; /** Days after the first evidence in which the first reading still takes shape, whatever order the runs came in. */ startDays: number };
     /** Confirmed days without running beyond `freeDays`. */
     break: { freeDays: number; pctPerDay: number; maxPct: number };
     /** Comparable easy runs that cost more heartbeats per kilometre. */
@@ -1257,7 +1293,7 @@ export interface RulesConfig {
     /** Starting volume: at most this times the mean of the known weeks. */
     startMeanFactor: number;
     /** HEUR-018: any seven days, done plus planned, against the four windows before. */
-    rolling: { maxPct: number; minStepM: number; compareWindows: number; longKeepShare: number; keyKeepShare: number };
+    rolling: { maxPct: number; minStepM: number; compareWindows: number; longKeepShare: number; keyKeepShare: number; /** Minutes of the shortest run a very small week may be split into. */ splitMinutes: number };
     /** HEUR-019: shortest easy run worth a day, once the week has this volume. */
     easy: { minMinutes: number; minMinutesFromWeeklyM: number };
     /** HEUR-021: what follows a key session that did not go well. */
@@ -1274,6 +1310,8 @@ export interface RulesConfig {
       easeDays: number;
       easeVolumeFactor: number;
       easeKeyFactor: number;
+      /** How the body took a key session: days its answers count, weak signs needed for a "no", and days without volume steps after it. */
+      response: { days: number; weakSigns: number; easyRunDays: number; easyRpeHigh: number; goodMood: number; baselineDays: number; baselineRuns: number; holdDays: number };
     };
     /** HEUR-022 (percent) */
     return: { disruptionDays: number; /** Days off up to which `returnWeekPct` applies in full; after longer breaks it shrinks in proportion. */ fullShareDays: number; /** HEUR-022: the long run takes `longRunMaxShare` of the week while under `regainShare` of the week before the break, for `regainDays` at most. */ regainShare: number; regainDays: number; /** Days to look back for a break. */ lookbackDays: number; returnWeekPct: number; noQualityDays: number; minKnownWeeks: number; sparseStartRunsPerWeek: number; sparseStartRunMin: number };

@@ -132,7 +132,8 @@ describe('season: a plan lived day by day up to the race', () => {
     expect(Math.max(...perWeek.slice(0, 5))).toBe(0);
     const specific = perWeek.slice(6, 11).filter((m) => m > 0);
     expect(specific.length).toBeGreaterThanOrEqual(3);
-    expect(Math.max(...specific)).toBeGreaterThanOrEqual(30);
+    // 30 until 0.5.0: with a quicker easy pace the warm-up takes more of the same kilometres.
+    expect(Math.max(...specific)).toBeGreaterThanOrEqual(28);
     expect(Math.max(...specific)).toBeGreaterThanOrEqual(specific[0]!);
   });
   it('2) the long run grows to a distance that prepares for the race', () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addDays } from '../src/dates';
+import { addDays, localDateTimeToInstant } from '../src/dates';
 import { computeLoad, evaluateRecovery } from '../src/load';
 import { generatePlan } from '../src/training';
 import { replan } from '../src/versions';
@@ -79,6 +79,12 @@ describe('SAFE-008 the pause after heat symptoms waits for the runner', () => {
     const load = (start: string) => computeLoad(classify([{ id: 'a', source: 'demo', sport: 'run', start, distance: { value: 5, unit: 'km' }, movingTime: 1800 }], day(1)), day(1));
     expect(load(day(1)).runStarts).toEqual({});
     expect(load(at(1, 7)).runStarts).toEqual({ [day(1)]: [new Date(at(1, 7)).toISOString()] });
+  });
+  it('a run started at noon has its hour: before the answers it does not close the pause', () => {
+    const noon = localDateTimeToInstant(day(1), 12 * 60, 'Europe/Madrid');
+    const load = computeLoad(classify([{ id: 'a', source: 'demo', sport: 'run', start: noon, distance: { value: 5, unit: 'km' }, movingTime: 1800 }], day(2)), day(2));
+    expect(load.runStarts).toEqual({ [day(1)]: [noon] });
+    expect(evaluateRecovery([hot, says(1, both, 17)], day(2), undefined, { runDates: load.runDates, runStarts: load.runStarts }).hold.active).toBe(true);
   });
   it('what is missing is said', () => {
     const why = (n: number, c: CheckIn[]) => on(n, c).reasons.find((r) => r.key === 'heat.exhaustion')?.params;

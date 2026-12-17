@@ -17,7 +17,7 @@ import type { Comeback,
   WindowLoad,
 } from './types';
 import { DEFAULT_RULES, RULE_IDS } from './rules';
-import { addDays, diffDays, localDateTimeToInstant, maxDate } from './dates';
+import { addDays, diffDays, maxDate } from './dates';
 import { formatDistance, rpeMid, rpeMin } from './units';
 
 const isRun = (a: ClassifiedActivity) => a.sport === 'run' || a.sport === 'trail_run';
@@ -158,11 +158,27 @@ export function longestStillCounting(load: Pick<LoadSummary, 'longestRun30d' | '
   return m > 0 ? Math.min(m, longest.distanceM) : null;
 }
 
+/** Running distance a plan asked for, by day, from its first day on. */
+export interface PlannedDistance {
+  from: LocalDate;
+  byDate: Record<LocalDate, number>;
+}
+
+export function plannedDistance(items: PlanItem[]): PlannedDistance | null {
+  const byDate: Record<LocalDate, number> = {};
+  let from: LocalDate | null = null;
+  for (const i of items) {
+    if (from === null || i.date < from) from = i.date;
+    if ((i.kind === 'run' || i.kind === 'race') && i.blockedBySafety !== true) byDate[i.date] = (byDate[i.date] ?? 0) + (i.distanceM ?? 0);
+  }
+  return from === null ? null : { from, byDate };
+}
+
 /**
  * HEUR-022: the last break of a week or more without a run, with the level before it and the one
  * reached since. The empty days belong to the break: they say nothing about the weeks run since.
  */
-function comebackOf(runs: ClassifiedActivity[], asOf: LocalDate, rules: RulesConfig): Comeback | null {
+function comebackOf(runs: ClassifiedActivity[], asOf: LocalDate, rules: RulesConfig, credited: (from: LocalDate, to: LocalDate, doneM: number) => number): Comeback | null {
   const R = rules.training.return;
   const byDate = new Map<LocalDate, number>();
   for (const a of runs) byDate.set(a.localDate as string, (byDate.get(a.localDate as string) ?? 0) + (a.distanceM as number));
@@ -183,7 +199,7 @@ function comebackOf(runs: ClassifiedActivity[], asOf: LocalDate, rules: RulesCon
     const known = Math.min(4, Math.ceil((diffDays(asOf, firstAfter) + 1) / 7));
     const weeks = Array.from({ length: known }, (_, w) => {
       const end = addDays(asOf, -7 * w);
-      return Array.from({ length: 7 }, (_, k) => addDays(end, -k)).filter((d) => d >= firstAfter).reduce((a, d) => a + (byDate.get(d) ?? 0), 0);
+      return credited(addDays(end, -6), end, Array.from({ length: 7 }, (_, k) => addDays(end, -k)).filter((d) => d >= firstAfter).reduce((a, d) => a + (byDate.get(d) ?? 0), 0));
     });
     // The same guard as without a break: one big week among small ones is not a level, unless it is one of the last two.
     const level = Math.max((weeks.reduce((a, m) => a + m, 0) / known) * rules.training.startMeanFactor, weeks[0] ?? 0, weeks[1] ?? 0);
@@ -197,7 +213,7 @@ export function computeLoad(
   asOf: LocalDate,
   rules: RulesConfig = DEFAULT_RULES,
   /** User confirmations: a day without activities is `noData`, never rest, unless confirmed here. */
-  opts: { confirmedRestDays?: LocalDate[]; confirmedInactivity?: InactivityPeriod[] } = {},
+  opts: { confirmedRestDays?: LocalDate[]; confirmedInactivity?: InactivityPeriod[]; /** What was planned: running more than that is real load, but it does not set a higher level for the next weeks by itself. */ planned?: PlannedDistance | null } = {},
 ): LoadSummary {
   const dated = activities.filter((a) => a.localDate !== null && a.localDate <= asOf);
   const inWindow = (days: number) => {
@@ -220,15 +236,21 @@ export function computeLoad(
   const longestRun30d = longestIn(rules.load.sessionSpike.windowDays);
 
   const longestTrained = inWindow(42).reduce<number | null>((m, a) => (isRun(a) && !badGps(a) && !a.isOfficialRace && a.distanceM !== null ? Math.max(m ?? 0, a.distanceM) : m), null);
+  const plannedIn = (from: LocalDate, to: LocalDate) => Object.entries(opts.planned?.byDate ?? {}).filter(([d]) => d >= from && d <= to);
+  /** A week above its plan counts as the week planned. Keeping it up for four weeks does raise the level. */
+  const credited = (from: LocalDate, to: LocalDate, doneM: number) => (opts.planned && from >= opts.planned.from ? Math.min(doneM, plannedIn(from, to).reduce((s, [, m]) => s + m, 0)) : doneM);
   // Usual week and usual long run: the two highest of the last four rolling weeks.
-  const weekly: Array<{ totalM: number; longestM: number }> = [0, 1, 2, 3].map((w) => {
+  const weekly: Array<{ totalM: number; longestM: number; doneM: number }> = [0, 1, 2, 3].map((w) => {
     const to = addDays(asOf, -7 * w);
     const from = addDays(to, -6);
     const ds = dated.filter((a) => isRun(a) && !badGps(a) && a.distanceM !== null && (a.localDate as string) >= from && (a.localDate as string) <= to);
     // A race is not training volume: it counts as much as the longest training run around it.
     const trained = longestTrained ?? Infinity;
     const volume = (a: ClassifiedActivity) => (a.isOfficialRace ? Math.min(a.distanceM as number, trained) : (a.distanceM as number));
-    return { totalM: ds.reduce((s, a) => s + volume(a), 0), longestM: ds.length > 0 ? Math.max(...ds.map((a) => a.distanceM as number)) : 0 };
+    const longest = ds.length > 0 ? Math.max(...ds.map((a) => a.distanceM as number)) : 0;
+    const asked = opts.planned && from >= opts.planned.from ? Math.max(0, ...plannedIn(from, to).map(([, m]) => m)) : Infinity;
+    const doneM = ds.reduce((s, a) => s + volume(a), 0);
+    return { totalM: credited(from, to, doneM), longestM: Math.min(longest, asked), doneM };
   });
   const top2 = (xs: number[]) => xs.slice().sort((a, b) => b - a).slice(0, 2).reduce((s, x) => s + x, 0) / 2;
   const peakOf = (xs: number[]) => Math.min(Math.max(...xs), top2(xs) * (1 + rules.training.weeklyGrowthTargetPct));
@@ -291,14 +313,20 @@ export function computeLoad(
 
   let paceDist = 0;
   let paceTime = 0;
+  /** Every run, to turn minutes into metres; the two pairs below say what pace to run at. */
+  let allDist = 0;
+  let allTime = 0;
   let easyDist = 0;
   let easyTime = 0;
   for (const a of w28) {
     const t = a.movingTimeS ?? a.elapsedTimeS;
     if (isRun(a) && a.distanceM !== null && t !== null && !badGps(a)) {
+      allDist += a.distanceM;
+      allTime += t;
+      if (a.classification.mixedPace) continue;
       paceDist += a.distanceM;
       paceTime += t;
-      if (a.classification.kind === 'easy' || a.classification.kind === 'long') {
+      if ((a.classification.kind === 'easy' || a.classification.kind === 'long')) {
         easyDist += a.distanceM;
         easyTime += t;
       }
@@ -313,15 +341,15 @@ export function computeLoad(
   }
   const runs = dated.filter(isRun);
   const lastRunDate = maxDate(...runs.map((a) => a.localDate));
-  const comeback = comebackOf(dated.filter((a) => isRun(a) && !badGps(a) && a.distanceM !== null), asOf, rules);
+  const comeback = comebackOf(dated.filter((a) => isRun(a) && !badGps(a) && a.distanceM !== null), asOf, rules, credited);
   const runByDate: Record<LocalDate, number> = {};
   for (const a of runs) if (a.distanceM !== null && !badGps(a)) runByDate[a.localDate as string] = (runByDate[a.localDate as string] ?? 0) + a.distanceM;
 
   const runStarts: Record<LocalDate, IsoInstant[]> = {};
   for (const d of new Set(runs.map((a) => a.localDate as string))) {
-    const starts = runs.filter((a) => a.localDate === d).map((a) => a.startInstant);
+    const that = runs.filter((a) => a.localDate === d);
     // A run written down with its day only is placed at noon: its hour is not known.
-    if (starts.every((x, i) => x !== null && x !== localDateTimeToInstant(d, 12 * 60, runs.filter((a) => a.localDate === d)[i]?.timezone ?? rules.timezone))) runStarts[d] = starts as IsoInstant[];
+    if (that.every((a) => a.startInstant !== null && a.hourUnknown !== true)) runStarts[d] = that.map((a) => a.startInstant as IsoInstant);
   }
 
   const dataNotes: Reason[] = [];
@@ -352,6 +380,8 @@ export function computeLoad(
   }
   note('rest_not_confirmed', 'Els dies sense activitat registrada no es consideren descans confirmat.');
 
+  // One week far above its plan does not raise the level through the mean either; four of them do.
+  const meanM = Math.max((last28.runDistanceM - weekly.reduce((s, w) => s + w.doneM - w.totalM, 0)) / 4, Math.min(last28.runDistanceM / 4, ...weekly.map((w) => w.doneM)));
   const alerts: LoadAlert[] = [];
   if (w28.length === 0) {
     alerts.push({ code: 'no_recent_data', severity: 'info', ruleId: RULE_IDS.sessionSpike, heuristic: true, text: 'Sense dades recents: el pla comença amb volum prudent.' });
@@ -365,10 +395,10 @@ export function computeLoad(
     last7,
     last28,
     weeklyAvgRunDistanceM: last28.runDistanceM / 4,
-    usualWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, Math.min(startCap, top2(weekly.map((w) => w.totalM)))),
+    usualWeeklyRunDistanceM: Math.max(meanM, Math.min(startCap, top2(weekly.map((w) => w.totalM)))),
     usualLongRunM: usualLong > 0 ? usualLong : null,
-    peakWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, Math.min(Math.max(startCap, weekly[0]?.totalM ?? 0, weekly[1]?.totalM ?? 0), peakOf(weekly.map((w) => w.totalM)))),
-    bestWeeklyRunDistanceM: Math.max(last28.runDistanceM / 4, peakOf(weekly.map((w) => w.totalM))),
+    peakWeeklyRunDistanceM: Math.max(meanM, Math.min(Math.max(startCap, weekly[0]?.totalM ?? 0, weekly[1]?.totalM ?? 0), peakOf(weekly.map((w) => w.totalM)))),
+    bestWeeklyRunDistanceM: Math.max(meanM, peakOf(weekly.map((w) => w.totalM))),
     comeback,
     peakLongRunM: usualLong > 0 ? peakOf(weekly.map((w) => w.longestM)) : null,
     longestRun30d,
@@ -377,7 +407,7 @@ export function computeLoad(
     lastRunDate,
     runDates: [...new Set(runs.map((a) => a.localDate as string))].sort(),
     runStarts,
-    runByDate: withUnknownDistance(runs, runByDate, easyDist > 0 ? easyTime / easyDist : paceDist > 0 ? paceTime / paceDist : null),
+    runByDate: withUnknownDistance(runs, runByDate, easyDist > 0 ? easyTime / easyDist : allDist > 0 ? allTime / allDist : null),
     lastAllOutDate: maxDate(...dates(runs.filter(allOut))),
     sessionRpe: {
       load7: s7.load,
@@ -517,6 +547,26 @@ export function openPainEpisodes(checkIns: CheckIn[] | null | undefined, asOf: L
   return out;
 }
 
+/** More than a head cold. */
+const systemic = (c: CheckIn) => (c.illnessSymptoms ?? []).some((x) => x !== 'head_cold');
+
+/** SAFE-008 Branch I: the last day with a systemic illness and the answer that ends its stop. `all`: sorted by date. */
+export function illnessClearance(all: CheckIn[], rules: RulesConfig): { lastIll: LocalDate; illAt: number; clear: CheckIn | undefined } | null {
+  const I = rules.load.illness;
+  const lastIll = maxDate(...all.filter(systemic).map((c) => c.date));
+  if (lastIll === null) return null;
+  // With both times known the hours count, not the calendar: ten minutes past midnight is not a day.
+  // The check-in has a local date and a UTC time: 14 hours of difference at most, or it was told later.
+  const toldThatDay = (c: CheckIn) => {
+    const t = Date.parse(c.at ?? '') - Date.parse(`${c.date}T00:00:00Z`);
+    return t >= -14 * 3_600_000 && t < 38 * 3_600_000;
+  };
+  const illAt = Math.max(...all.filter((c) => systemic(c) && c.date === lastIll && toldThatDay(c)).map((c) => Date.parse(c.at as string)));
+  const tooSoon = (c: CheckIn) => Number.isFinite(illAt) && Boolean(c.at) && Date.parse(c.at as string) - illAt < I.illnessSymptomFreeHours * 3_600_000;
+  const clear = all.find((c) => c.symptomFree === true && diffDays(c.date, lastIll) >= Math.max(1, Math.ceil(I.illnessSymptomFreeHours / 24)) && !tooSoon(c));
+  return { lastIll, illAt, clear };
+}
+
 /**
  * Recovery status from check-ins, as of a local date (later check-ins are ignored).
  * Day granularity: hour parameters are rounded up to whole days.
@@ -593,19 +643,10 @@ export function evaluateRecovery(
   const clearanceRequired = redFlags.length > 0;
 
   // ── SAFE-008 Branch I: systemic illness
-  const systemic = (c: CheckIn) => (c.illnessSymptoms ?? []).some((x) => x !== 'head_cold');
-  const lastIll = maxDate(...all.filter(systemic).map((c) => c.date));
+  const illness = illnessClearance(all, rules);
   let illnessHold = false;
-  if (lastIll !== null) {
-    // With both times known the hours count, not the calendar: ten minutes past midnight is not a day.
-    // The check-in has a local date and a UTC time: 14 hours of difference at most, or it was told later.
-    const toldThatDay = (c: CheckIn) => {
-      const t = Date.parse(c.at ?? '') - Date.parse(`${c.date}T00:00:00Z`);
-      return t >= -14 * 3_600_000 && t < 38 * 3_600_000;
-    };
-    const illAt = Math.max(...all.filter((c) => systemic(c) && c.date === lastIll && toldThatDay(c)).map((c) => Date.parse(c.at as string)));
-    const tooSoon = (c: CheckIn) => Number.isFinite(illAt) && Boolean(c.at) && Date.parse(c.at as string) - illAt < I.illnessSymptomFreeHours * 3_600_000;
-    const clear = all.find((c) => c.symptomFree === true && diffDays(c.date, lastIll) >= dayCeil(I.illnessSymptomFreeHours) && !tooSoon(c));
+  if (illness !== null) {
+    const { lastIll, illAt, clear } = illness;
     if (!clear) {
       illnessHold = true;
       reasons.push({ key: 'illness.hold', ruleId: RULE_IDS.illnessHold, text: `Símptomes de malaltia sistèmica el ${lastIll}: tot l’exercici queda suspès fins a ${I.illnessSymptomFreeHours} h sense símptomes (sense antitèrmics).`, params: { date: lastIll, at: Number.isFinite(illAt) ? new Date(illAt).toISOString() : null } });

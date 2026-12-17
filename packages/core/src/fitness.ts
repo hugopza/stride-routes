@@ -16,12 +16,15 @@ import type {
   RawActivity,
   Reason,
   RulesConfig,
+  RunWork,
   Sport,
   ValidationFlag,
+  WorkEvidence,
 } from './types';
 import { DEFAULT_RULES, RULE_IDS } from './rules';
 import { addDays, diffDays, isLocalDate, localDateTimeToInstant, toLocalDate, weekdayOf } from './dates';
 import { HALF_MARATHON_M, normalizeRpe, paceFrom, parseDuration, parsePace, rpeMin, toMeters } from './units';
+import { evaluateWorkBlocks, fastWorkS } from './splits';
 import { effortTimeS, formEstimate, formThresholdPace, formTimeAt, isFormEvidence, type FormOptions } from './estimate';
 
 const SPORT_MAP: Array<[RegExp, Sport]> = [
@@ -171,6 +174,7 @@ export function normalizeActivity(
     externalId: raw.externalId ?? null,
     sport,
     startInstant,
+    ...(dateOnly ? { hourUnknown: true as const } : {}),
     timezone,
     localDate,
     weekday: localDate ? weekdayOf(localDate) : null,
@@ -250,6 +254,7 @@ export function classifyActivity(
       effortKind,
       effortDeclared: a.declaredKind !== null || a.declaredEffort !== null || a.isOfficialRace,
       isHard,
+      ...(ctx.work?.mixed ? { mixedPace: true as const } : {}),
       needsConfirmation,
       question: needsConfirmation
         ? (opts.question ?? r('confirm.kind', 'Aquesta sessió va ser suau o exigent? Afecta la càrrega i el pla.'))
@@ -356,19 +361,33 @@ export function classifyActivity(
     minutes >= c.longRunMinMin * 0.75;
   const isLong = minutes >= c.longRunMinMin || isLongByShare;
 
+  // An average that mixes paces is not read as a controlled effort.
+  const guessed = effortBase ?? (ctx.work?.mixed ? null : 'controlled');
+
   // Possible undeclared max test: very high RPE. Material for predictions → ask.
   if (lowRpe !== null && lowRpe >= c.testRpeMin) {
     reasons.push(r('maybe_test', 'RPE molt alt sense declaració de test.'));
-    return done('quality', 0.55, effortBase ?? 'controlled', {
+    return done('quality', 0.55, guessed, {
       ambiguous: true,
       question: r('confirm.max_test', 'Va ser un test a màxim esforç? Canvia la predicció de marca.'),
     });
   }
 
+  // What was run inside it says more than the average of warm-up, work and rests together. That
+  // average is no evidence of form either, so there is no effort kind unless the runner gave one.
+  if (ctx.work && ctx.work.evidence !== 'none') {
+    reasons.push(
+      ctx.work.evidence === 'planned'
+        ? r('work_planned', 'Hi havia una sessió de ritme i la mitjana hi encaixa.')
+        : r('work_inside', 'Dins de la sortida hi ha trams a ritme de llindar o més ràpids.'),
+    );
+    return done(isLong && ctx.work.evidence === 'stretches' ? 'long' : 'quality', ctx.work.evidence === 'planned' ? 0.65 : 0.85, effortBase);
+  }
+
   if (hard > 0 && easy === 0) {
     const conf = Math.min(0.9, 0.55 + 0.15 * hard);
     if (isLong) reasons.push(r('long_but_hard', 'Tirada llarga però no suau: no s’assumeix fàcil.'));
-    return done('quality', conf, effortBase ?? 'controlled', { ambiguous: evidence < 2 });
+    return done('quality', conf, guessed, { ambiguous: evidence < 2 });
   }
   if (easy > 0 && hard === 0) {
     const conf = Math.min(0.9, 0.55 + 0.15 * easy);
@@ -396,13 +415,47 @@ export function classifyActivity(
 }
 
 /**
+ * What was run inside a run. With its detail: the planned blocks, or stretches at about threshold or
+ * faster, on purpose or not. Without it, a key session planned for that day is taken as done when
+ * the average is as quick as that session gives; otherwise nobody knows what was inside.
+ */
+function runWork(a: NormalizedActivity, all: NormalizedActivity[], e: ClassificationContext & WorkEvidence, rules: RulesConfig): RunWork | null {
+  if (a.sport !== 'run' || a.localDate === null) return null;
+  const c = rules.fitness.classification;
+  const W = c.work;
+  const plan = e.planned?.[a.localDate];
+  const sections = e.details?.[a.id]?.sections ?? [];
+  if (sections.length > 0) {
+    const blocks = plan ? evaluateWorkBlocks(plan, { sections }) : null;
+    if (blocks?.status === 'matched' && blocks.blocks.filter((b) => b.verdict !== 'slower').length >= blocks.planned * W.minBlocksShare) return { evidence: 'blocks', mixed: true };
+    const fast = e.thresholdPaceSPerKm ? fastWorkS(sections, e.thresholdPaceSPerKm * c.qualityPaceFactorMax, W) : 0;
+    return { evidence: fast >= W.hardS ? 'stretches' : 'none', mixed: fast >= W.mixedS || blocks?.status === 'matched' };
+  }
+  if (!plan) return null;
+  // Another run of the same day may be the session: the one that looks more like it.
+  const off = (x: NormalizedActivity) => Math.abs((x.distanceM ?? 0) - plan.estDistanceM);
+  const same = all.filter((x) => x.sport === 'run' && x.localDate === a.localDate);
+  if (same.some((x) => x.id !== a.id && (off(x) < off(a) || (off(x) === off(a) && x.id < a.id)))) return null;
+  const average = (plan.estDurationMin * 60) / (plan.estDistanceM / 1000);
+  const rpe = rpeMin(a.rpe);
+  const done =
+    !a.stoppedEarly &&
+    a.paceSPerKm !== null &&
+    a.distanceM !== null &&
+    a.distanceM >= plan.estDistanceM * W.minDistanceShare &&
+    a.paceSPerKm <= average * (1 + W.averageMargin) &&
+    (rpe === null || rpe > W.jogRpe);
+  return { evidence: done ? 'planned' : 'none', mixed: true };
+}
+
+/**
  * Classify a list chronologically. The context evolves using only *earlier*
  * activities (observed HR max, longest run in the previous 30 days), so there is
  * no look-ahead. `ctx.thresholdPaceSPerKm` is used as given.
  */
 export function classifyActivities(
   activities: NormalizedActivity[],
-  ctx: ClassificationContext = {},
+  ctx: ClassificationContext & WorkEvidence = {},
   rules: RulesConfig = DEFAULT_RULES,
 ): ClassifiedActivity[] {
   const order = activities
@@ -419,7 +472,7 @@ export function classifyActivities(
         if (pr.date >= from && pr.date < a.localDate && (longest === null || pr.distanceM > longest)) longest = pr.distanceM;
       }
     }
-    const classification = classifyActivity(a, { ...ctx, observedHrMaxBpm: observedMax, longestRecentRunM: longest }, rules);
+    const classification = classifyActivity(a, { ...ctx, observedHrMaxBpm: observedMax, longestRecentRunM: longest, work: runWork(a, activities, ctx, rules) }, rules);
     out[i] = { ...a, classification };
     const hr = a.maxHrBpm ?? a.avgHrBpm;
     if (hr !== null && (observedMax === null || hr > observedMax)) observedMax = hr;
@@ -535,14 +588,6 @@ export function deriveFitnessProfile(
       hm: scale(paceHm, z.hmFactor),
       test: { min: pace5k * 0.98, max: pace5k * 1.02 },
     };
-    if (basis.effortKind !== 'max_test') {
-      // Without a mark this is the least the runner can do: easy running never becomes slower than the easy runs already done.
-      const easyRuns = past.filter((a) => (a.classification.kind === 'easy' || a.classification.kind === 'long') && a.paceSPerKm !== null && a.distanceM !== null && diffDays(asOf, a.localDate as LocalDate) < 28 && !a.flags.some((f) => f.code === 'implausible_pace'));
-      const metres = easyRuns.reduce((m, a) => m + (a.distanceM as number), 0);
-      const done = easyRuns.reduce((t, a) => t + ((a.paceSPerKm as number) * (a.distanceM as number)) / metres, 0);
-      const mid = (byZone.easy.min + byZone.easy.max) / 2;
-      if (metres > 0 && done < mid) byZone.easy = scale(byZone.easy.min, { min: done / mid, max: (done / mid) * (byZone.easy.max / byZone.easy.min) });
-    }
     paceRanges = zones.map((zone) => ({ zone, paceSPerKm: byZone[zone], rpe: z.rpe[zone], revisable: true as const }));
     const age = diffDays(asOf, basis.localDate);
     if (basis.effortKind === 'max_test') {

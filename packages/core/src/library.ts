@@ -242,6 +242,8 @@ export interface BuildRunSessionOptions {
   /** For continuous sessions: desired distance. */
   targetDistanceM?: number;
   maxMinutes?: number;
+  /** Shortest continuous run that may be built, instead of `minRunMinutes`. */
+  minMinutes?: number;
   maxDistanceM?: number;
   /** Cap on minutes above low intensity. */
   maxNonLowMinutes?: number;
@@ -290,7 +292,7 @@ export function buildRunSession(type: RunSessionType, opts: BuildRunSessionOptio
     if (!Number.isFinite(distance) || distance <= 0) return null;
     const minutes = (distance / 1000) * easyPace / 60;
     const durationMin = Math.min(Math.ceil(minutes - 1e-9), Math.floor(maxMinutes));
-    if (durationMin < rules.training.minRunMinutes) return null;
+    if (durationMin < (opts.minMinutes ?? rules.training.minRunMinutes)) return null;
     const rpe = tpl.rpe;
     const goalMin = type === 'long' ? Math.round(opts.goalFinishMin ?? 0) : 0;
     const goalRange = zoneRange('goal');

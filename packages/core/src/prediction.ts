@@ -147,6 +147,7 @@ export function predict(input: PredictionInput, rulesIn: RulesConfig = DEFAULT_R
     targetDistanceM: target,
     ...(input.confirmedInactivity ? { confirmedInactivity: input.confirmedInactivity } : {}),
     ...(input.excludeDates ? { excludeDates: input.excludeDates } : {}),
+    startedOn: input.startedOn ?? null,
   });
   const cands = candidates(input, rules, new Set(est?.usedIds ?? []));
 

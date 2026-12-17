@@ -28,7 +28,7 @@ const LEGS = `${day(2)}:strength`; // Wednesday
 describe('validator: structure and availability (SAFE-101)', () => {
   it('a generated plan is valid; violations carry rule, severity, category and explanation', () => {
     const v = check(plan);
-    expect(v).toMatchObject({ ok: true, errors: [], rulesVersion: '0.5.0', blockedBySafety: [] });
+    expect(v).toMatchObject({ ok: true, errors: [], rulesVersion: '0.6.0', blockedBySafety: [] });
     const bad = check(patch(QUALITY, { date: day(6), weekday: 'sun', id: `${day(6)}:run` }));
     expect(bad.ok).toBe(false);
     for (const x of bad.violations) {
@@ -306,9 +306,9 @@ describe('prediction pipeline and rules config (v0.2.0)', () => {
   const tenK = classify([effort('ten', '2031-01-30', 10, '41:00')], AS_OF);
 
   it('versions and renamed parameters', () => {
-    expect(ENGINE_VERSION).toBe('0.5.0');
-    expect(RULES_VERSION).toBe('0.5.0');
-    expect(DEFAULT_RULES.version).toBe('0.5.0');
+    expect(ENGINE_VERSION).toBe('0.6.0');
+    expect(RULES_VERSION).toBe('0.6.0');
+    expect(DEFAULT_RULES.version).toBe('0.6.0');
     expect(DEFAULT_RULES.prediction).toMatchObject({ riegelK: 1.07, kLow: 1.05, kHigh: 1.1, maxAgeDays: 120, maxDistanceRatio: 4.5, minSourceDistanceM: 3000 });
     expect(DEFAULT_RULES.training.spacing).toEqual({ minHoursBetweenHard: 36, minHoursAfterHighIntensity: 48 });
     expect(DEFAULT_RULES.training.return).toMatchObject({ disruptionDays: 7, returnWeekPct: 70, noQualityDays: 7 });

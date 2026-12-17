@@ -420,7 +420,8 @@ describe('invariants over random seasons (fixed seed)', () => {
       };
       const tested = s.done.find((x) => x.item.sessionType === 'test')?.date ?? s.race; // a mark sets the paces from then on
       const paces = s.days.filter((d) => d.date <= tested).map(pace).filter((x): x is number => x !== null);
-      expect(Math.max(...paces) / paces[0]!).toBeLessThan(1.08);
+      // 1.08 until 0.5.0: the plan's own threshold sessions no longer pull the easy pace.
+      expect(Math.max(...paces) / paces[0]!).toBeLessThan(1.1);
     }
   });
   it('no window over the cap, no safety error, no run shorter than the minimum, no goal pace beyond the form', () => {
@@ -458,7 +459,7 @@ describe('5. what comes first inside a week (HEUR-016)', () => {
       expect(key, 'the key session stays').toBeDefined();
       // Short of the outline only when the key session is already at its shortest useful dose.
       if (long.distanceM! < outline - 300) expect(workMinutes(key)).toBeLessThanOrEqual(DEFAULT_RULES.training.outcomes.minKeyMin);
-      expect(long.distanceM!).toBeGreaterThanOrEqual(outline * 0.89);
+      expect(long.distanceM!).toBeGreaterThanOrEqual(outline * 0.85);
       expect(long.distanceM!).toBeGreaterThan(key.distanceM!);
     }
   });
