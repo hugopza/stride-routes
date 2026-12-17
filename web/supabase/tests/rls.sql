@@ -4,7 +4,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 
-select plan(53);
+select plan(71);
 
 -- Catalog: explicit privileges (independent of project default grants) -------
 select is(
@@ -12,7 +12,7 @@ select is(
     where t.schemaname = 'public' and not t.rowsecurity
       and t.tablename in ('profiles','races','availability','preferences','source_connections','activities',
         'activity_laps','manual_checkins','gym_sessions','workouts','plan_versions','plan_items','activity_matches',
-        'fitness_snapshots','prediction_snapshots','rule_versions','change_log','routes','route_favorites','sync_jobs','activity_splits','kept_routes')),
+        'fitness_snapshots','prediction_snapshots','rule_versions','change_log','routes','route_favorites','sync_jobs','activity_splits','kept_routes','intervals_connections','route_usage')),
   0, 'RLS enabled on every private table');
 select ok(not has_table_privilege('anon', 'public.activities', 'SELECT'), 'anon cannot SELECT activities');
 select ok(not has_table_privilege('anon', 'public.profiles', 'INSERT'), 'anon cannot INSERT profiles');
@@ -199,6 +199,72 @@ select throws_ok($$ select count(*) from public.activity_splits $$, '42501', nul
 select throws_ok($$ select count(*) from public.kept_routes $$, '42501', null, 'anon has no access to kept routes');
 select ok(not has_table_privilege('authenticated', 'public.activity_splits', 'TRUNCATE'), 'authenticated has no TRUNCATE on splits');
 select throws_ok($$ select count(*) from public.activities $$, '42501', null, 'anon has no access to private tables');
+
+-- ------------------------------------------------------- open to testers ---
+select set_config('role', 'anon', true);
+select throws_ok($$ select count(*) from public.intervals_connections $$, '42501', null, 'anon has no access to keys');
+select throws_ok($$ select public.take_route_quota() $$, '42501', null, 'anon cannot take route quota');
+select throws_ok($$ select public.delete_my_account() $$, '42501', null, 'anon cannot delete accounts');
+
+select pg_temp.act_as('aaaaaaaa-0000-4000-8000-00000000000a');
+select lives_ok($$
+  insert into public.intervals_connections (user_id, key_encrypted)
+  values ('aaaaaaaa-0000-4000-8000-00000000000a', 'k1:synthetic-ciphertext-of-a')
+$$, 'A can connect own account');
+select is(public.take_route_quota(), 'ok', 'A can search a route');
+select throws_ok($$ update public.route_usage set used = 0 $$, '42501', null, 'nobody can reset their own count');
+select throws_ok($$ delete from public.route_usage $$, '42501', null, 'nobody can delete their own count');
+
+select pg_temp.act_as('bbbbbbbb-0000-4000-8000-00000000000b');
+select is((select count(*)::int from public.intervals_connections), 0, 'B cannot see the key of A');
+select is((select count(*)::int from public.route_usage), 0, 'B cannot see the usage of A');
+select throws_ok($$
+  insert into public.intervals_connections (user_id, key_encrypted)
+  values ('aaaaaaaa-0000-4000-8000-00000000000a', 'k1:synthetic-ciphertext-of-b')
+$$, '42501', null, 'B cannot store a key for A');
+update public.intervals_connections set key_encrypted = 'k1:overwritten-by-user-b' where true;
+delete from public.intervals_connections where true;
+select is((select string_agg(public.take_route_quota(), ',') from generate_series(1, 31)),
+  repeat('ok,', 30) || 'person', 'B has a share of 30 searches a day');
+
+reset role;
+select is((select key_encrypted from public.intervals_connections), 'k1:synthetic-ciphertext-of-a', 'B changed nothing in the key of A');
+-- Others use up the shared budget: A still has a share, but there is nothing left to share.
+insert into auth.users (id, email, aud, role) values ('cccccccc-0000-4000-8000-00000000000c', 'user-c@example.test', 'authenticated', 'authenticated');
+insert into public.route_usage (user_id, day, used) values ('cccccccc-0000-4000-8000-00000000000c', (now() at time zone 'Europe/Madrid')::date, 119);
+select pg_temp.act_as('aaaaaaaa-0000-4000-8000-00000000000a');
+select is(public.take_route_quota(), 'everyone', 'the shared budget also stops');
+
+-- B deletes the account: everything of B goes and nothing of A.
+select pg_temp.act_as('bbbbbbbb-0000-4000-8000-00000000000b');
+insert into public.activities (id, user_id, provenance, start_local)
+  values ('b7b7b7b7-0000-4000-8000-000000000007', 'bbbbbbbb-0000-4000-8000-00000000000b', 'manual', '2027-01-12 08:30');
+insert into public.plan_versions (id, user_id, version, status, reason, engine_version) values
+  ('b8b8b8b8-0000-4000-8000-000000000008', 'bbbbbbbb-0000-4000-8000-00000000000b', 71, 'superseded', 'x', 'test');
+insert into public.plan_versions (user_id, version, status, reason, engine_version, parent_version_id) values
+  ('bbbbbbbb-0000-4000-8000-00000000000b', 72, 'superseded', 'x', 'test', 'b8b8b8b8-0000-4000-8000-000000000008');
+insert into public.intervals_connections (user_id, key_encrypted) values ('bbbbbbbb-0000-4000-8000-00000000000b', 'k1:synthetic-ciphertext-of-b');
+reset role;
+create temp table rows_of_a as
+  select (select count(*) from public.activities where user_id::text like 'aaaa%') activities, (select count(*) from public.plan_versions where user_id::text like 'aaaa%') plans;
+select pg_temp.act_as('bbbbbbbb-0000-4000-8000-00000000000b');
+select lives_ok($$ select public.delete_my_account() $$, 'B can delete own account');
+reset role;
+create function pg_temp.rows_left(who uuid) returns bigint language plpgsql as $$
+declare t text; n bigint; total bigint := 0;
+begin
+  for t in select c.table_name from information_schema.columns c join information_schema.tables b using (table_schema, table_name)
+           where c.table_schema = 'public' and c.column_name = 'user_id' and b.table_type = 'BASE TABLE' loop
+    execute format('select count(*) from public.%I where user_id = $1', t) into n using who;
+    total := total + n;
+  end loop;
+  return total;
+end $$;
+select is(pg_temp.rows_left('bbbbbbbb-0000-4000-8000-00000000000b'), 0::bigint, 'no table keeps a row of B');
+select is((select count(*)::int from auth.users where id = 'bbbbbbbb-0000-4000-8000-00000000000b'), 0, 'the account of B is gone');
+select ok((select r.activities > 0 and r.activities = (select count(*) from public.activities where user_id::text like 'aaaa%')
+  and r.plans = (select count(*) from public.plan_versions where user_id::text like 'aaaa%') from rows_of_a r), 'A keeps everything');
+select is((select count(*)::int from public.intervals_connections), 1, 'A keeps the connection');
 
 select * from finish();
 rollback;
