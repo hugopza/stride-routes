@@ -45,6 +45,10 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
     expect(itemId).toBeTruthy();
     await run.click();
     await page.getByRole("button", { name: "No puc" }).click();
+    // First it offers to move the session to another day.
+    await expect(page.getByTestId("cant-do-choice")).toBeVisible();
+    await expect(page.getByTestId("cant-do-choice").getByRole("button", { name: "Moure a un altre dia" })).toBeVisible();
+    await page.getByRole("button", { name: "No la puc fer" }).click();
     await expect(page.getByTestId("preview-changes")).toContainText("Retirada");
     await expect(page.getByTestId("preview-issues")).toHaveCount(0);
     await page.getByRole("button", { name: "Aplicar canvi" }).click();
@@ -54,6 +58,46 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
     await expect(page.getByRole("button", { name: "Desfer" })).toHaveCount(0);
     await expect(page.getByText("Canvi desfet")).toBeVisible();
     await expect(page.locator(`[data-item='${itemId}']`)).toHaveCount(1);
+  });
+
+  test("plan: a session cancelled with 'no puc' can still be moved to another day of its week", async ({ page }) => {
+    await page.goto("/pla");
+    const run = page.locator("[data-kind='run']").first();
+    const itemId = await run.getAttribute("data-item");
+    const date = itemId!.slice(0, 10);
+    await run.click();
+    await page.getByRole("button", { name: "No puc" }).click();
+    await page.getByRole("button", { name: "No la puc fer" }).click();
+    await page.getByRole("button", { name: "Aplicar canvi" }).click();
+    await expect(page.getByText("Pla actualitzat", { exact: true })).toBeVisible();
+    const day = page.getByTestId(`plan-day-${date}`);
+    await expect(day).toBeVisible();
+    // Only when another day of its week can still take it (the demo week depends on today's date).
+    test.skip((await day.getByTestId("cancelled-line").count()) === 0, "no day left in this week for the session");
+    await day.click();
+    await page.getByTestId("move-cancelled").click();
+    const targets = await page.locator("[data-testid^='move-target-']").evaluateAll((els) => els.map((e) => e.getAttribute("data-testid")!));
+    expect(targets.length).toBeGreaterThan(0);
+    // Safety still decides (e.g. a hard session next to the long run is blocked): take the first day it allows.
+    const apply = page.getByRole("button", { name: "Aplicar canvi" });
+    let applied = false;
+    for (const [n, id] of targets.entries()) {
+      if (n > 0) {
+        await page.getByRole("button", { name: "Cancel·lar" }).click();
+        await day.click();
+        await page.getByTestId("move-cancelled").click();
+      }
+      await page.getByTestId(id).click();
+      await expect(page.getByTestId("preview-changes")).toContainText("No puc");
+      if (await apply.isEnabled()) {
+        await apply.click();
+        applied = true;
+        break;
+      }
+    }
+    test.skip(!applied, "every day left this week is blocked for safety");
+    await expect(page.getByText("Pla actualitzat", { exact: true })).toBeVisible();
+    await expect(page.getByTestId(`plan-day-${date}`).getByTestId("cancelled-line")).toHaveCount(0);
   });
 
   test("plan: month view with day cells that open the session sheet", async ({ page }) => {

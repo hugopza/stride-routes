@@ -10,7 +10,7 @@ import { CheckinCard, PostWorkoutCard } from "@/components/stride/checkin-card";
 import { PainFollowUpCard } from "@/components/stride/pain";
 import { SessionHero } from "@/components/stride/session-hero";
 import { WeekStrip, mainItem } from "@/components/stride/week-strip";
-import { AdaptationPreviewSheet, usePlanActions } from "@/components/stride/plan-actions";
+import { AdaptationPreviewSheet, CancelledMoves, usePlanActions, type PlanActions } from "@/components/stride/plan-actions";
 import { TypeIcon, coreItemFor, sessionTargets, toneStyle } from "@/components/stride/session";
 import { ActualWorkouts } from "@/components/stride/actual-workout";
 import { activitiesOn } from "@/lib/day-activity";
@@ -50,7 +50,7 @@ function UpcomingRow({ item, core, onSelect }: { item: PlanItem; core: CorePlanI
   );
 }
 
-function RestCard({ date, data, next, onSelect }: { date: string; data: StrideData; next: PlanItem | undefined; onSelect: (d: string) => void }) {
+function RestCard({ date, data, next, onSelect, actions }: { date: string; data: StrideData; next: PlanItem | undefined; onSelect: (d: string) => void; actions: PlanActions }) {
   return (
     <article style={toneStyle("rest")} className="tone-glow relative overflow-hidden rounded-3xl border border-border p-4 shadow-(--shadow-card) animate-rise" data-testid="rest-day">
       <div className="flex items-start gap-3">
@@ -63,6 +63,9 @@ function RestCard({ date, data, next, onSelect }: { date: string; data: StrideDa
         </div>
       </div>
       <p className="mt-3 text-sm leading-relaxed text-muted-foreground">{t.home.restBody}</p>
+      <div className="mt-4 empty:hidden">
+        <CancelledMoves key={date} date={date} data={data} actions={actions} />
+      </div>
       {next && (
         <button
           type="button"
@@ -126,7 +129,7 @@ function Today({ data }: { data: StrideData }) {
             testId={selected === data.today ? "today-session" : "day-session"}
           />
         ) : main ? (
-          <RestCard date={selected} data={data} next={nextAfter(selected)} onSelect={select} />
+          <RestCard date={selected} data={data} next={nextAfter(selected)} onSelect={select} actions={actions} />
         ) : (
           <div className="flex flex-col items-center gap-2 rounded-[1.75rem] border border-dashed border-border px-6 py-10 text-center" data-testid="no-session-day">
             <CalendarOff className="size-7 text-muted-foreground" aria-hidden />

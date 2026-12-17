@@ -678,19 +678,76 @@ function placeOn(item: CorePlanItem, others: CorePlanItem[], avail: CoreDayAvail
 /** Last day of the Monday–Sunday week of `date`. */
 const weekEnd = (date: ISODate) => addDays(weekStart(date), 6);
 
+/** Note of the `missed` event a "No puc" records (see `previewAdaptation`): how a cancelled session is found again. */
+const CANT_DO_NOTE = "L'usuari no pot fer la sessió";
+
+/** True once a copy of `itemId` was moved out of its day (in this version or one it comes from): never twice. */
+function movedAlready(active: PlanVersion, history: PlanVersion[], itemId: string): boolean {
+  return lineage(active, history).some((v) => v.core?.items.some((i) => i.reasons.some((r) => r.key === MOVED_MISSED && r.params?.from === itemId)));
+}
+
+/** Nothing of the kind of `item` was logged on its day. */
+function nothingLogged(state: EngineState, item: CorePlanItem): boolean {
+  return !state.classified.some((a) => a.localDate === item.date && (item.kind === "run" ? isRunActivity(a) : a.sport === "strength"));
+}
+
 /**
  * A session of a past day that can still be moved to today or later: a run or gym session of this
  * week, not done, not skipped, nothing of its kind logged that day, not moved already.
  * Kept to the same week so the week's planned volume does not grow (SAFE-006).
  */
-function movableFromPast(state: EngineState, active: PlanVersion, item: CorePlanItem): boolean {
+function movableFromPast(state: EngineState, active: PlanVersion, history: PlanVersion[], item: CorePlanItem): boolean {
   const today = state.today;
   if (item.date >= today || item.date < weekStart(today) || (item.kind !== "run" && item.kind !== "strength")) return false;
   const st = active.items.find((i) => i.id === item.id)?.status;
   if (st === "done" || st === "skipped" || st === "rescheduled") return false;
-  const logged = state.classified.some((a) => a.localDate === item.date && (item.kind === "run" ? isRunActivity(a) : a.sport === "strength"));
-  if (logged) return false;
-  return !active.core?.items.some((i) => i.reasons.some((r) => r.key === MOVED_MISSED && r.params?.from === item.id));
+  // A copy already moved from another day is not moved again.
+  if (item.reasons.some((r) => r.key === MOVED_MISSED)) return false;
+  return nothingLogged(state, item) && !movedAlready(active, history, item.id);
+}
+
+interface Cancelled {
+  /** The session as it was planned before "No puc". */
+  item: CorePlanItem;
+  /** The version it was cancelled from (the week's planned volume is measured against it). */
+  source: CorePlanVersion;
+}
+
+/**
+ * Sessions of this Monday–Sunday week taken out with "No puc" that can still be moved to today or a
+ * later day of their week, with the rules of a missed session: run or gym, nothing of its kind logged
+ * that day, not moved already. Found in the version the "No puc" was applied to: the day itself is
+ * rest now. Most recent first.
+ */
+function cancelledSessionsOf(state: EngineState, active: PlanVersion, history: PlanVersion[]): Cancelled[] {
+  const core = active.core;
+  if (!core) return [];
+  const today = state.today;
+  const chain = lineage(active, history);
+  const out: Cancelled[] = [];
+  const seen = new Set<string>();
+  chain.forEach((v, k) => {
+    const source = chain[k + 1]?.core;
+    for (const e of v.core?.events ?? []) {
+      if (e.type !== "missed" || e.note !== CANT_DO_NOTE || !source || seen.has(e.itemId)) continue;
+      seen.add(e.itemId);
+      const item = source.items.find((i) => i.id === e.itemId);
+      if (!item || (item.kind !== "run" && item.kind !== "strength") || item.date < weekStart(today) || item.date > weekEnd(today)) continue;
+      // Back in the plan (an undo, a rebuild): it is an ordinary session again.
+      if (core.items.some((i) => i.id === item.id || (i.date === item.date && i.kind === item.kind))) continue;
+      if (item.reasons.some((r) => r.key === MOVED_MISSED) || !nothingLogged(state, item) || movedAlready(active, history, item.id)) continue;
+      out.push({ item, source });
+    }
+  });
+  return out;
+}
+
+/** Sessions cancelled with "No puc" that can still be moved (see `cancelledSessionsOf`), optionally of one day. */
+export function cancelledSessions(state: EngineState, active: PlanVersion | null, history: PlanVersion[], date?: ISODate): CorePlanItem[] {
+  if (!active?.core || state.recovery.hold.active) return [];
+  return cancelledSessionsOf(state, active, history)
+    .map((c) => c.item)
+    .filter((i) => date === undefined || i.date === date);
 }
 
 export interface MoveTarget {
@@ -708,10 +765,12 @@ export function moveTargets(state: EngineState, active: PlanVersion | null, hist
   const core = active?.core;
   if (!active || !core || state.recovery.hold.active) return [];
   const today = state.today;
-  const item = core.items.find((i) => i.id === itemId);
+  const inPlan = core.items.find((i) => i.id === itemId);
+  // A session cancelled with "No puc" is no longer in the plan: it moves like a missed one.
+  const item = inPlan ?? cancelledSessionsOf(state, active, history).find((c) => c.item.id === itemId)?.item;
   if (!item || item.locked || item.blockedBySafety || (item.kind !== "run" && item.kind !== "strength")) return [];
-  const fromPast = item.date < today;
-  if (fromPast && !movableFromPast(state, active, item)) return [];
+  const fromPast = !inPlan || item.date < today;
+  if (inPlan && item.date < today && !movableFromPast(state, active, history, item)) return [];
   const last = fromPast && weekEnd(item.date) < core.endDate ? weekEnd(item.date) : core.endDate;
   const raceDate = toRaceGoal(state.inputs.race)?.raceDate ?? null;
   const noExercise = state.recovery.noExerciseUntil;
@@ -728,6 +787,21 @@ export function moveTargets(state: EngineState, active: PlanVersion | null, hist
   return out;
 }
 
+/**
+ * What "No puc" does first: offer to move the session when there is a day to move it to, otherwise
+ * go straight to taking it out of the plan.
+ */
+export function cantDoFlow(state: EngineState, active: PlanVersion | null, history: PlanVersion[], itemId: string): "offer_move" | "cant_do" {
+  return moveTargets(state, active, history, itemId).length > 0 ? "offer_move" : "cant_do";
+}
+
+/** Run distance planned in the Monday–Sunday week of `date`, without `skip`. */
+function weekRunM(items: CorePlanItem[], date: LocalDate, skip?: string): number {
+  const ws = weekStart(date);
+  const we = weekEnd(date);
+  return items.filter((i) => i.kind === "run" && i.date >= ws && i.date <= we && i.id !== skip).reduce((s, i) => s + (i.distanceM ?? 0), 0);
+}
+
 /** Introduced errors that a move chosen by the runner shows as a warning: the shape of the week, not safety. */
 const SOFT_FOR_MOVE: ReadonlySet<string> = new Set([RULE_IDS.realRestDay]);
 
@@ -741,10 +815,13 @@ export function previewAdaptation(
   const prev = active.core;
   if (!prev) return null;
   const today = state.today;
-  const target = prev.items.find((i) => i.id === action.itemId);
+  const inPlan = prev.items.find((i) => i.id === action.itemId);
+  // A session cancelled with "No puc" can still be moved (only moved) to today or later in its week.
+  const cancelled = !inPlan && action.type === "move" && !state.recovery.hold.active ? (cancelledSessionsOf(state, active, history).find((c) => c.item.id === action.itemId) ?? null) : null;
+  const target = inPlan ?? cancelled?.item;
   if (!target || target.kind === "rest" || target.kind === "race") return null;
   // A past session not done can still be moved (only moved) to today or later in its week.
-  if (target.date < today && !(action.type === "move" && movableFromPast(state, active, target))) return null;
+  if (inPlan && target.date < today && !(action.type === "move" && movableFromPast(state, active, history, target))) return null;
   const input = buildPlanInput(state, { createdAt, overrides: pendingAvailabilityOverrides(active, history, today), plan: prev });
   const why = new Map<string, Reason[]>();
   let core: CorePlanVersion;
@@ -752,6 +829,7 @@ export function previewAdaptation(
   let label: string;
   let extended: Record<LocalDate, CoreDayAvailability> = {};
   let rescheduledId: string | null = null;
+  let weekGrew: Violation | null = null;
 
   if (action.type === "cant_do") {
     label = `No puc: ${target.title} (${target.date})`;
@@ -770,8 +848,8 @@ export function previewAdaptation(
     ctx = base.validationContext;
     const items = base.version.items.map((i) => structuredClone(i));
     const idx = items.findIndex((i) => i.id === target.id);
-    if (idx < 0) return null;
-    const cur = items[idx];
+    if (idx < 0 && !cancelled) return null;
+    const cur = cancelled ? structuredClone(cancelled.item) : items[idx];
     if (action.type === "soften") {
       if (cur.kind !== "run" || !cur.run) return null;
       label = `Més suau: ${cur.title} (${cur.date})`;
@@ -809,7 +887,9 @@ export function previewAdaptation(
       // has two of a kind. Safety still decides: the validator checks the result like any change.
       const toDate = action.toDate;
       const fromDate = cur.date;
-      const fromPast = fromDate < today;
+      // A missed session of a past day, or one cancelled with "No puc" (today's too): its day keeps
+      // what it has (the past, or the rest left by "No puc") and the session only moves later in its week.
+      const fromPast = fromDate < today || cancelled != null;
       if (toDate < today || toDate === fromDate || toDate > base.version.endDate || cur.locked) return null;
       if (fromPast && toDate > weekEnd(fromDate)) return null;
       if (items.some((i) => i.date === toDate && (i.kind === "race" || i.blockedBySafety))) return null;
@@ -817,9 +897,11 @@ export function previewAdaptation(
       // Nothing goes back to a past day, and a locked session is never moved.
       if (partner && (fromPast || partner.locked)) return null;
       label = `Moure ${cur.title}: ${fromDate} → ${toDate}`;
-      const r: Reason = fromPast
-        ? { key: MOVED_MISSED, text: `Sessió del ${fromDate} no feta, moguda a petició teva. No s'afegeix a cap altra sessió.`, ruleId: "PREF-002", params: { from: cur.id } }
-        : reason("user_move", "Moguda a petició teva.", "PREF-002");
+      const r: Reason = cancelled
+        ? { key: MOVED_MISSED, text: `Sessió del ${fromDate} que havies anul·lat amb «No puc», moguda a petició teva. No s'afegeix a cap altra sessió.`, ruleId: "PREF-002", params: { from: cur.id } }
+        : fromPast
+          ? { key: MOVED_MISSED, text: `Sessió del ${fromDate} no feta, moguda a petició teva. No s'afegeix a cap altra sessió.`, ruleId: "PREF-002", params: { from: cur.id } }
+          : reason("user_move", "Moguda a petició teva.", "PREF-002");
       const availOn = (d: LocalDate) => extended[d] ?? dayAvailability(input, d);
       const relocate = (i: CorePlanItem, date: LocalDate, others: CorePlanItem[]): CorePlanItem | null => {
         const spot = placeOn(i, others, availOn(date));
@@ -840,7 +922,20 @@ export function previewAdaptation(
       items.splice(0, items.length, ...out);
       for (const i of [cur, moved, ...(partner ? [partner] : []), ...(back ? [back] : [])]) why.set(i.id, [r]);
       if (fromPast) {
-        rescheduledId = cur.id;
+        if (!cancelled) rescheduledId = cur.id;
+        // SAFE-006, also when other days changed since: the week never holds more than it was planned with.
+        const planned = weekRunM((cancelled?.source ?? prev).items, fromDate);
+        if (cur.kind === "run" && weekRunM(out, fromDate, cur.id) > planned + 1e-6) {
+          weekGrew = {
+            ruleId: RULE_IDS.noCompensation,
+            severity: "error",
+            category: "safety",
+            date: toDate,
+            itemIds: [moved.id],
+            message: "La setmana tindria més volum del que tenia planificat.",
+            explanation: "Una sessió moguda dins la seva setmana no pot fer créixer el volum planificat d'aquella setmana.",
+          };
+        }
         // The week keeps the volume it was planned with: a session of this week moved within it is
         // not missed volume added on top (SAFE-006 compares against the plan as if it had been there).
         ctx = { ...ctx, previous: { ...prev, items: [...prev.items.filter((i) => i.id !== cur.id && i.id !== moved.id), moved] } };
@@ -858,7 +953,7 @@ export function previewAdaptation(
   // A day the runner chose for a move may break the usual shape of the week (a rest day every 7):
   // shown, not blocking. Safety, race and past/locked integrity errors still block.
   const soft = action.type === "move" ? introduced.filter((v) => SOFT_FOR_MOVE.has(v.ruleId)) : [];
-  const issues = introduced.filter((v) => !soft.includes(v));
+  const issues = [...introduced.filter((v) => !soft.includes(v)), ...(weekGrew ? [weekGrew] : [])];
   const webItems = toWebItems(core.items, active.items);
   if (rescheduledId) for (const i of webItems) if (i.id === rescheduledId) i.status = "rescheduled";
   return {

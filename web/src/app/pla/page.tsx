@@ -25,7 +25,7 @@ import { BottomSheet, SheetTitle } from "@/components/stride/bottom-sheet";
 import { PlanUpdatedNotice } from "@/components/stride/plan-updated-notice";
 import { AdaptationPreviewSheet, WD_SHORT, usePlanActions } from "@/components/stride/plan-actions";
 import type { StrideData } from "@/components/stride/stride-provider";
-import { rebuildPlan, weekStandingM } from "@/lib/engine";
+import { cancelledSessions, rebuildPlan, weekStandingM } from "@/lib/engine";
 import { tagsFor } from "@/lib/safety-consent";
 import { addDays, dateInTz, diffDays, formatShortDate, weekStart, weekdayOf } from "@/lib/time";
 import { formatKm } from "@/lib/format";
@@ -49,6 +49,7 @@ function DayRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onOp
   const done = activitiesOn(data.activities, item.date).filter((a) => fulfils(a, item));
   // Extra activities are listed once, on the first session of the day.
   const unplanned = dayItems.find((i) => i.type !== "rest")?.id === item.id ? unplannedOn(data.activities, dayItems, item.date) : [];
+  const cancelled = dayItems.find((i) => i.type !== "rest")?.id === item.id ? cancelledSessions(data.engine, data.plan, data.history, item.date) : [];
   return (
     <button
       type="button"
@@ -83,6 +84,11 @@ function DayRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onOp
         {unplanned.map((a) => (
           <UnplannedLine key={a.id} activity={a} extra />
         ))}
+        {cancelled.map((c) => (
+          <p key={c.id} className="truncate text-xs text-muted-foreground" data-testid="cancelled-line">
+            {t.plan.cancelledLine(c.title)}
+          </p>
+        ))}
         {segments.length > 0 && <StructureBar segments={segments} size="sm" animate={false} className="max-w-[12rem]" />}
         <Tags tags={tags} />
         {item.blockedBySafety && <span className="sr-only" data-testid="blocked-by-safety">{t.plan.blocked}</span>}
@@ -96,6 +102,7 @@ function RestRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onO
   const isToday = item.date === data.today;
   const tags = tagsFor(data.decisions, item.date, item.id);
   const done = activitiesOn(data.activities, item.date);
+  const cancelled = cancelledSessions(data.engine, data.plan, data.history, item.date);
   return (
     <button
       type="button"
@@ -115,6 +122,11 @@ function RestRow({ item, data, onOpen }: { item: PlanItem; data: StrideData; onO
       <Moon className="size-4" aria-hidden />
       <span className="min-w-0 flex-1 text-sm font-medium">
         {item.title}
+        {cancelled.map((c) => (
+          <span key={c.id} className="block truncate text-xs" data-testid="cancelled-line">
+            {t.plan.cancelledLine(c.title)}
+          </span>
+        ))}
         {done.map((a) => (
           <UnplannedLine key={a.id} activity={a} />
         ))}

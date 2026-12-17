@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { useStride, type StrideData } from "@/components/stride/stride-provider";
 import { BottomSheet, SheetDescription, SheetFooter, SheetTitle } from "@/components/stride/bottom-sheet";
 import { SessionSummary, TYPE_COLOR, coreItemFor } from "@/components/stride/session";
-import { moveTargets, previewAdaptation, rebuildPlan, type Adaptation, type AdaptationPreview } from "@/lib/engine";
+import { cancelledSessions, cantDoFlow, moveTargets, previewAdaptation, rebuildPlan, type Adaptation, type AdaptationPreview, type MoveTarget } from "@/lib/engine";
 import { toWebItem } from "@/lib/core-mapping";
 import { sessionRoute, sessionRouteHref } from "@/lib/routes/session-route";
 import { canApply, previewChecks, violationText } from "@/lib/plan-safety";
@@ -127,21 +127,68 @@ export function isActionable(item: PlanItem, hold: boolean): boolean {
   return item.type !== "rest" && item.type !== "race" && !item.blockedBySafety && !hold && item.status !== "done" && item.status !== "skipped" && item.status !== "rescheduled";
 }
 
+/** Days a session can be moved to (engine `moveTargets`), one button each. */
+function MoveGrid({ itemId, targets, actions, onBack }: { itemId: string; targets: MoveTarget[]; actions: PlanActions; onBack: () => void }) {
+  return (
+    <div>
+      <p className="mb-2 eyebrow">{t.plan.moveTo}</p>
+      {targets.length === 0 && <p className="text-sm text-muted-foreground">{t.plan.moveNone}</p>}
+      <div className="grid grid-cols-4 gap-2">
+        {targets.map(({ date: d, outsideAvailability }) => (
+          <Button
+            key={d}
+            variant="secondary"
+            className="h-16 flex-col gap-0"
+            data-testid={`move-target-${d}`}
+            title={outsideAvailability ? t.plan.moveOutside : undefined}
+            onClick={() => actions.propose({ type: "move", itemId, toDate: d })}
+          >
+            <span className="text-[11px] uppercase text-muted-foreground">{WD_SHORT[weekdayOf(d)]}</span>
+            <span className="tabular font-semibold">{formatShortDate(d)}</span>
+            {outsideAvailability && (
+              <span className="text-[10px] text-muted-foreground" aria-label={t.plan.moveOutside}>
+                {t.plan.moveOutsideShort}
+              </span>
+            )}
+          </Button>
+        ))}
+      </div>
+      <Button size="lg" variant="ghost" className="mt-2 h-11 w-full" onClick={onBack}>
+        {t.app.back}
+      </Button>
+    </div>
+  );
+}
+
 /**
  * Fet / Canviar / No puc, then soften / move-to-day. A day is offered for a move whatever the
  * usual availability or the other sessions that day (engine `moveTargets`); a session of a past
- * day of this week that was not done can be moved too.
+ * day of this week that was not done can be moved too. "No puc" first offers to move the session
+ * (when there is a day for it), and only then takes it out of the plan.
  */
 export function SessionActions({ item, data, actions }: { item: PlanItem; data: StrideData; actions: PlanActions }) {
-  const [mode, setMode] = useState<"detail" | "change" | "move">("detail");
+  const [mode, setMode] = useState<"detail" | "change" | "move" | "cant">("detail");
+  const [moveBack, setMoveBack] = useState<"detail" | "change" | "cant">("change");
   const hold = data.engine.recovery.hold.active;
   const actionable = isActionable(item, hold);
   const targets = actionable ? moveTargets(data.engine, data.plan, data.history, item.id) : [];
   const route = sessionRoute(item, coreItemFor(data.plan, item.id));
   const pastMovable = item.date < data.today && targets.length > 0;
+  // A session cancelled with "No puc" that day is offered once, with the day's main item.
+  const dayItems = (data.plan?.items ?? []).filter((i) => i.date === item.date);
+  const mainOfDay = (dayItems.find((i) => i.type !== "rest") ?? dayItems[0])?.id === item.id;
+  const openMove = (back: "detail" | "change" | "cant") => {
+    setMoveBack(back);
+    setMode("move");
+  };
+  const cantDo = () => {
+    if (cantDoFlow(data.engine, data.plan, data.history, item.id) === "offer_move") setMode("cant");
+    else actions.propose({ type: "cant_do", itemId: item.id });
+  };
 
   return (
     <div className="space-y-2">
+      {mainOfDay && <CancelledMoves date={item.date} data={data} actions={actions} />}
       {actionable && mode === "detail" && item.date < data.today && !pastMovable && (
         <Button size="lg" className="h-12 w-full text-base" onClick={() => void actions.markDone(item)}>
           <Check aria-hidden /> {t.plan.markDone}
@@ -152,7 +199,7 @@ export function SessionActions({ item, data, actions }: { item: PlanItem; data: 
           <Button size="lg" className="h-12 text-base" onClick={() => void actions.markDone(item)}>
             <Check aria-hidden strokeWidth={2.75} /> {t.plan.markDone}
           </Button>
-          <Button size="lg" variant="secondary" className="h-12" data-testid="move-past" onClick={() => setMode("move")}>
+          <Button size="lg" variant="secondary" className="h-12" data-testid="move-past" onClick={() => openMove("detail")}>
             <Shuffle aria-hidden /> {t.plan.move}
           </Button>
         </div>
@@ -165,7 +212,7 @@ export function SessionActions({ item, data, actions }: { item: PlanItem; data: 
           <Button size="lg" variant="secondary" className="h-12" onClick={() => setMode("change")}>
             <Shuffle aria-hidden /> {t.plan.change}
           </Button>
-          <Button size="lg" variant="destructive" className="h-12" onClick={() => actions.propose({ type: "cant_do", itemId: item.id })}>
+          <Button size="lg" variant="destructive" className="h-12" onClick={cantDo}>
             <X aria-hidden /> {t.plan.cantDo}
           </Button>
         </div>
@@ -177,7 +224,7 @@ export function SessionActions({ item, data, actions }: { item: PlanItem; data: 
               {t.plan.soften}
             </Button>
           )}
-          <Button size="lg" variant="secondary" className="h-12" onClick={() => setMode("move")}>
+          <Button size="lg" variant="secondary" className="h-12" onClick={() => openMove("change")}>
             {t.plan.move}
           </Button>
           <Button size="lg" variant="ghost" className="h-11" onClick={() => setMode("detail")}>
@@ -185,35 +232,21 @@ export function SessionActions({ item, data, actions }: { item: PlanItem; data: 
           </Button>
         </div>
       )}
-      {mode === "move" && (
-        <div>
-          <p className="mb-2 eyebrow">{t.plan.moveTo}</p>
-          {targets.length === 0 && <p className="text-sm text-muted-foreground">{t.plan.moveNone}</p>}
-          <div className="grid grid-cols-4 gap-2">
-            {targets.map(({ date: d, outsideAvailability }) => (
-              <Button
-                key={d}
-                variant="secondary"
-                className="h-16 flex-col gap-0"
-                data-testid={`move-target-${d}`}
-                title={outsideAvailability ? t.plan.moveOutside : undefined}
-                onClick={() => actions.propose({ type: "move", itemId: item.id, toDate: d })}
-              >
-                <span className="text-[11px] uppercase text-muted-foreground">{WD_SHORT[weekdayOf(d)]}</span>
-                <span className="tabular font-semibold">{formatShortDate(d)}</span>
-                {outsideAvailability && (
-                  <span className="text-[10px] text-muted-foreground" aria-label={t.plan.moveOutside}>
-                    {t.plan.moveOutsideShort}
-                  </span>
-                )}
-              </Button>
-            ))}
-          </div>
-          <Button size="lg" variant="ghost" className="mt-2 h-11 w-full" onClick={() => setMode(pastMovable ? "detail" : "change")}>
+      {mode === "cant" && (
+        <div className="grid gap-2" data-testid="cant-do-choice">
+          <p className="text-sm text-muted-foreground">{t.plan.cantDoAsk}</p>
+          <Button size="lg" variant="secondary" className="h-12" onClick={() => openMove("cant")}>
+            <Shuffle aria-hidden /> {t.plan.move}
+          </Button>
+          <Button size="lg" variant="destructive" className="h-12" onClick={() => actions.propose({ type: "cant_do", itemId: item.id })}>
+            <X aria-hidden /> {t.plan.cantDoConfirm}
+          </Button>
+          <Button size="lg" variant="ghost" className="h-11" onClick={() => setMode("detail")}>
             {t.app.back}
           </Button>
         </div>
       )}
+      {mode === "move" && <MoveGrid itemId={item.id} targets={targets} actions={actions} onBack={() => setMode(moveBack)} />}
       {route && mode === "detail" && (
         <Button
           variant="outline"
@@ -226,6 +259,38 @@ export function SessionActions({ item, data, actions }: { item: PlanItem; data: 
           <MapIcon aria-hidden /> {t.routes.generateFromSession}
         </Button>
       )}
+    </div>
+  );
+}
+
+/**
+ * A day left as rest by "No puc": the cancelled session can still be moved to today or a later day
+ * of its week (engine `cancelledSessions` / `moveTargets`, same rules as a missed session).
+ */
+export function CancelledMoves({ date, data, actions }: { date: string; data: StrideData; actions: PlanActions }) {
+  const [open, setOpen] = useState<string | null>(null);
+  const items = cancelledSessions(data.engine, data.plan, data.history, date)
+    .map((c) => ({ item: c, targets: moveTargets(data.engine, data.plan, data.history, c.id) }))
+    .filter((c) => c.targets.length > 0);
+  if (items.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      {items.map(({ item, targets }) => (
+        <div key={item.id} className="space-y-2 rounded-2xl bg-surface-2 p-3" data-testid={`cancelled-${item.id}`}>
+          <div>
+            <p className="eyebrow">{t.plan.cancelledTitle}</p>
+            <p className="text-sm font-semibold">{item.title}</p>
+            <p className="text-xs text-muted-foreground">{t.plan.cancelledHint}</p>
+          </div>
+          {open === item.id ? (
+            <MoveGrid itemId={item.id} targets={targets} actions={actions} onBack={() => setOpen(null)} />
+          ) : (
+            <Button size="lg" variant="secondary" className="h-12 w-full" data-testid="move-cancelled" onClick={() => setOpen(item.id)}>
+              <Shuffle aria-hidden /> {t.plan.move}
+            </Button>
+          )}
+        </div>
+      ))}
     </div>
   );
 }

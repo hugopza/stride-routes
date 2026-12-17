@@ -52,7 +52,7 @@ describe("DemoRepository", () => {
   it("persists core plan versions; undo/redo move the current pointer (core history); nothing is deleted", async () => {
     const { repo: r } = repo();
     const v1 = (await r.getActivePlan())!;
-    expect(v1.core?.engineVersion).toBe("0.6.0");
+    expect(v1.core?.engineVersion).toBe("0.6.1");
     expect(v1.items.every((i) => i.kind != null)).toBe(true);
     expect(await r.undoPlanVersion("2027-01-13")).toBeNull(); // initial plan cannot be undone
     const p = preview(v1, "cant_do");

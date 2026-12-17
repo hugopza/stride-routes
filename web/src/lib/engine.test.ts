@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   HALF_MARATHON_M,
   computeEngineState,
+  cancelledSessions,
+  cantDoFlow,
   coverageRows,
   createInitialPlan,
   gpsAdjustedPace,
@@ -403,6 +405,125 @@ describe("plan refresh and user adaptations (core replan + validatePlan)", () =>
       const v2 = asVersion(refreshPlan(s2, v1, [v1], `${d2}T08:00:00.000Z`)!.next, 2, v1.id);
       const missed = v2.items.find((i) => i.date === TODAY && i.kind === "run")!;
       expect(previewAdaptation(s2, v2, [v1, v2], { type: "move", itemId: missed.id, toDate: "2027-01-18" }, `${d2}T08:05:00.000Z`)).toBeNull();
+    });
+
+    describe("'no puc': first a move, and a cancelled session can still be moved within its week", () => {
+      const week = (items: { date: string; kind: string; distanceM: number | null }[]) => items.filter((i) => i.kind === "run" && i.date >= "2027-01-11" && i.date <= "2027-01-17").reduce((a, i) => a + (i.distanceM ?? 0), 0);
+      /** Wednesday's easy run cancelled with "No puc" on Wednesday (v2). */
+      const cancelledToday = () => {
+        const run = easy();
+        const p = previewAdaptation(state, v1, [v1], { type: "cant_do", itemId: run.id }, "2027-01-13T10:05:00.000Z")!;
+        expect(p.issues).toEqual([]);
+        return { run, v2: asVersion(p.next, 2, v1.id) };
+      };
+      /** The next day (Thursday), after the daily refresh (v3). */
+      const nextDay = () => {
+        const { run, v2 } = cancelledToday();
+        const d2 = addDays(TODAY, 1);
+        const s2 = computeEngineState(inputs({ today: d2, nowIso: `${d2}T08:00:00.000Z` }));
+        const up = refreshPlan(s2, v2, [v1, v2], `${d2}T08:00:00.000Z`);
+        const v3 = up ? asVersion(up.next, 3, v2.id) : v2;
+        return { run, v1, v2, v3, s2, d2, history: up ? [v1, v2, v3] : [v1, v2] };
+      };
+
+      it("'no puc' offers a move first; with no day to move it to it goes straight to taking it out", () => {
+        const run = easy();
+        expect(moveTargets(state, v1, [v1], run.id).length).toBeGreaterThan(0);
+        expect(cantDoFlow(state, v1, [v1], run.id)).toBe("offer_move");
+        // A plan that ends today: no other day to move it to.
+        const short = { ...v1, core: { ...v1.core!, endDate: TODAY } };
+        expect(moveTargets(state, short, [short], run.id)).toEqual([]);
+        expect(cantDoFlow(state, short, [short], run.id)).toBe("cant_do");
+        expect(previewAdaptation(state, short, [short], { type: "cant_do", itemId: run.id }, NOW)).not.toBeNull();
+        // During a safety hold there is nothing to move either.
+        const ill = computeEngineState(inputs({ checkins: [ci(TODAY, { illness: ["fever"] })] }));
+        expect(cantDoFlow(ill, v1, [v1], run.id)).toBe("cant_do");
+      });
+
+      it("yesterday's session cancelled with 'no puc' moves to a later day with no run; the week does not grow and its day stays rest", () => {
+        const { run, v3, s2, d2, history } = nextDay();
+        expect(v3.core!.items.filter((i) => i.date === TODAY).map((i) => i.kind)).toEqual(["rest"]);
+        expect(cancelledSessions(s2, v3, history, TODAY).map((i) => i.id)).toEqual([run.id]);
+        const targets = moveTargets(s2, v3, history, run.id).map((x) => x.date);
+        expect(targets).not.toContain(d2); // Thursday already has a run
+        expect(targets).not.toContain("2027-01-17"); // Sunday's long run
+        expect(targets).not.toContain(TODAY);
+        expect(targets.every((d) => d > d2 && d <= "2027-01-17")).toBe(true);
+        const fri = "2027-01-15";
+        expect(targets).toContain(fri);
+        const p = previewAdaptation(s2, v3, history, { type: "move", itemId: run.id, toDate: fri }, `${d2}T08:05:00.000Z`)!;
+        expect(p.issues).toEqual([]);
+        expect(p.blockedBySafety).toEqual([]);
+        const moved = on(p.next.core, fri, "run")!;
+        expect(moved).toMatchObject({ sessionType: run.sessionType, distanceM: run.distanceM });
+        expect(moved.reasons.at(-1)).toMatchObject({ key: "user_move_missed", params: { from: run.id } });
+        expect(moved.reasons.at(-1)!.text).toContain("No puc");
+        expect(on(p.next.core, fri, "strength")).toEqual(on(v3.core!, fri, "strength")); // the gym stays
+        // the cancelled day stays rest, and the week holds no more than it was planned with
+        expect(p.next.core.items.filter((i) => i.date === TODAY).map((i) => i.kind)).toEqual(["rest"]);
+        expect(week(p.next.core.items)).toBeLessThanOrEqual(week(v1.core!.items));
+        expect(p.diff.changes).toContainEqual(expect.objectContaining({ type: "added", itemId: moved.id }));
+      });
+
+      it("a cancelled session is not moved twice, nor into the next week, nor onto a day with a run", () => {
+        const { run, v3, s2, d2, history } = nextDay();
+        const at = (toDate: string) => previewAdaptation(s2, v3, history, { type: "move", itemId: run.id, toDate }, `${d2}T08:05:00.000Z`);
+        expect(at("2027-01-18")).toBeNull(); // next week
+        expect(at(d2)).toBeNull(); // Thursday's run
+        expect(at("2027-01-17")).toBeNull(); // Sunday's long run
+        expect(at(TODAY)).toBeNull(); // its own day (and the past)
+        const p = at("2027-01-16")!;
+        expect(p.issues).toEqual([]);
+        const v4 = asVersion(p.next, 4, v3.id);
+        const h4 = [...history, v4];
+        expect(cancelledSessions(s2, v4, h4)).toEqual([]);
+        expect(moveTargets(s2, v4, h4, run.id)).toEqual([]);
+        expect(previewAdaptation(s2, v4, h4, { type: "move", itemId: run.id, toDate: "2027-01-15" }, `${d2}T08:06:00.000Z`)).toBeNull();
+        // and the moved copy, cancelled in turn, is not offered again either
+        const copy = on(v4.core!, "2027-01-16", "run")!;
+        const c = previewAdaptation(s2, v4, h4, { type: "cant_do", itemId: copy.id }, `${d2}T08:07:00.000Z`)!;
+        const v5 = asVersion(c.next, 5, v4.id);
+        expect(cancelledSessions(s2, v5, [...h4, v5])).toEqual([]);
+      });
+
+      it("a run logged that day, or a safety hold, keeps it from being moved", () => {
+        const { run, v3, d2, history } = nextDay();
+        const logged = computeEngineState(inputs({ today: d2, nowIso: `${d2}T08:00:00.000Z`, activities: [...inputs().activities, { ...inputs().activities[0], id: "wed", sport: "run" as const, startLocal: `${TODAY}T19:00`, distanceM: 5000, movingTimeSec: 1800 }] }));
+        expect(cancelledSessions(logged, v3, history)).toEqual([]);
+        const ill = computeEngineState(inputs({ today: d2, nowIso: `${d2}T08:00:00.000Z`, checkins: [ci(d2, { illness: ["fever"] })] }));
+        expect(ill.recovery.hold.active).toBe(true);
+        expect(moveTargets(ill, v3, history, run.id)).toEqual([]);
+        expect(previewAdaptation(ill, v3, history, { type: "move", itemId: run.id, toDate: "2027-01-15" }, `${d2}T08:05:00.000Z`)).toBeNull();
+      });
+
+      it("today's session cancelled with 'no puc' moves to a later day of the week the same way", () => {
+        const { run, v2 } = cancelledToday();
+        expect(v2.core!.items.filter((i) => i.date === TODAY).map((i) => i.kind)).toEqual(["rest"]);
+        expect(cancelledSessions(state, v2, [v1, v2], TODAY).map((i) => i.id)).toEqual([run.id]);
+        const targets = moveTargets(state, v2, [v1, v2], run.id).map((x) => x.date);
+        expect(targets).not.toContain(TODAY);
+        expect(targets).not.toContain("2027-01-14"); // Thursday's tempo: no swap into the cancelled day
+        expect(targets.every((d) => d > TODAY && d <= "2027-01-17")).toBe(true);
+        const p = previewAdaptation(state, v2, [v1, v2], { type: "move", itemId: run.id, toDate: "2027-01-15" }, "2027-01-13T10:10:00.000Z")!;
+        expect(p.issues).toEqual([]);
+        expect(p.next.core.items.filter((i) => i.date === TODAY).map((i) => i.kind)).toEqual(["rest"]);
+        expect(week(p.next.core.items)).toBeLessThanOrEqual(week(v1.core!.items));
+        // the day stays without availability: the session is not brought back there
+        const v3 = asVersion(p.next, 3, v2.id);
+        const again = refreshPlan(state, v3, [v1, v2, v3], "2027-01-13T12:00:00.000Z");
+        const after = again ? again.next.core : v3.core!;
+        expect(after.items.filter((i) => i.date === TODAY && i.kind === "run")).toEqual([]);
+        expect(on(after, "2027-01-15", "run")).toBeDefined();
+      });
+
+      it("the week of a cancelled session never grows above what it was planned with", () => {
+        const { run, v3, s2, d2, history } = nextDay();
+        // Another run of the week got longer since: moving the cancelled one back would add volume.
+        const sun = on(v3.core!, "2027-01-17", "run")!;
+        const longer = { ...v3, core: { ...v3.core!, items: v3.core!.items.map((i) => (i.id === sun.id ? { ...i, distanceM: (i.distanceM ?? 0) + 2000 } : i)) } };
+        const p = previewAdaptation(s2, longer, [...history.filter((h) => h !== v3), longer], { type: "move", itemId: run.id, toDate: "2027-01-15" }, `${d2}T08:05:00.000Z`)!;
+        expect(p.issues.some((v) => v.ruleId === "SAFE-006")).toBe(true);
+      });
     });
   });
 
