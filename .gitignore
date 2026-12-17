@@ -64,3 +64,6 @@ web/supabase/.temp/
 
 # Vercel project link
 .vercel
+
+# Local simulation scripts (personal values)
+run/
