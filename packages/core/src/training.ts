@@ -1486,17 +1486,40 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
     const d = dayAt(date);
     return Boolean(d?.items.some((i) => i.sessionType === 'test' || i.kind === 'race'));
   };
+  // Rebuilt in the middle of a week: the strength sessions of the seven days before the plan belong
+  // to the week of its first days. The templates go on in turn from them (the ones done there come
+  // last, away from the day they were done), and no seven days that start before the plan hold more
+  // sessions than the week asks for. A plan without such sessions, or new weeks added after the
+  // ones kept (`keepUntil`), are laid out as before.
+  const weekCap = Math.max(0, Math.round(prefs.gymSessionsPerWeek.max));
+  const earlier = input.keepUntil ? [] : prior.filter((i) => i.kind === 'strength' && i.blockedBySafety !== true && i.date < start && i.date >= addDays(start, -7));
+  const lastDone = new Map<string, LocalDate>();
+  const doneOn = (items: PlanItem[]) => {
+    for (const i of items) if (i.kind === 'strength' && i.strength) lastDone.set(i.strength.templateKey, maxDate(lastDone.get(i.strength.templateKey), i.date) as LocalDate);
+  };
+  doneOn(earlier);
+  /** A seven-day window that starts before the plan and holds `date` is already full. */
+  const fullWithEarlier = (date: LocalDate) => {
+    for (let from = addDays(date, -6); earlier.length > 0 && from < start; from = addDays(from, 1)) {
+      const to = addDays(from, 6);
+      const inWindow = earlier.filter((i) => i.date >= from && i.date <= to).length + days.filter((d) => d.date >= from && d.date <= to && d.items.some((i) => i.kind === 'strength')).length;
+      if (inWindow >= weekCap) return true;
+    }
+    return false;
+  };
   for (let b = 0; b < blockCount; b++) {
     const block = days.slice(b * 7, b * 7 + 7);
     const L = block.length;
     const target = Math.round((Math.max(0, prefs.gymSessionsPerWeek.max) * L) / 7);
+    if (earlier.length > 0 && b > 0) doneOn(days.slice((b - 1) * 7, b * 7).flatMap((d) => d.items));
     let placed = block.filter((d) => d.items.some((i) => i.kind === 'strength')).length;
     let doubles = block.filter((d) => d.items.some((i) => i.kind === 'strength') && d.items.some((i) => i.kind === 'run')).length;
     if (input.keepUntil && (block[L - 1] as Day).date <= input.keepUntil) continue;
     const usedKeys = new Set(block.flatMap((d) => d.items.map((i) => i.strength?.templateKey)));
     const split = prefs.strengthSplit && stableStringify(prefs.strengthSplit) !== stableStringify(DEFAULT_STRENGTH_SPLIT) ? prefs.strengthSplit : strengthSplitFor(placed + gymRoom(block));
     const templates = split.slice(0, Math.max(0, Math.round(prefs.gymSessionsPerWeek.max))).filter((t) => !usedKeys.has(t.key));
-    const ordered = [...templates.filter((t) => t.preferredWeekday), ...templates.filter((t) => !t.preferredWeekday)];
+    const byDay = [...templates.filter((t) => t.preferredWeekday), ...templates.filter((t) => !t.preferredWeekday)];
+    const ordered = earlier.length === 0 ? byDay : [...byDay.filter((t) => !lastDone.has(t.key)), ...byDay.filter((t) => lastDone.has(t.key)).sort((x, y) => (lastDone.get(x.key) as LocalDate).localeCompare(lastDone.get(y.key) as LocalDate))];
     for (const tpl of ordered) {
       if (placed >= target) break;
       const legs = tpl.legsLoad !== 'none' || tpl.muscleGroups.includes('legs');
@@ -1511,6 +1534,7 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
         if (d.items.some((i) => i.kind === 'strength')) continue;
         if (d.daysToRace !== null && d.daysToRace >= 0 && d.daysToRace <= S.noStrengthDaysBeforeRace) continue;
         if (d.gymWins.length === 0) continue;
+        if (fullWithEarlier(d.date)) continue;
         const run = runOf(d);
         if (run) {
           if (!prefs.allowDoubles || doubles >= S.maxDoublesPerWeek) continue;
@@ -1541,9 +1565,12 @@ function layOutPlan(input: PlanInput, rules: RulesConfig, fewer: ReadonlyMap<num
         for (let k = 1; k <= 3; k++) if (isHardRunDate(addDays(d.date, k))) return k;
         return 4;
       };
+      const done = lastDone.get(tpl.key);
+      const soon = (d: Day) => Number(done !== undefined && d.date < addDays(done, 7));
       const pick = cands.slice().sort(
         (x, y) =>
           Number(x.variant === 'light') - Number(y.variant === 'light') ||
+          soon(x.day) - soon(y.day) ||
           Number(y.day.weekday === tpl.preferredWeekday) - Number(x.day.weekday === tpl.preferredWeekday) ||
           Number(Boolean(runOf(x.day))) - Number(Boolean(runOf(y.day))) ||
           (legs ? hardGap(y.day) - hardGap(x.day) : 0) ||

@@ -306,7 +306,7 @@ describe('prediction pipeline and rules config (v0.2.0)', () => {
   const tenK = classify([effort('ten', '2031-01-30', 10, '41:00')], AS_OF);
 
   it('versions and renamed parameters', () => {
-    expect(ENGINE_VERSION).toBe('0.6.0');
+    expect(ENGINE_VERSION).toBe('0.6.1');
     expect(RULES_VERSION).toBe('0.6.0');
     expect(DEFAULT_RULES.version).toBe('0.6.0');
     expect(DEFAULT_RULES.prediction).toMatchObject({ riegelK: 1.07, kLow: 1.05, kHigh: 1.1, maxAgeDays: 120, maxDistanceRatio: 4.5, minSourceDistanceM: 3000 });

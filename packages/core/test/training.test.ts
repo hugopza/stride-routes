@@ -5,7 +5,7 @@ import { validatePlan } from '../src/validator';
 import { deriveFitnessProfile } from '../src/fitness';
 import { computeLoad } from '../src/load';
 import { mergeRules } from '../src/rules';
-import { addDays, diffDays } from '../src/dates';
+import { addDays, diffDays, weekdayOf } from '../src/dates';
 import type { PlanInput, PlanItem, PlanVersion, RunSessionType } from '../src/types';
 import { AVAIL_A, AVAIL_B, PREFS_A, PREFS_B, TODAY, classify, levelHistory, planInput, run, strength, syntheticHistory } from './fixtures';
 
@@ -23,7 +23,7 @@ describe('training: 14-day plan for synthetic user A (intermediate)', () => {
   it('covers 14 days with versioned metadata and passes the validator', () => {
     expect(plan.startDate).toBe(TODAY);
     expect(plan.endDate).toBe(addDays(TODAY, 13));
-    expect(plan).toMatchObject({ version: 1, parentId: null, engineVersion: '0.6.0', rulesVersion: '0.6.0', timezone: 'Europe/Madrid', reason: 'initial' });
+    expect(plan).toMatchObject({ version: 1, parentId: null, engineVersion: '0.6.1', rulesVersion: '0.6.0', timezone: 'Europe/Madrid', reason: 'initial' });
     for (let d = 0; d < 14; d++) expect(on(plan, addDays(TODAY, d)).length).toBeGreaterThan(0);
     const v = validatePlan(plan, { ...input });
     expect(v.ok).toBe(true);
@@ -662,5 +662,61 @@ describe('race week with three runs a week', () => {
       expect(last.filter((i) => i.isHard || i.sessionType === 'taper').length, `${ahead}`).toBe(1);
       expect(last.length, `${ahead}`).toBeGreaterThanOrEqual(2);
     }
+  });
+});
+
+describe('gym templates after a rebuild in the middle of a week (engine 0.6.1)', () => {
+  // Fictional user: three gym sessions a week, built-in split, gym open Monday to Saturday.
+  const prefs = { ...PREFS_B, gymSessionsPerWeek: { min: 3, max: 3 } };
+  const thu = addDays(TODAY, 3);
+  const tue = addDays(TODAY, 1);
+  const at = (startDate: string, priorItems: PlanItem[] = []) => generatePlan(planInput({ startDate, createdAt: `${startDate}T06:00:00Z`, preferences: prefs, priorItems }));
+  const bare = at(thu);
+  const firstKey = strengths(bare)[0]!.strength!.templateKey;
+  /** The same session done on Tuesday, as an earlier version of the plan had it. */
+  const done = (date: string, key: string): PlanItem => ({ ...strengths(bare).find((i) => i.strength!.templateKey === key)!, id: `${date}:strength`, date, weekday: weekdayOf(date) });
+  const keysOf = (p: PlanVersion, from: string, to: string) => strengths(p).filter((i) => i.date >= from && i.date <= to).map((i) => i.strength!.templateKey);
+
+  it('without what came before, Thursday starts with the template that was done on Tuesday', () => {
+    expect(strengths(bare)[0]!.date < addDays(tue, 7)).toBe(true);
+    expect(new Set(keysOf(bare, thu, addDays(thu, 6))).size).toBe(3);
+  });
+
+  it('with Tuesday in the prior items, that template is not repeated before the others', () => {
+    const plan = at(thu, [done(tue, firstKey)]);
+    const week0 = keysOf(plan, thu, addDays(thu, 6));
+    expect(week0.length).toBe(keysOf(bare, thu, addDays(thu, 6)).length);
+    expect(new Set(week0).size).toBe(week0.length);
+    // Every other template comes first: Tuesday's one is the last of the week, a week later at the earliest.
+    expect(week0[week0.length - 1]).toBe(firstKey);
+    expect(strengths(plan).find((i) => i.strength!.templateKey === firstKey)!.date >= addDays(tue, 7)).toBe(true);
+    // Strength is placed after the runs: not a metre of running changes.
+    expect(runs(plan).map((i) => [i.date, i.distanceM, i.sessionType])).toEqual(runs(bare).map((i) => [i.date, i.distanceM, i.sessionType]));
+  });
+
+  it('the sessions done earlier in the week count: no seven days hold more than the week asks for', () => {
+    const keys = [...new Set(strengths(bare).map((i) => i.strength!.templateKey))];
+    const prior = [done(TODAY, keys[0]!), done(tue, keys[1]!), done(addDays(TODAY, 2), keys[2]!)];
+    const plan = at(thu, prior);
+    const all = [...prior, ...strengths(plan)].map((i) => i.date);
+    for (let k = -6; k <= 6; k++) {
+      const from = addDays(thu, k);
+      expect(all.filter((d) => d >= from && d <= addDays(from, 6)).length, from).toBeLessThanOrEqual(3);
+    }
+    // Before 0.6.1 the plan put three more in Thursday to Sunday's window.
+    expect(strengths(plan).filter((i) => i.date <= addDays(TODAY, 6)).length).toBe(0);
+    expect(strengths(plan).length).toBeGreaterThan(0);
+  });
+
+  it('plans without strength in the seven days before them are laid out as before (output of 0.6.0)', () => {
+    const brief = (p: PlanVersion) => [strengths(p).map((i) => `${i.date} ${i.strength!.templateKey}`), runs(p).map((i) => `${i.date} ${i.distanceM}`)];
+    expect(brief(at(TODAY))).toEqual([
+      ['2031-03-06 chest_back', '2031-03-07 legs_core_light', '2031-03-08 chest_shoulders_arms', '2031-03-13 chest_back', '2031-03-14 legs_core_light', '2031-03-15 chest_shoulders_arms'],
+      ['2031-03-03 9800', '2031-03-05 8339', '2031-03-09 12300', '2031-03-10 8700', '2031-03-12 10479', '2031-03-16 12800'],
+    ]);
+    expect(brief(bare)).toEqual([
+      ['2031-03-07 chest_back', '2031-03-08 chest_shoulders_arms', '2031-03-10 legs_core_light', '2031-03-14 chest_back', '2031-03-15 chest_shoulders_arms', '2031-03-17 legs_core_light'],
+      ['2031-03-06 8339', '2031-03-09 12300', '2031-03-12 9800', '2031-03-13 10479', '2031-03-16 12800', '2031-03-19 8700'],
+    ]);
   });
 });

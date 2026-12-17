@@ -1,5 +1,5 @@
 /** Version of the deterministic engines (code). Bump on any behavioural change. */
-export const ENGINE_VERSION = '0.6.0';
+export const ENGINE_VERSION = '0.6.1';
 /** Version of the default rule parameters. */
 export const RULES_VERSION = '0.6.0';
 /**
@@ -8,5 +8,9 @@ export const RULES_VERSION = '0.6.0';
  * safety: `replan` applies it to the plan that already exists. 0.5.0 builds different plans: every
  * earlier one is rebuilt once and loads as it is until then. 0.6.0 changes easy
  * pace, and with it the distances: a 0.5.0 plan is rebuilt once too, with its past and marks kept.
+ * 0.6.1 only changes plans built with strength sessions in the seven days before their start (a
+ * rebuild in the middle of a week): the gym templates done there are not repeated first, and no
+ * seven days hold more sessions than the week asks for. Runs are the same. A 0.6.0 plan is rebuilt
+ * once for it, so a gym session repeated after a mid-week rebuild is corrected without waiting.
  */
 export const SAME_PLAN_VERSIONS: readonly string[] = [];
