@@ -52,7 +52,7 @@ export interface Day {
   errors: string[];
   /** Seven-day windows above the cap, in metres over it. */
   over: number;
-  /** Highest step of a window over the best of the four before it. */
+  /** Highest step of a window over the best seven days of the four weeks before it. */
   jump: number;
   prediction: Prediction;
 }
@@ -168,7 +168,8 @@ export function live(r: Runner, o: LiveOptions = {}): Lived {
       const dates = [...new Set([...[...ran.keys()].filter((d) => d < date), ...planned.keys()])].filter((d) => d <= end).sort().reverse();
       const gap = dates.findIndex((d, i) => i + 1 >= dates.length || diffDays(d, dates[i + 1]!) > 28);
       if (gap < 0 || diffDays(end, dates[gap]!) < 14) continue;
-      const best = Math.max(...[7, 14, 21, 28].map((k) => sum(addDays(end, -k))));
+      // HEUR-018 (0.6.2): the best seven days in a row of the four weeks before, not only four fixed windows.
+      const best = Math.max(...Array.from({ length: 22 }, (_, k) => sum(addDays(end, -7 - k))));
       if (best <= 0) continue;
       // What was already run cannot be undone: only planned metres can be too many.
       const ahead = Array.from({ length: 7 }, (_, k) => addDays(end, -k)).reduce((m, d) => m + (d < date ? 0 : (planned.get(d) ?? 0)), 0);

@@ -85,10 +85,10 @@ describe('HEUR-022 a runner who comes back and does every session makes progress
     }
   }, 300000);
 
-  // KNOWN LIMIT, not solved: with 23 or 24 days off (and, less, some days around them), the window the cap (HEUR-018) compares the second
-  // week with holds only the first run back. Three kilometres allow 4.5, so one run a week is all that
-  // fits. Comparing with the whole first week would lift the cap: that is the owner's decision.
-  it.fails('30 km a week before, 24 days off', () => {
+  // Solved in 0.6.2: with 23 or 24 days off, the window ending exactly a week before held only the first
+  // run back (3 km allow 4.5: one run a week). The cap (HEUR-018) now compares with the best seven days
+  // in a row of the four weeks before, which is the whole first week back.
+  it('30 km a week before, 24 days off', () => {
     expect(season(back(30, 24)).peak).toBeGreaterThanOrEqual(15.5);
   });
 

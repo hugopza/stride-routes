@@ -259,7 +259,7 @@ describe('four runs and three gym sessions in one week (PREF-001, HEUR-013)', ()
       const p = generatePlan(inputFor(raws.map((r) => ({ ...r, start: addDays(String(r.start), s) })), start, { goal: { ...goal, raceDate: addDays(goal.raceDate, s) }, ...over }));
       for (const from of [start, addDays(start, 7)]) {
         const w = week(p, from);
-        // HEUR-018: with 9 km done the days before, the first seven days may only have room for two.
+        // HEUR-018: with 9 km done the days before, the first seven days may have room for two only.
         const n = days(w, 'run').length;
         expect(n, `${start} ${from}`).toBeLessThanOrEqual(3);
         expect(n, `${start} ${from}`).toBeGreaterThanOrEqual(from === start ? 2 : 3);
@@ -268,7 +268,10 @@ describe('four runs and three gym sessions in one week (PREF-001, HEUR-013)', ()
         expect(days(w, 'rest')).toHaveLength(4 - n);
         const long = w.find((i) => i.sessionType === 'long')!;
         const total = w.reduce((a, i) => a + (i.kind === 'run' ? i.distanceM! : 0), 0);
-        expect(long.distanceM!, `${start} ${from}`).toBeGreaterThanOrEqual(total * 0.44);
+        // The long run is the longest of the week. Since 0.6.2 the cap compares with the best seven days
+        // really run, so the first week may hold one more easy run next to it.
+        expect(long.distanceM!, `${start} ${from}`).toBe(Math.max(...w.filter((i) => i.kind === 'run').map((i) => i.distanceM!)));
+        expect(long.distanceM!, `${start} ${from}`).toBeGreaterThanOrEqual(total * (from === start ? 0.4 : 0.44));
       }
       expect(validatePlan(p, { ...inputFor(raws, start, { goal, ...over }) }).errors).toEqual([]);
       const note = p.summary.notes.find((n) => n.key === 'run_days_short')!;

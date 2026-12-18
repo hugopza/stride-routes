@@ -1,5 +1,5 @@
 /** Version of the deterministic engines (code). Bump on any behavioural change. */
-export const ENGINE_VERSION = '0.6.1';
+export const ENGINE_VERSION = '0.6.2';
 /** Version of the default rule parameters. */
 export const RULES_VERSION = '0.6.0';
 /**
@@ -12,5 +12,9 @@ export const RULES_VERSION = '0.6.0';
  * rebuild in the middle of a week): the gym templates done there are not repeated first, and no
  * seven days hold more sessions than the week asks for. Runs are the same. A 0.6.0 plan is rebuilt
  * once for it, so a gym session repeated after a mid-week rebuild is corrected without waiting.
+ * 0.6.2: a run missed or done a day late no longer lowers the seven-day cap (HEUR-018): the cap
+ * compares with the best seven days in a row of the four weeks before. When it has to trim, easy
+ * running (a whole easy run included) gives way before the work of a key session. Plans after such
+ * a week change: a 0.6.1 plan is rebuilt once.
  */
 export const SAME_PLAN_VERSIONS: readonly string[] = [];

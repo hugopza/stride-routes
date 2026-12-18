@@ -25,14 +25,17 @@ const sum7 = (s: DaySeries, end: LocalDate) => {
 
 /**
  * HEUR-018: most metres the seven days ending on `end` may hold: +20 % or +1.5 km over the
- * best of the four windows before them. A runner who has just started (nothing in the four
- * weeks before the first run) has no full window to compare with yet: the first week may reach
- * the starter volume, and the second one is compared with the first.
+ * best seven days in a row of the four weeks before them. Every seven days that end a week or
+ * more before `end` count, not only the four that end exactly 7, 14, 21 and 28 days before: a
+ * run done a day late, or missed, leaves a gap in those four, but not in the weeks the runner
+ * really ran (0.6.2). A runner who has just started (nothing in the four weeks before the first
+ * run) has no full window to compare with yet: the first week may reach the starter volume, and
+ * the second one is compared with the first.
  */
-export function rollingCapM(series: DaySeries, end: LocalDate, rules: RulesConfig = DEFAULT_RULES, /** No step up: at most what one of the four windows held. */ hold = false): number {
+export function rollingCapM(series: DaySeries, end: LocalDate, rules: RulesConfig = DEFAULT_RULES, /** No step up: at most what the best seven days before held. */ hold = false): number {
   const R = rules.training.rolling;
   let ref = 0;
-  for (let w = 1; w <= R.compareWindows; w++) ref = Math.max(ref, sum7(series, addDays(end, -7 * w)));
+  for (let k = 7; k <= 7 * R.compareWindows; k++) ref = Math.max(ref, sum7(series, addDays(end, -k)));
   let first: LocalDate | null = null;
   let empty = 0;
   // Start of the current stretch of running, going back.
@@ -177,8 +180,9 @@ export function shortenKey(item: PlanItem, limits: { maxDistanceM?: number; maxW
 
 /**
  * HEUR-018: no seven days in a row above the cap. What gives way, in order: easy running down
- * to its minimum, part of the long run, a shorter key session, an easy run, and only at the end
- * what is left. Locked sessions and days already run are never touched, and nothing grows.
+ * to its minimum, part of the long run, the warm-up of a key session, a whole easy run, and only
+ * then the work of a key session (0.6.2: before, the work went before the easy run), and at the
+ * end what is left. Locked sessions and days already run are never touched, and nothing grows.
  */
 export function fitRolling(
   items: PlanItem[],
@@ -241,7 +245,9 @@ export function fitRolling(
         }
         return false;
       };
-      if (tryKey(R.keyKeepShare)) continue;
+      // The key session first gives way around its work (a shorter warm-up or cool-down). Its work
+      // is the step of the season: easy running gives way before it does (0.6.2).
+      if (tryKey(1)) continue;
       // In a week under the starter volume, two or three short runs are worth more than a long run on
       // its own, which would look like another gap the next week: the long run gives way first.
       if (cap < rules.training.starterWeeklyM && easies.length > 0 && tryCont(longs.find((l) => (l.distanceM ?? 0) > easyMin + 100), easyMin)) continue;
@@ -251,6 +257,7 @@ export function fitRolling(
         apply(spare, null, r);
         continue;
       }
+      if (tryKey(R.keyKeepShare)) continue;
       if (tryKey(0)) continue;
       if (tryCont(longs.find((l) => (l.distanceM ?? 0) > easyMin + 100), easyMin)) continue;
       const last = keys[0] ?? longs[0];

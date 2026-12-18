@@ -23,7 +23,7 @@ describe('training: 14-day plan for synthetic user A (intermediate)', () => {
   it('covers 14 days with versioned metadata and passes the validator', () => {
     expect(plan.startDate).toBe(TODAY);
     expect(plan.endDate).toBe(addDays(TODAY, 13));
-    expect(plan).toMatchObject({ version: 1, parentId: null, engineVersion: '0.6.1', rulesVersion: '0.6.0', timezone: 'Europe/Madrid', reason: 'initial' });
+    expect(plan).toMatchObject({ version: 1, parentId: null, engineVersion: '0.6.2', rulesVersion: '0.6.0', timezone: 'Europe/Madrid', reason: 'initial' });
     for (let d = 0; d < 14; d++) expect(on(plan, addDays(TODAY, d)).length).toBeGreaterThan(0);
     const v = validatePlan(plan, { ...input });
     expect(v.ok).toBe(true);
