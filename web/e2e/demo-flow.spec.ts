@@ -96,7 +96,8 @@ test.describe("demo mode (synthetic runner, no credentials)", () => {
       }
     }
     test.skip(!applied, "every day left this week is blocked for safety");
-    await expect(page.getByText("Pla actualitzat", { exact: true })).toBeVisible();
+    // The notice of the first change may still be on screen next to the new one.
+    await expect(page.getByText("Pla actualitzat", { exact: true }).last()).toBeVisible();
     await expect(page.getByTestId(`plan-day-${date}`).getByTestId("cancelled-line")).toHaveCount(0);
   });
 
